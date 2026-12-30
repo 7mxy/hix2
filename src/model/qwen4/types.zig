@@ -775,9 +775,12 @@ fn loadQwen4KernelsMetal(
     k.hc_up_gate_mix = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.ple_gate = try device.getKernel(q4m_mod, "hix2_qwen4_ple_gate_f16");
     k.ple_conv_add = try device.getKernel(q4m_mod, "hix2_qwen4_ple_conv_add_f16");
+    k.ple_conv_update_state = device.getKernel(q4m_mod, "hix2_qwen4_ple_conv_update_state_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.ple_conv_add_banked = device.getKernel(q4m_mod, "hix2_qwen4_ple_conv_add_banked_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_conv_silu = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_conv_silu_f16");
     k.gdn_conv_silu_banked = device.getKernel(q4m_mod, "hix2_qwen4_gdn_conv_silu_banked_f16") catch std.mem.zeroes(hal.KernelDesc);
+    k.gdn_conv_silu_2d = device.getKernel(q4m_mod, "hix2_qwen4_gdn_conv_silu_2d_f16") catch std.mem.zeroes(hal.KernelDesc);
+    k.gdn_conv_state_commit = device.getKernel(q4m_mod, "hix2_qwen4_gdn_conv_state_commit_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_step = try device.getKernel(q4m_mod, "hix2_qwen4_gdn_step_f32");
     k.gdn_rec_reg = device.getKernel(q4m_mod, "hix2_qwen4_gdn_rec_reg_f32") catch std.mem.zeroes(hal.KernelDesc);
     k.gdn_recurrence_banked = device.getKernel(q4m_mod, "hix2_qwen4_gdn_rec_banked_f32") catch std.mem.zeroes(hal.KernelDesc);

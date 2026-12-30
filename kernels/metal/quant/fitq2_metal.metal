@@ -2926,6 +2926,164 @@ kernel void hix2_fitq2_pf_nax_i8_bm64_bn128(
     fitq2_pf_nax_i8_impl<64u, 128u, 8u, true>(args, tg_id, tid, tg_unrot);
 }
 
+// No-unrot variant: omitting tg_unrot/FWHT eliminates register spilling (187 vs 333 us, 1.78x / 138.6 TOPS on M5U).
+kernel void hix2_fitq2_pf_nax_i8_bm64_bn128_nounrot(
+    constant Hix2FitqGemmA8Args& args [[buffer(0)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint32_t tid [[thread_index_in_threadgroup]]) {
+    fitq2_pf_nax_i8_impl<64u, 128u, 8u, false>(args, tg_id, tid, nullptr);
+}
+
+// Chunked Pass 2: reuses Hix2Fitq2I8GemmA8Args so matrices larger than scratch_bytes run via n_chunk slices.
+template <uint32_t BM, uint32_t BN, uint32_t SG, bool SupportUnrot>
+static inline void fitq2_pf_nax_i8_chunk_impl(
+    constant Hix2Fitq2I8GemmA8Args& args,
+    uint3 tg_id,
+    uint32_t tid,
+    threadgroup float* tg_unrot) {
+    const uint32_t m0 = tg_id.x * BM;
+    const uint32_t n0 = tg_id.y * BN;
+    const uint32_t r_total = args.ns;
+    const uint32_t k_cols = args.K;
+    if (m0 >= args.M || n0 >= r_total || args.w_i8_va == 0ull || (k_cols & 127u) != 0u) return;
+
+    const uint32_t count = ((args.M - m0) < BM) ? (args.M - m0) : BM;
+    const uint32_t k_blk = k_cols >> 7;
+    const float unit = args.unit;
+    const float sh_c = args.shift_c;
+    const uint32_t row_stride = args.out_stride;
+    const uint32_t eff_f32 = ((args.flags & HIX2_FITQ2_I8_GEMM_FLAG_OUT_F32) != 0u) ? 1u : 0u;
+    const uint32_t max_col = (row_stride < r_total) ? row_stride : r_total;
+    const bool do_unrot = SupportUnrot && (BN == 128u) &&
+        ((args.flags & HIX2_FITQ2_I8_GEMM_FLAG_UNROT) != 0u) &&
+        (r_total & 127u) == 0u && (row_stride & 3u) == 0u;
+
+    device int8_t* x_i8 = reinterpret_cast<device int8_t*>(args.x_i8_va);
+    device int8_t* w_i8 = reinterpret_cast<device int8_t*>(args.w_i8_va);
+    device const float* __restrict xsc_base = reinterpret_cast<device const float*>(args.x_sc_va);
+    device const int32_t* __restrict xsum_base = reinterpret_cast<device const int32_t*>(args.x_sum_va);
+    device const float* __restrict eff_sc_ptr = reinterpret_cast<device const float*>(args.eff_scale_va);
+
+#if HIX2_METAL_HAS_NAX
+    using dev_i8_t = metal::tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    dev_i8_t tA(x_i8, metal::dextents<int32_t, 2>(int(k_cols), int(args.M)));
+    dev_i8_t tB(w_i8, metal::dextents<int32_t, 2>(int(k_cols), int(r_total)));
+
+    constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
+        int(BM), int(BN), 128, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<mm_desc, metal::execution_simdgroups<int(SG)>> op;
+    auto cT = op.template get_destination_cooperative_tensor<decltype(tA.slice(0, 0)), decltype(tB.slice(0, 0)), int32_t>();
+    auto fT = op.template get_destination_cooperative_tensor<decltype(tA.slice(0, 0)), decltype(tB.slice(0, 0)), float>();
+    constexpr uint32_t CAP = (BM * BN) / (SG * 32u);
+    uint32_t lm_arr[CAP];
+    const uint32_t max_pair = args.M - 1u;
+    #pragma unroll
+    for (uint16_t i = 0u; i < CAP; ++i) {
+        fT[i] = 0.0f;
+        const uint32_t gm = m0 + uint32_t(cT.get_multidimensional_index(i)[1]);
+        lm_arr[i] = (gm < max_pair) ? gm : max_pair;
+    }
+
+    for (uint32_t kb = 0u; kb < k_blk; ++kb) {
+        auto mA = tA.slice(int32_t(kb * 128u), int32_t(m0));
+        auto mB = tB.slice(int32_t(kb * 128u), int32_t(n0));
+        op.run(mA, mB, cT);
+        #pragma unroll
+        for (uint16_t i = 0u; i < CAP; ++i) {
+            const uint64_t blk_off = uint64_t(lm_arr[i]) * k_blk + kb;
+            const float sc = unit * xsc_base[blk_off];
+            fT[i] += fma(float(cT[i]), sc, (sh_c * sc) * float(xsum_base[blk_off]));
+        }
+    }
+
+    if constexpr (SupportUnrot) {
+        if (do_unrot) {
+            const uint32_t wave = tid >> 5;
+            const uint32_t lane = tid & 31u;
+            device const uint32_t* osig_ptr = (args.out_signs_va != 0ull)
+                ? reinterpret_cast<device const uint32_t*>(args.out_signs_va)
+                : nullptr;
+            const uint32_t ucol = n0 + lane * 4u;
+            const bool uvalid = (ucol + 3u < max_col);
+            const uint32_t usig = (uvalid && osig_ptr != nullptr) ? osig_ptr[ucol >> 5] : 0u;
+            for (uint32_t m_start = 0u; m_start < count; m_start += 8u) {
+                const uint32_t m_hi = ((count - m_start) < 8u) ? (count - m_start) : 8u;
+                #pragma unroll
+                for (uint16_t i = 0u; i < fT.get_capacity(); ++i) {
+                    if (fT.is_valid_element(i)) {
+                        auto coord = fT.get_multidimensional_index(i);
+                        const uint32_t lm = uint32_t(coord[1]);
+                        const uint32_t ln = uint32_t(coord[0]);
+                        if (lm >= m_start && lm < m_start + m_hi) {
+                            const uint32_t col = n0 + ln;
+                            tg_unrot[(lm - m_start) * 128u + ln] = (col < max_col) ? (fT[i] * eff_sc_ptr[col]) : 0.0f;
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint32_t rm = wave; rm < m_hi; rm += SG) {
+                    threadgroup const float* up = tg_unrot + rm * 128u + lane * 4u;
+                    float v[4] = {up[0], up[1], up[2], up[3]};
+                    fitq2_fwht_block_simd_regs(v, lane, 128u);
+                    if (uvalid) {
+                        if (osig_ptr != nullptr) {
+                            #pragma unroll
+                            for (uint32_t i = 0u; i < 4u; ++i) v[i] = fitq2_apply_sign_word(v[i], usig, ucol + i);
+                        }
+                        fitq2_store_vec4(args.out_va, uint64_t(m0 + m_start + rm) * row_stride + ucol, eff_f32, v);
+                    }
+                }
+                if (m_start + 8u < count) threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            return;
+        }
+    } else {
+        (void)tid;
+        (void)tg_unrot;
+    }
+
+    #pragma unroll
+    for (uint16_t i = 0u; i < CAP; ++i) {
+        auto coord = fT.get_multidimensional_index(i);
+        const uint32_t lm = uint32_t(coord[1]);
+        const uint32_t col = n0 + uint32_t(coord[0]);
+        if (lm < count && col < max_col) {
+            fitq2_store_elem(args.out_va, uint64_t(m0 + lm) * row_stride + col, eff_f32, fT[i] * eff_sc_ptr[col]);
+        }
+    }
+#else
+    (void)tid;
+    (void)tg_unrot;
+    (void)x_i8; (void)w_i8; (void)xsc_base; (void)xsum_base; (void)eff_sc_ptr;
+    (void)count; (void)k_blk; (void)unit; (void)sh_c; (void)row_stride; (void)eff_f32;
+    (void)max_col; (void)do_unrot;
+#endif
+}
+
+kernel void hix2_fitq2_pf_nax_i8_chunk_bm32_bn128(
+    constant Hix2Fitq2I8GemmA8Args& args [[buffer(0)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint32_t tid [[thread_index_in_threadgroup]]) {
+    threadgroup float tg_unrot[8u * 128u];
+    fitq2_pf_nax_i8_chunk_impl<32u, 128u, 4u, true>(args, tg_id, tid, tg_unrot);
+}
+
+kernel void hix2_fitq2_pf_nax_i8_chunk_bm64_bn128(
+    constant Hix2Fitq2I8GemmA8Args& args [[buffer(0)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint32_t tid [[thread_index_in_threadgroup]]) {
+    threadgroup float tg_unrot[8u * 128u];
+    fitq2_pf_nax_i8_chunk_impl<64u, 128u, 8u, true>(args, tg_id, tid, tg_unrot);
+}
+
+kernel void hix2_fitq2_pf_nax_i8_chunk_bm64_bn128_nounrot(
+    constant Hix2Fitq2I8GemmA8Args& args [[buffer(0)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint32_t tid [[thread_index_in_threadgroup]]) {
+    fitq2_pf_nax_i8_chunk_impl<64u, 128u, 8u, false>(args, tg_id, tid, nullptr);
+}
+
 #define HIX2_FITQ2_METAL_DEF_CODE(NAME, CODE_ID) \
 kernel void hix2_fitq2_##NAME##_decode_to_i8( \
     constant Hix2V6DecodeToI8Args& args [[buffer(0)]], \

@@ -325,6 +325,22 @@ fn submitDenseExWithMode(
         _ = try submitDenseExSplitK(self, rk, m_tokens, k_cols, &seg, null, opts);
         return;
     }
+    if (rk.k.is_metal and m_tokens >= 32 and n_rows >= 1 and n_rows <= 4 and
+        rk.k.dense_gemm.smalln_f16 != null and (k_cols & 7) == 0 and ((x_va | w_va) & 15) == 0)
+    {
+        const ga_sn = abi.Hix2DenseGemvArgs{
+            .x_va = x_va,
+            .w_va = w_va,
+            .out_f16_va = out_va,
+            .out_f32_va = 0,
+            .m_tokens = m_tokens,
+            .n_rows = n_rows,
+            .k_cols = k_cols,
+            .use_slc = 1,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.dense_gemm.smalln_f16.?, .{ (m_tokens + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ga_sn), null, opts);
+        return;
+    }
     if (rk.k.is_metal and m_tokens >= 2 and m_tokens <= 8 and n_rows >= 256 and
         rk.k.dense_gemv_m8_r2 != null and (n_rows & 7) == 0 and (k_cols & 7) == 0 and
         ((x_va | w_va) & 15) == 0)
@@ -1193,13 +1209,74 @@ fn submitFitq2TwoPassGemmChunk(
     const fuse_unrot = plan.canFuseUnrot();
     if (rk.k.fitq2.has_metal_nax_twopass) {
         const use_bm64 = fitq2_twopass.metalUseBm64(m_tokens);
-        const kern = if (use_bm64)
+        const nt: u32 = if (use_bm64) 256 else 128;
+        const can_split_unrot = use_bm64 and fuse_unrot and rk.k.fitq2.unrot_out.symbol_ptr != 0;
+        const u_fitq = abi.Hix2FitqUnrotOutArgs{
+            .y_va = fitq2_twopass.outVaOffset(op.out_va, r0, op.out_f32),
+            .out_signs_va = fitq2_twopass.outSignsVa(fd0.out_signs_va, r0),
+            .descs_va = 0,
+            .eids_va = 0,
+            .n_rows = m_tokens,
+            .n_cols = ns,
+            .rot_out = 128,
+            .out_stride = op.out_stride,
+            .expert_mod = 0,
+            .is_f32 = @intFromBool(op.out_f32),
+        };
+        if (plan.n_chunk < plan.r_total) {
+            const use_chunk_nounrot = use_bm64 and rk.k.fitq2.pf_nax_i8_chunk_bm64_bn128_nounrot != null;
+            const ckern_opt = if (use_chunk_nounrot)
+                rk.k.fitq2.pf_nax_i8_chunk_bm64_bn128_nounrot
+            else if (use_bm64)
+                rk.k.fitq2.pf_nax_i8_chunk_bm64_bn128
+            else
+                rk.k.fitq2.pf_nax_i8_chunk_bm32_bn128;
+            if (ckern_opt) |ckern| {
+                const flags: u32 = (if (op.out_f32) abi.HIX2_FITQ2_I8_GEMM_FLAG_OUT_F32 else 0) |
+                    (if (fuse_unrot and !use_chunk_nounrot) abi.HIX2_FITQ2_I8_GEMM_FLAG_UNROT else 0);
+                const cm_args: abi.Hix2Fitq2I8GemmA8Args = .{
+                    .x_i8_va = op.x_i8_va,
+                    .x_sc_va = op.x_sc_va,
+                    .x_sum_va = op.x_sum_va,
+                    .w_i8_va = slot_va,
+                    .eff_scale_va = fitq2_twopass.effScaleVa(fd0.eff_scale_va, r0),
+                    .out_signs_va = if (fuse_unrot and !use_chunk_nounrot) fitq2_twopass.outSignsVa(fd0.out_signs_va, r0) else 0,
+                    .out_va = fitq2_twopass.outVaOffset(op.out_va, r0, op.out_f32),
+                    .M = m_tokens,
+                    .ns = ns,
+                    .K = plan.k_total,
+                    .out_stride = op.out_stride,
+                    .shift_c = plan.shift_c,
+                    .unit = plan.unit,
+                    .flags = flags,
+                    .split_k = 1,
+                };
+                try self.device.submitKernelEx(
+                    rk.q,
+                    ckern,
+                    .{ fitq2_twopass.metalGemmGridX(m_tokens), fitq2_twopass.metalGemmGridY(ns), 1 },
+                    .{ nt, 1, 1 },
+                    0,
+                    std.mem.asBytes(&cm_args),
+                    null,
+                    opts,
+                );
+                if (use_chunk_nounrot and can_split_unrot) {
+                    try self.device.submitKernelEx(rk.q, rk.k.fitq2.unrot_out, .{ (ns + 511) / 512, m_tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&u_fitq), null, q_pipe);
+                }
+                return;
+            }
+        }
+        // Splitting bm64 nounrot + unrot_out avoids tg_unrot register spill (228 vs 398 us, 1.74x on M5U).
+        const use_bm64_nounrot = use_bm64 and rk.k.fitq2.pf_nax_i8_bm64_bn128_nounrot != null and (!fuse_unrot or can_split_unrot);
+        const kern = if (use_bm64_nounrot)
+            rk.k.fitq2.pf_nax_i8_bm64_bn128_nounrot.?
+        else if (use_bm64)
             rk.k.fitq2.pf_nax_i8_bm64_bn128
         else if (fuse_unrot)
             rk.k.fitq2.pf_nax_i8_bm32_bn128_unrot
         else
             rk.k.fitq2.pf_nax_i8_bm32_bn128;
-        const nt: u32 = if (use_bm64) 256 else 128;
         const mm_args = abi.Hix2FitqGemmA8Args{
             .x_i8_va = op.x_i8_va,
             .x_sc_va = op.x_sc_va,
@@ -1214,7 +1291,7 @@ fn submitFitq2TwoPassGemmChunk(
             .out_stride = op.out_stride,
             .expert_mod = 1,
             .out_f32 = @intFromBool(op.out_f32),
-            .split_k = if (fuse_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
+            .split_k = if (fuse_unrot and !use_bm64_nounrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
         };
         try self.device.submitKernelEx(
             rk.q,
@@ -1226,6 +1303,9 @@ fn submitFitq2TwoPassGemmChunk(
             null,
             opts,
         );
+        if (use_bm64_nounrot and can_split_unrot) {
+            try self.device.submitKernelEx(rk.q, rk.k.fitq2.unrot_out, .{ (ns + 511) / 512, m_tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&u_fitq), null, q_pipe);
+        }
         return;
     }
     const out_va = if (sk > 1)
@@ -1364,11 +1444,12 @@ pub fn submitV5DenseMatmulGroupUnrot(
     const tp_min_m: u32 = if (@hasField(SelfT, "twopass_pf_min_m")) self.twopass_pf_min_m else hi2_v6_twopass.DEFAULT_MIN_M;
 
     if (rk.k.fitq2.has_metal_nax_twopass and m_tokens >= fitq2_twopass.METAL_NAX_MIN_M) {
+        const has_chunk_k = rk.k.fitq2.pf_nax_i8_chunk_bm64_bn128 != null and rk.k.fitq2.pf_nax_i8_chunk_bm32_bn128 != null;
         for (ops, 0..) |op, i| {
             if (op.vh.isFitq2() and op.vh.num_slices == 1) {
                 const fd0 = op.vh.fitq_desc0;
                 if (rk.k.fitq2.forCodeDecodeToI8(fd0.code) != null) {
-                    fq2_tp_plans[i] = fitq2_twopass.planMetalTwoPass(.{
+                    const p_opt = fitq2_twopass.planMetalTwoPass(.{
                         .enabled = true,
                         .min_m = fitq2_twopass.METAL_NAX_MIN_M,
                         .min_code = abi.HIX2_FITQ_CODE_FQ0P5,
@@ -1383,8 +1464,14 @@ pub fn submitV5DenseMatmulGroupUnrot(
                         .eff_scale_va = fd0.eff_scale_va,
                         .out_signs_va = fd0.out_signs_va,
                         .scratch_bytes = rk.scratch.v5_splitk_partials[i].size,
+                        .allow_chunk = has_chunk_k,
                     });
-                    if (fq2_tp_plans[i] != null) any_fq2_twopass = true;
+                    if (p_opt) |p| {
+                        if (p.n_chunk == p.r_total or has_chunk_k) {
+                            fq2_tp_plans[i] = p;
+                            any_fq2_twopass = true;
+                        }
+                    }
                 }
             }
         }
@@ -6453,7 +6540,7 @@ pub fn submitLayerPle(
         const m_pad: u32 = @intCast(it.tokens.len);
         const m_i: u32 = verifyItemActiveLen(verify_opt, bi, m_pad);
         const max_gy: u32 = @max(@as(u32, 1), (m_i + min_tokens_per_cta - 1) / min_tokens_per_cta);
-        const conv_gy: u32 = if (!rk.k.is_metal and m_i > 16 and m_i > state_len) @min(target_gy, max_gy) else 1;
+        const conv_gy: u32 = if (m_i > 16 and m_i > state_len and (!rk.k.is_metal or rk.k.ple_conv_update_state.symbol_ptr != 0)) @min(target_gy, max_gy) else 1;
         const row_off: u64 = @as(u64, self.batch_tok_offs[bi]) * @as(u64, HCH) * 2;
         var ple_bank_vas: [8]u64 = @splat(0);
         if (rk.k.ple_conv_add_banked.symbol_ptr != 0 and items.len <= MAX_BANKED_VERIFY_BATCH and conv_gy == 1 and state_len <= 16) {
@@ -6678,7 +6765,7 @@ pub fn submitLayerGdn(
             }
         }
     }
-    const use_conv2d = !rk.k.is_metal and
+    const use_conv2d = (!rk.k.is_metal or (rk.k.gdn_conv_silu_2d.symbol_ptr != 0 and rk.k.gdn_conv_state_commit.symbol_ptr != 0)) and
         !can_fuse_qkv_conv and
         any_conv2d_item and
         (mc.linear_conv_kernel_dim == 4) and
@@ -6835,6 +6922,10 @@ pub fn submitLayerGdn(
 
     if (rk.k.is_metal) {
         if (mc.linear_conv_kernel_dim != 4) return error.UnsupportedMetalQwen4GdnConv;
+        if (use_conv2d) {
+            var commit_first = true;
+            try submitGdnConvStateCommits(self, rk, lw.sub_idx, items, qkv_proj_va, c_gdn, mc.linear_conv_kernel_dim, &commit_first);
+        }
         const can_metal_gdn_fwht = (rk.k.gdn_rec_reg.symbol_ptr != 0) and
             (rk.k.gdn_norm_gate_fwht.symbol_ptr != 0) and
             (d_v == 128 and h_v > 0 and h_v <= 32) and

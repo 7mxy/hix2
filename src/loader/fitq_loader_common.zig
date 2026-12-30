@@ -1477,6 +1477,10 @@ pub const Fitq2Kernels = struct {
     pf_nax_i8_bm32_bn128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     pf_nax_i8_bm32_bn128_unrot: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     pf_nax_i8_bm64_bn128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    pf_nax_i8_bm64_bn128_nounrot: ?hal.KernelDesc = null,
+    pf_nax_i8_chunk_bm32_bn128: ?hal.KernelDesc = null,
+    pf_nax_i8_chunk_bm64_bn128: ?hal.KernelDesc = null,
+    pf_nax_i8_chunk_bm64_bn128_nounrot: ?hal.KernelDesc = null,
     v4_lo: Fitq2CodeKernels = .{},
     v4_hi: Fitq2CodeKernels = .{},
     by_code: [16]Fitq2CodeKernels = std.mem.zeroes([16]Fitq2CodeKernels),
@@ -1646,6 +1650,10 @@ pub const Fitq2Kernels = struct {
                     fk.pf_nax_i8_bm32_bn128 = n32;
                     fk.pf_nax_i8_bm32_bn128_unrot = n32u;
                     fk.pf_nax_i8_bm64_bn128 = n64;
+                    fk.pf_nax_i8_bm64_bn128_nounrot = device.getKernel(mod, "hix2_fitq2_pf_nax_i8_bm64_bn128_nounrot") catch null;
+                    fk.pf_nax_i8_chunk_bm32_bn128 = device.getKernel(mod, "hix2_fitq2_pf_nax_i8_chunk_bm32_bn128") catch null;
+                    fk.pf_nax_i8_chunk_bm64_bn128 = device.getKernel(mod, "hix2_fitq2_pf_nax_i8_chunk_bm64_bn128") catch null;
+                    fk.pf_nax_i8_chunk_bm64_bn128_nounrot = device.getKernel(mod, "hix2_fitq2_pf_nax_i8_chunk_bm64_bn128_nounrot") catch null;
                     fk.has_metal_nax_twopass = true;
                 } else |_| {}
             } else |_| {}

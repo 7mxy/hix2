@@ -14,6 +14,7 @@ pub const Kernels = struct {
     g64x64_sk: ?hal.KernelDesc = null,
     g32x64_sk: ?hal.KernelDesc = null,
     sk_reduce: ?hal.KernelDesc = null,
+    smalln_f16: ?hal.KernelDesc = null,
 
     pub fn load(device: hal.DeviceHAL, module: hal.ModuleHandle) !Kernels {
         return .{
@@ -25,6 +26,7 @@ pub const Kernels = struct {
             .g64x64_sk = device.getKernel(module, "hix2_dense_gemm_64x64_sk") catch null,
             .g32x64_sk = device.getKernel(module, "hix2_dense_gemm_32x64_sk") catch null,
             .sk_reduce = device.getKernel(module, "hix2_dense_gemm_sk_reduce") catch null,
+            .smalln_f16 = device.getKernel(module, "hix2_dense_gemm_smalln_f16") catch null,
         };
     }
 };

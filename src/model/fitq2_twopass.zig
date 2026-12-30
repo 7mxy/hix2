@@ -37,6 +37,9 @@ pub const PlanInput = struct {
     eff_scale_va: u64,
     out_signs_va: u64,
     scratch_bytes: u64,
+    /// Opt-in for `planMetalTwoPass` callers that implement row chunking (`r0`/`ns` loop).
+    /// Defaults to `false` so unchunked Metal callers fail closed to `null` instead of overflowing scratch.
+    allow_chunk: bool = false,
 };
 
 pub const TwoPassPlan = struct {
@@ -195,8 +198,7 @@ pub fn gemmGridY(ns: u32) u32 {
 }
 
 /// Plans Metal 4 NAX two-pass (`decode_to_i8` -> `pf_nax_i8_bm{32,64}_bn128`).
-/// Metal Pass 2 reads the full decoded matrix `W_i8[r_total, K]` with `split_k = 1`,
-/// so this engages only when `alignUp256(r_total * K) <= scratch_bytes`.
+/// Chunks rows in multiples of 128 when `alignUp256(r_total * K) > scratch_bytes`.
 pub fn planMetalTwoPass(in: PlanInput) ?TwoPassPlan {
     if (!in.enabled) return null;
     const threshold = @max(@as(u32, 1), in.min_m);
@@ -208,7 +210,22 @@ pub fn planMetalTwoPass(in: PlanInput) ?TwoPassPlan {
     const shift_c = shiftCForCode(in.code) orelse return null;
     const unit: f32 = @bitCast(in.unit_bits);
 
-    const w_i8_bytes = alignUp256(@as(u64, in.r_total) * @as(u64, in.k_total));
+    const k64 = @as(u64, in.k_total);
+    const full_w_bytes = alignUp256(@as(u64, in.r_total) * k64);
+    var n_chunk: u32 = in.r_total;
+    if (full_w_bytes > in.scratch_bytes) {
+        if (!in.allow_chunk) return null;
+        const max_fit_rows: u32 = @intCast(@min(@as(u64, in.r_total), in.scratch_bytes / k64));
+        const aligned_rows = (max_fit_rows / 128) * 128;
+        if (aligned_rows == 0) return null;
+        n_chunk = aligned_rows;
+        if (alignUp256(@as(u64, n_chunk) * k64) > in.scratch_bytes) {
+            if (n_chunk <= 128) return null;
+            n_chunk -= 128;
+        }
+    }
+
+    const w_i8_bytes = alignUp256(@as(u64, n_chunk) * k64);
     if (w_i8_bytes > in.scratch_bytes) return null;
 
     const fuse_unrot = in.apply_unrot and in.rot_out == 128 and
@@ -218,7 +235,7 @@ pub fn planMetalTwoPass(in: PlanInput) ?TwoPassPlan {
         .r_total = in.r_total,
         .k_total = in.k_total,
         .n_kt = in.k_total / 16,
-        .n_chunk = in.r_total,
+        .n_chunk = n_chunk,
         .split_k = 1,
         .shift_c = shift_c,
         .unit = unit,
@@ -342,5 +359,11 @@ test "fitq2_twopass: crossover, chunking, split_k, and offset helpers" {
     try std.testing.expect(planMetalTwoPass(m_in) == null);
     m_in.m_tokens = 64;
     m_in.scratch_bytes = 4 * 1024 * 1024;
+    try std.testing.expect(planMetalTwoPass(m_in) == null);
+    m_in.allow_chunk = true;
+    const mp_chunk = planMetalTwoPass(m_in).?;
+    try std.testing.expectEqual(@as(u32, 2048), mp_chunk.n_chunk);
+    try std.testing.expect(mp_chunk.total_scratch_bytes <= m_in.scratch_bytes);
+    m_in.scratch_bytes = 128 * 1024;
     try std.testing.expect(planMetalTwoPass(m_in) == null);
 }

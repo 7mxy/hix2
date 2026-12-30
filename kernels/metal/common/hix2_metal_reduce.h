@@ -191,4 +191,37 @@ static inline uint32_t kir_metal_block_exc_scan_u32(
     return base + w_exc;
 }
 
+// ---------------------------------------------------------------------------
+// SIMD32 FP16 Small-N (1..4 rows) GEMM Row Helper (uint4 loads + FP32 accum)
+// ---------------------------------------------------------------------------
+static inline float kir_metal_dot_f16x8_u4(float4 xl, float4 xh, uint4 wv) {
+    return metal::dot(xl, float4(as_type<half4>(wv.xy))) +
+           metal::dot(xh, float4(as_type<half4>(wv.zw)));
+}
+
+static inline float4 kir_metal_smalln_f16_gemv_row(
+    device const uint4* x4,
+    device const half* w_base,
+    uint32_t n_rows,
+    uint32_t k_cols,
+    uint32_t lane) {
+    const uint32_t k8 = k_cols >> 3;
+    device const uint4* w0 = reinterpret_cast<device const uint4*>(w_base);
+    device const uint4* w1 = (n_rows > 1u) ? reinterpret_cast<device const uint4*>(w_base + uint64_t(1u) * k_cols) : w0;
+    device const uint4* w2 = (n_rows > 2u) ? reinterpret_cast<device const uint4*>(w_base + uint64_t(2u) * k_cols) : w0;
+    device const uint4* w3 = (n_rows > 3u) ? reinterpret_cast<device const uint4*>(w_base + uint64_t(3u) * k_cols) : w0;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint32_t k = lane; k < k8; k += uint32_t(kReduceSimdWidth)) {
+        const uint4 xv = x4[k];
+        const float4 xlf = float4(as_type<half4>(xv.xy));
+        const float4 xhf = float4(as_type<half4>(xv.zw));
+        a0 += kir_metal_dot_f16x8_u4(xlf, xhf, w0[k]);
+        if (n_rows > 1u) a1 += kir_metal_dot_f16x8_u4(xlf, xhf, w1[k]);
+        if (n_rows > 2u) a2 += kir_metal_dot_f16x8_u4(xlf, xhf, w2[k]);
+        if (n_rows > 3u) a3 += kir_metal_dot_f16x8_u4(xlf, xhf, w3[k]);
+    }
+    kir_metal_wave_sum4_f32(a0, a1, a2, a3);
+    return float4(a0, a1, a2, a3);
+}
+
 } // namespace hix2_metal

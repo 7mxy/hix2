@@ -175,10 +175,11 @@ pub fn q4LmDotRowRef(x_i8: []const i8, x_sc: f32, q4_row: []const u8, sc_row: []
 /// Renewal-identity adaptive draft-depth tracker shared by MTP runtimes.
 pub const MtpDepthState = struct {
     token_alpha_ema: f64 = 0.72,
+    alpha_trials_ema: f64 = 1.0,
     initial_alpha: f64 = 0.72,
     alpha_decay: f64 = 0.85,
-    min_alpha: f64 = 0.30,
-    alpha_cooldown_interval: u32 = 24,
+    min_alpha: f64 = 0.40,
+    alpha_cooldown_interval: u32 = 12,
     alpha_cooldown_steps: u32 = 0,
     probe_k: u32 = 2,
     verify_steps: u32 = 0,
@@ -189,6 +190,7 @@ pub const MtpDepthState = struct {
 
     pub fn resetWithPrior(self: *MtpDepthState, prior_alpha: f64) void {
         self.token_alpha_ema = prior_alpha;
+        self.alpha_trials_ema = 1.0;
         self.alpha_cooldown_steps = 0;
         self.verify_steps = 0;
         self.depth0_bypass = false;
@@ -204,22 +206,33 @@ pub const MtpDepthState = struct {
         );
     }
 
-    /// Updates per-token conditional acceptance EMA using the exact renewal identity
-    /// `trials = min(accepted + 1, drafted)` so the estimate is invariant to `drafted`.
+    /// Updates per-token conditional acceptance using the exact unbiased renewal
+    /// ratio-of-EMAs `E[accepted] / E[trials]` where `trials = min(accepted + 1, drafted)`.
+    /// Avoids the Jensen downward bias of averaging per-step `accepted / trials` ratios.
     pub fn observeTokenAlpha(self: *MtpDepthState, accepted: u32, drafted: u32) void {
         if (drafted == 0) return;
         const trials: u32 = if (accepted < drafted) accepted + 1 else drafted;
-        const step_alpha = @as(f64, @floatFromInt(accepted)) / @as(f64, @floatFromInt(trials));
-        driver.observeEmaWithBypass(
-            &self.token_alpha_ema,
-            &self.verify_steps,
-            &self.alpha_cooldown_steps,
-            &self.depth0_bypass,
-            &self.alpha_backoff_shift,
-            step_alpha,
-            self.alpha_decay,
-            self.min_alpha,
-        );
+        const acc_f: f64 = @floatFromInt(accepted);
+        const tri_f: f64 = @floatFromInt(trials);
+        const step_alpha = acc_f / tri_f;
+        const d = self.alpha_decay;
+        const prev_tri = if (self.alpha_trials_ema > 0.0) self.alpha_trials_ema else 1.0;
+        const prev_acc = self.token_alpha_ema * prev_tri;
+        const new_tri = d * prev_tri + (1.0 - d) * tri_f;
+        const new_acc = d * prev_acc + (1.0 - d) * acc_f;
+        const was_bypassed = self.depth0_bypass;
+
+        self.alpha_trials_ema = new_tri;
+        self.token_alpha_ema = if (new_tri > 0.0) new_acc / new_tri else 0.0;
+        if (was_bypassed and step_alpha >= self.min_alpha) {
+            self.token_alpha_ema = @max(self.token_alpha_ema, self.min_alpha);
+        }
+        self.verify_steps +|= 1;
+        self.alpha_cooldown_steps = 0;
+        if (self.token_alpha_ema >= self.min_alpha) {
+            self.depth0_bypass = false;
+            self.alpha_backoff_shift = 0;
+        }
     }
 
     /// Non-mutating adaptive draft length query (used for post-step prefetch planning
@@ -241,18 +254,20 @@ pub const MtpDepthState = struct {
         const a = self.token_alpha_ema;
         var k: u32 = 0;
         if (batch_size == 1) {
-            if (a >= 0.88) {
+            if (a >= 0.92) {
                 k = 7;
-            } else if (a >= 0.82) {
+            } else if (a >= 0.88) {
                 k = 6;
-            } else if (a >= 0.76) {
+            } else if (a >= 0.82) {
                 k = 5;
-            } else if (a >= 0.62) {
+            } else if (a >= 0.74) {
                 k = 4;
-            } else if (a >= 0.44) {
+            } else if (a >= 0.58) {
                 k = 3;
             } else if (a >= self.min_alpha) {
                 k = 2;
+            } else if (a >= 0.22) {
+                k = 1;
             }
         } else if (zero_replay_verify) {
             if (batch_size == 2) {
@@ -441,18 +456,44 @@ test "mtp_core buildQ4LmHeadFromSource streams strips cleanly up to max_hidden" 
 
 test "mtp_core MtpDepthState adaptive K, bypass backoff, argmax tie-break, stop trim, and pool index" {
     var ds = MtpDepthState{};
-    try std.testing.expectEqual(@as(u32, 4), ds.peekAdaptiveK(1, 7, true, 64));
+    try std.testing.expectEqual(@as(u32, 3), ds.peekAdaptiveK(1, 7, true, 64));
     try std.testing.expectEqual(@as(u32, 3), ds.peekAdaptiveK(4, 7, true, 64));
     try std.testing.expectEqual(@as(u32, 2), ds.peekAdaptiveK(8, 7, false, 64));
 
     for (0..30) |_| ds.observeTokenAlpha(0, 4);
     try std.testing.expectEqual(@as(u32, 0), ds.peekAdaptiveK(1, 7, true, 64));
-    for (0..23) |_| try std.testing.expectEqual(@as(u32, 0), ds.selectAdaptiveK(1, 7, true, 64));
+    for (0..11) |_| try std.testing.expectEqual(@as(u32, 0), ds.selectAdaptiveK(1, 7, true, 64));
     try std.testing.expect(ds.depth0_bypass);
     try std.testing.expectEqual(@as(u32, 2), ds.selectAdaptiveK(1, 7, true, 64));
-    try std.testing.expectEqual(@as(u32, 48), ds.effectiveProbeInterval());
-    ds.resetWithPrior(0.90);
+    try std.testing.expectEqual(@as(u32, 24), ds.effectiveProbeInterval());
+    ds.resetWithPrior(0.93);
     try std.testing.expectEqual(@as(u32, 7), ds.peekAdaptiveK(1, 7, true, 64));
+
+    // Exact renewal ratio-of-EMAs eliminates Jensen downward bias across draft depths.
+    var unbiased = MtpDepthState{ .alpha_decay = 0.99 };
+    // Exact geometric(p=0.50) at k=4: E[acc] / E[tri] = 15/30 = 0.500 (whereas E[acc/tri] = 0.3177).
+    var rng = std.Random.DefaultPrng.init(0x5eed);
+    const rand = rng.random();
+    var sum_ema: f64 = 0.0;
+    const n_iters: usize = 4000;
+    for (0..n_iters) |_| {
+        var acc: u32 = 0;
+        for (0..4) |_| {
+            if (rand.float(f64) < 0.50) acc += 1 else break;
+        }
+        unbiased.observeTokenAlpha(acc, 4);
+        if (unbiased.verify_steps > 500) sum_ema += unbiased.token_alpha_ema;
+    }
+    const mean_ema = sum_ema / @as(f64, @floatFromInt(n_iters - 500));
+    try std.testing.expectApproxEqAbs(@as(f64, 0.50), mean_ema, 0.03);
+    // Low-but-viable band [0.22, min_alpha) drops gracefully to k=1 at c=1 instead of AR bypass.
+    var k1_band = MtpDepthState{ .token_alpha_ema = 0.28 };
+    try std.testing.expectEqual(@as(u32, 1), k1_band.selectAdaptiveK(1, 7, true, 64));
+    try std.testing.expect(!k1_band.depth0_bypass);
+    try std.testing.expectEqual(@as(u32, 0), k1_band.peekAdaptiveK(2, 7, true, 64));
+    // Active k=1 uses the exact unbiased update without bypass clamping.
+    k1_band.observeTokenAlpha(1, 1);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.85 * 0.28 + 0.15 * 1.0), k1_band.token_alpha_ema, 1e-9);
 
     try std.testing.expectEqual(@as(u32, 1005), pickGlobalArgmaxPair(&.{ 1.5, 2.0, 2.0 }, &.{ 9, 5, 1 }, &.{ 0, 1000, 2000 }));
 

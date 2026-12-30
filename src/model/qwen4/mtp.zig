@@ -104,10 +104,11 @@ pub const MtpSlotState = struct {
     cooldown_pending: u32 = 0,
     last_req_id: u64 = 0,
     token_alpha_ema: f64 = 0.72,
+    alpha_trials_ema: f64 = 1.0,
     initial_alpha: f64 = 0.72,
     alpha_decay: f64 = 0.85,
-    min_alpha: f64 = 0.30,
-    alpha_cooldown_interval: u32 = 24,
+    min_alpha: f64 = 0.40,
+    alpha_cooldown_interval: u32 = 12,
     alpha_cooldown_steps: u32 = 0,
     probe_k: u32 = 2,
     verify_steps: u32 = 0,
@@ -146,6 +147,7 @@ pub const MtpSlotState = struct {
         self.prefetched_draft_toks = @splat(0);
         self.cooldown_pending = 0;
         self.token_alpha_ema = prior_alpha;
+        self.alpha_trials_ema = 1.0;
         self.alpha_cooldown_steps = 0;
         self.verify_steps = 0;
         self.depth0_bypass = false;
@@ -156,6 +158,7 @@ pub const MtpSlotState = struct {
     fn depthView(self: *MtpSlotState) mtp_core.MtpDepthState {
         return .{
             .token_alpha_ema = self.token_alpha_ema,
+            .alpha_trials_ema = self.alpha_trials_ema,
             .initial_alpha = self.initial_alpha,
             .alpha_decay = self.alpha_decay,
             .min_alpha = self.min_alpha,
@@ -172,6 +175,7 @@ pub const MtpSlotState = struct {
 
     fn applyDepthView(self: *MtpSlotState, d: mtp_core.MtpDepthState) void {
         self.token_alpha_ema = d.token_alpha_ema;
+        self.alpha_trials_ema = d.alpha_trials_ema;
         self.alpha_cooldown_steps = d.alpha_cooldown_steps;
         self.verify_steps = d.verify_steps;
         self.depth0_bypass = d.depth0_bypass;
@@ -208,6 +212,7 @@ pub const MtpSlotState = struct {
     ) u32 {
         const d: mtp_core.MtpDepthState = .{
             .token_alpha_ema = self.token_alpha_ema,
+            .alpha_trials_ema = self.alpha_trials_ema,
             .initial_alpha = self.initial_alpha,
             .alpha_decay = self.alpha_decay,
             .min_alpha = self.min_alpha,
@@ -5443,34 +5448,34 @@ test "mtp observeTokenAlpha renewal invariance and adaptive K 3-7" {
     ms.observeTokenAlpha(5, 5); // 5 / 5 = 1.00
     ms.observeTokenAlpha(3, 4); // 3 / 4 = 0.75
     try std.testing.expect(ms.token_alpha_ema >= 0.76);
-    try std.testing.expectEqual(@as(u32, 5), ms.selectAdaptiveK(1, MAX_MTP_DRAFT, true, 128));
+    try std.testing.expectEqual(@as(u32, 4), ms.selectAdaptiveK(1, MAX_MTP_DRAFT, true, 128));
     try std.testing.expectEqual(@as(u32, 4), ms.selectAdaptiveK(2, MAX_MTP_DRAFT, false, 128));
     try std.testing.expectEqual(@as(u32, 3), ms.selectAdaptiveK(4, MAX_MTP_DRAFT, false, 128));
     try std.testing.expectEqual(@as(u32, 3), ms.selectAdaptiveK(8, MAX_MTP_DRAFT, false, 128));
 
-    // High acceptance (~0.84 / ~0.90) unlocks K=6 and K=7 on solo while capping c>=2 at <=5
-    var high6 = MtpSlotState{ .token_alpha_ema = 0.84 };
+    // High acceptance (~0.89 / ~0.93) unlocks K=6 and K=7 on solo while capping c>=2 at <=5
+    var high6 = MtpSlotState{ .token_alpha_ema = 0.89 };
     try std.testing.expectEqual(@as(u32, 6), high6.selectAdaptiveK(1, MAX_MTP_DRAFT, true, 128));
     try std.testing.expectEqual(@as(u32, 5), high6.selectAdaptiveK(1, 5, true, 128));
     try std.testing.expectEqual(@as(u32, 5), high6.selectAdaptiveK(2, MAX_MTP_DRAFT, true, 128));
     try std.testing.expectEqual(@as(u32, 4), high6.selectAdaptiveK(4, MAX_MTP_DRAFT, true, 128));
 
-    var high7 = MtpSlotState{ .token_alpha_ema = 0.90 };
+    var high7 = MtpSlotState{ .token_alpha_ema = 0.93 };
     try std.testing.expectEqual(@as(u32, 7), high7.selectAdaptiveK(1, MAX_MTP_DRAFT, true, 128));
     try std.testing.expectEqual(@as(u32, 5), high7.selectAdaptiveK(1, 5, true, 128));
     try std.testing.expectEqual(@as(u32, 5), high7.selectAdaptiveK(2, MAX_MTP_DRAFT, true, 128));
     try std.testing.expectEqual(@as(u32, 4), high7.selectAdaptiveK(4, MAX_MTP_DRAFT, true, 128));
     try std.testing.expectEqual(@as(u32, 3), high7.selectAdaptiveK(8, MAX_MTP_DRAFT, true, 128));
 
-    // Mid-acceptance (~0.66) selects K=4 on solo, K=3 on c=2..4
+    // Mid-acceptance (~0.66) selects K=3 on solo, K=3 on c=2..4
     var mid = MtpSlotState{ .token_alpha_ema = 0.66 };
-    try std.testing.expectEqual(@as(u32, 4), mid.selectAdaptiveK(1, MAX_MTP_DRAFT, true, 128));
+    try std.testing.expectEqual(@as(u32, 3), mid.selectAdaptiveK(1, MAX_MTP_DRAFT, true, 128));
     try std.testing.expectEqual(@as(u32, 3), mid.selectAdaptiveK(2, MAX_MTP_DRAFT, false, 128));
     try std.testing.expectEqual(@as(u32, 3), mid.selectAdaptiveK(4, MAX_MTP_DRAFT, false, 128));
 
-    // Lower acceptance (~0.48) selects K=3 on solo, K=0 on high-replay c=4
+    // Lower acceptance (~0.48) selects K=2 on solo, K=0 on high-replay c=4
     var low = MtpSlotState{ .token_alpha_ema = 0.48 };
-    try std.testing.expectEqual(@as(u32, 3), low.selectAdaptiveK(1, MAX_MTP_DRAFT, true, 128));
+    try std.testing.expectEqual(@as(u32, 2), low.selectAdaptiveK(1, MAX_MTP_DRAFT, true, 128));
     try std.testing.expectEqual(@as(u32, 0), low.selectAdaptiveK(4, MAX_MTP_DRAFT, false, 128));
 
     // Zero-replay concurrency (e.g. after forward.zig multi-item banking lands) boosts K at c=2..4
@@ -5604,7 +5609,7 @@ test "mtp depth-0 bypass exponential backoff, peek non-mutation, and prior carry
         try std.testing.expectEqual(@as(u32, 0), batched.alpha_cooldown_steps);
         try std.testing.expectEqual(@as(u5, 0), batched.alpha_backoff_shift);
     }
-    try std.testing.expectEqual(@as(u32, 3), batched.selectAdaptiveK(1, MAX_MTP_DRAFT, true, 128));
+    try std.testing.expectEqual(@as(u32, 2), batched.selectAdaptiveK(1, MAX_MTP_DRAFT, true, 128));
 
     // MtpRuntime.prior floor (0.72 == initial_alpha) prevents low-alpha math/code/long-ctx
     // runs from dragging fresh c=4 requests down below initial_alpha.

@@ -3172,6 +3172,54 @@ pub const Mistral5Engine = struct {
         return null;
     }
 
+    fn ppStageRunBatchStep(
+        ptr: *anyopaque,
+        items: []const pp_coord.BatchDecodeItem,
+        pp_seq: u32,
+        out_tokens: []u32,
+    ) anyerror!void {
+        const self: *Mistral5Engine = @ptrCast(@alignCast(ptr));
+        if (items.len == 0 or items.len > runner_mod.MAX_LOGIT_ROWS) return error.InvalidBatchSize;
+        const do_sample = (out_tokens.len == items.len);
+        var tok_bufs: [runner_mod.MAX_LOGIT_ROWS][1]u32 = undefined;
+        var seq_ptrs: [runner_mod.MAX_LOGIT_ROWS]*types.SeqSlot = undefined;
+        var tok_slices: [runner_mod.MAX_LOGIT_ROWS][]const u32 = undefined;
+        var all_greedy = true;
+        for (items, 0..) |it, bi| {
+            if (it.slot_idx >= self.slots.len) return error.InvalidSlot;
+            const sl = &self.slots[it.slot_idx];
+            sl.in_use = true;
+            sl.sampling = it.sampling;
+            sl.seq.pos = it.pos_start;
+            tok_bufs[bi] = .{it.token};
+            seq_ptrs[bi] = &sl.seq;
+            tok_slices[bi] = &tok_bufs[bi];
+            if (it.sampling.temperature > 0.0 or it.sampling.top_k == 1 or it.sampling.top_p < 1.0) {
+                all_greedy = false;
+            }
+        }
+        self.rn.pp_seq = if (pp_seq == 0) 1 else pp_seq;
+        try self.rn.forwardTokens(seq_ptrs[0..items.len], tok_slices[0..items.len], true, do_sample, null);
+        if (do_sample) {
+            if (all_greedy) {
+                try self.rn.argmaxStepTokens(@intCast(items.len), out_tokens[0..items.len]);
+            } else {
+                for (items, 0..) |it, bi| {
+                    out_tokens[bi] = try self.sampleSingleRow(&self.slots[it.slot_idx], @intCast(bi));
+                }
+            }
+        }
+        for (items, 0..) |it, bi| {
+            const sl = &self.slots[it.slot_idx];
+            sl.seq.pos = it.pos_start + 1;
+            sl.processed_pos = it.pos_start + 1;
+            if (do_sample) {
+                sl.generated_count += 1;
+                sl.pending_tok = out_tokens[bi];
+            }
+        }
+    }
+
     fn ppStageResetSlot(ptr: *anyopaque, slot_idx: usize) void {
         const self: *Mistral5Engine = @ptrCast(@alignCast(ptr));
         if (slot_idx >= self.slots.len) return;
@@ -3200,6 +3248,8 @@ pub const Mistral5Engine = struct {
 
     const pp_stage_vtable = pp_coord.StageHandle.VTable{
         .runStep = ppStageRunStep,
+        .runBatchStep = ppStageRunBatchStep,
+        .max_batch_decode = runner_mod.MAX_LOGIT_ROWS,
         .resetSlot = ppStageResetSlot,
         .snapshotMetrics = ppStageSnapshotMetrics,
         .modelInfo = ppStageModelInfo,

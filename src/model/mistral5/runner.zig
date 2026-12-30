@@ -33,7 +33,7 @@ const Arena = arena_mod.VramArena;
 const pipe_opts: hal.DispatchOpts = .{ .flush_doorbell = false };
 const q_sys: hal.DispatchOpts = .{ .barrier = true, .acquire = .system, .release = .system, .flush_doorbell = false };
 const MAX_DSA_SPLITS: u32 = 64;
-const MAX_LOGIT_ROWS: u32 = 16;
+pub const MAX_LOGIT_ROWS: u32 = 16;
 const MAX_DECODE_M: u32 = 16;
 /// Query rows per indexer launch. `dsa_idx_topk` runs one block per row, so 32 rows left 40 of 72 CUs idle and made the
 /// O(L) selection the dominant long-context prefill cost; 128 rows cost 128*max_seq_len*4 B of scores scratch.

@@ -544,6 +544,8 @@ pub const StageHandle = struct {
             pp_seq: u32,
             out_tokens: []u32,
         ) anyerror!void = null,
+        /// Per-stage cap on items accepted by `runBatchStep`.
+        max_batch_decode: u32 = MAX_PP_BATCH_DECODE,
         resetSlot: *const fn (ptr: *anyopaque, slot_idx: usize) void,
         snapshotMetrics: *const fn (ptr: *anyopaque) api.EngineMetricsSnapshot,
         modelInfo: *const fn (ptr: *anyopaque) backend_mod.ModelInfo,
@@ -835,6 +837,7 @@ pub const PpCoordinator = struct {
     batch_decode_items: [MAX_COORD_SEQS]BatchDecodeItem = undefined,
     batch_decode_out: [MAX_COORD_SEQS]u32 = @splat(0),
     batch_decode_capable: bool = false,
+    max_batch_decode: usize = MAX_PP_BATCH_DECODE,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -865,11 +868,18 @@ pub const PpCoordinator = struct {
             }
         }
         var batch_ok = true;
+        var min_batch_cap: usize = MAX_PP_BATCH_DECODE;
         for (stages_owned) |sh| {
             if (sh.vtable.runBatchStep == null) {
                 batch_ok = false;
                 break;
             }
+            const cap: usize = @intCast(@min(sh.vtable.max_batch_decode, MAX_PP_BATCH_DECODE));
+            if (cap < 2) {
+                batch_ok = false;
+                break;
+            }
+            min_batch_cap = @min(min_batch_cap, cap);
         }
 
         const slots = try allocator.alloc(ActiveSlot, max_seqs);
@@ -895,6 +905,7 @@ pub const PpCoordinator = struct {
             .slots = slots,
             .spec_capable = spec_ok,
             .batch_decode_capable = batch_ok,
+            .max_batch_decode = min_batch_cap,
         };
         errdefer coord.stopAndJoinWorkers();
 
@@ -1547,7 +1558,7 @@ pub const PpCoordinator = struct {
                     .sampling = sl.sampling,
                 };
                 batch_n += 1;
-                if (batch_n == MAX_PP_BATCH_DECODE) {
+                if (batch_n == self.max_batch_decode) {
                     self.batch_decode_rr_cursor = (idx + 1) % b_n_slots;
                     break;
                 }

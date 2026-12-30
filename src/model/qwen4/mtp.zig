@@ -57,10 +57,12 @@ pub const MtpChainGraphKey = struct {
     n_steps: u8,
     use_sparse_mask: u8,
     all_q4_lm: u8,
+    advance_len: u8 = 0,
+    restore_ring: u8 = 0,
     split_cnts: [MAX_MTP_DRAFT]u8 = @splat(0),
 };
 
-pub const MtpChainGraphCache = aql_graph.AqlGraphCache(MtpChainGraphKey, 16, MTP_GRAPH_KA_CAP * 2);
+pub const MtpChainGraphCache = aql_graph.AqlGraphCache(MtpChainGraphKey, 32, MTP_GRAPH_KA_CAP * 2);
 
 pub const MtpBatchItem = struct {
     sl_idx: usize,
@@ -1754,7 +1756,11 @@ pub const MtpRuntime = struct {
                 .hidden_size = H,
                 .inter_size = inter_loc,
             };
-            try engine.device.submitKernelEx(rk.q, rk.k.mtp_moe_gate_up_w8a16, .{ (inter_loc + 1) / 2, m_eff * top_k, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gu_args), null, q_pipe);
+            if (rk.k.is_metal and rk.k.mtp_moe_gate_up_w8a16_r2w4 != null) {
+                try engine.device.submitKernelEx(rk.q, rk.k.mtp_moe_gate_up_w8a16_r2w4.?, .{ (inter_loc + 7) / 8, m_eff * top_k, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gu_args), null, q_pipe);
+            } else {
+                try engine.device.submitKernelEx(rk.q, rk.k.mtp_moe_gate_up_w8a16, .{ (inter_loc + 1) / 2, m_eff * top_k, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gu_args), null, q_pipe);
+            }
             try submitMtpDenseW8(engine, rk, rk.scratch.sh_gu.va, mw.sh_down, rk.scratch.sh_out.va, m_eff, q_par);
             const dn_args = abi.Hix2Qwen4MtpMoeDownW8Args{
                 .x_va = rk.scratch.gu.va,
@@ -3663,6 +3669,531 @@ pub const MtpRuntime = struct {
         return true;
     }
 
+    /// Fuses post-verify MTP advance (`tokens[0..tokens.len]` using `target_s_vas`) and
+    /// `next_k - 1` chained greedy draft steps into a single `MtpChainGraphCache` replay
+    /// so `d0` stays on GPU without an intermediate host round-trip or `waitSignal`.
+    pub fn mtpAdvanceAndDraftGraph(
+        self: *MtpRuntime,
+        engine: anytype,
+        sl_idx: usize,
+        tokens: []const u32,
+        target_s_vas: []const u64,
+        pos_start: u32,
+        next_k: usize,
+        restore_ring: bool,
+        out_toks: []u32,
+    ) !bool {
+        if (tokens.len == 0 or tokens.len > MAX_VERIFY_ROWS) return false;
+        if (next_k <= 1 or next_k > MAX_MTP_DRAFT or out_toks.len < next_k) return false;
+        if (!engine.cfg.enable_graphs or self.ranks[0].qsa_kvstream != null) return false;
+
+        const w: usize = @intCast(engine.tp_world);
+        if (target_s_vas.len < w) return false;
+        const mc = &engine.w.mc;
+        const H: u32 = mc.hidden_size;
+        const HC: u32 = mc.hc_count;
+        const HCH: u32 = HC * H;
+        const i_comp: u32 = mc.indexer_compress_ratio;
+        const eff_budget: u32 = engine.effectiveIndexerBudget();
+        const max_sel: u32 = @max(@as(u32, 1), eff_budget / i_comp);
+        const vocab_size: u32 = mc.vocab_size;
+        const adv_len: u32 = @intCast(tokens.len);
+        const n_draft: usize = next_k - 1;
+        const total_steps: usize = tokens.len + n_draft;
+        const total_patches: usize = 1 + n_draft;
+        if (total_patches > MAX_MTP_DRAFT) return false;
+        if (tokens.len * @as(usize, HCH) * 2 > self.ranks[0].target_s_gather.size) return false;
+
+        var all_q4_lm = true;
+        for (0..w) |r| {
+            const rk = engine.rankAt(r);
+            const rr = &self.ranks[r];
+            if (rr.tok_ids_host.host_ptr == null) return false;
+            if (r == 0 and (rr.out_tok_host.host_ptr == null or next_k * 4 > rr.out_tok_host.size)) return false;
+            if (rk.w.mtp.?.lm_head_q4 == null) all_q4_lm = false;
+        }
+        // Only run when single-pass non-aliases scratch.s safely via target_s_gather copy.
+        for (0..w) |r| {
+            if (target_s_vas[r] == self.ranks[r].target_s_gather.va) return false;
+        }
+        // Fall back to the unfused advance+draft path when `adv_len > 1` and `HC` is odd
+        // (slot 6 copies `HC * 2` bytes via `batch_copy_u32`, so tail-row compaction needs even `HC`).
+        if (adv_len > 1 and (HC & 1) != 0) return false;
+        const tail_sample_only = (adv_len > 1);
+
+        try self.drainAsyncPrefill(engine);
+        engine.stopMegaWorker();
+        engine.stopVerifyMegaWorker();
+
+        const rk0_g = engine.rankAt(0);
+        var chain_key: MtpChainGraphKey = .{
+            .slot_idx = @intCast(sl_idx),
+            .n_steps = @intCast(n_draft),
+            .use_sparse_mask = 0,
+            .all_q4_lm = if (all_q4_lm) 1 else 0,
+            .advance_len = @intCast(adv_len),
+            .restore_ring = if (restore_ring) 1 else 0,
+        };
+        var pos_arr: [MAX_MTP_DRAFT]u32 = @splat(0);
+        var len_arr: [MAX_MTP_DRAFT]u32 = @splat(1);
+        var rand_arr: [MAX_MTP_DRAFT]f32 = @splat(0.0);
+
+        // Patch slot 0 = Phase A (advance `adv_len` tokens starting at `pos_start`).
+        pos_arr[0] = pos_start;
+        len_arr[0] = adv_len;
+        {
+            const seq_len_a: u32 = pos_start + adv_len;
+            const use_sparse_a = forward.qsaUseSparseForSeqLen(seq_len_a, eff_budget, i_comp, util.env.getQsaSharedTopkEnabled());
+            if (use_sparse_a) chain_key.use_sparse_mask |= 1;
+            const span_a: u32 = if (use_sparse_a) @min(seq_len_a, eff_budget) else seq_len_a;
+            if (1 <= engine.max_split_toks and span_a >= 128) {
+                chain_key.split_cnts[0] = @intCast(forward.computeQsaNumSplits(
+                    engine.device,
+                    @intCast(rk0_g.dev_idx),
+                    rk0_g.w.sh.h_kv_local,
+                    1,
+                    span_a,
+                    1,
+                ));
+            }
+        }
+        // Patch slots 1..n_draft = Phase B (chained greedy draft starting at `pos_start + adv_len`).
+        for (0..n_draft) |s| {
+            const pos_s: u32 = pos_start + adv_len + @as(u32, @intCast(s));
+            const seq_len_s: u32 = pos_s + 1;
+            const use_sparse_s = forward.qsaUseSparseForSeqLen(seq_len_s, eff_budget, i_comp, util.env.getQsaSharedTopkEnabled());
+            pos_arr[1 + s] = pos_s;
+            if (use_sparse_s) chain_key.use_sparse_mask |= (@as(u8, 1) << @as(u3, @intCast(1 + s)));
+            const span_s: u32 = if (use_sparse_s) @min(seq_len_s, eff_budget) else seq_len_s;
+            if (1 <= engine.max_split_toks and span_s >= 128) {
+                chain_key.split_cnts[1 + s] = @intCast(forward.computeQsaNumSplits(
+                    engine.device,
+                    @intCast(rk0_g.dev_idx),
+                    rk0_g.w.sh.h_kv_local,
+                    1,
+                    span_s,
+                    1,
+                ));
+            }
+        }
+
+        var need_sfence = false;
+        for (0..w) |r| {
+            const rk = engine.rankAt(r);
+            const rr = &self.ranks[r];
+            try rr.kv_pager.ensureRangeAllLayers(sl_idx, pos_start, total_steps);
+            try rr.kv_pager.syncTablesToDevice(engine.device, &rr.arena);
+
+            const dst: [*]u32 = @ptrCast(@alignCast(rr.tok_ids_host.host_ptr.?));
+            @memcpy(dst[0..tokens.len], tokens);
+
+            // slot 1: snapshot target_s_vas -> rr.target_s_gather (avoids aliasing rk.scratch.s)
+            try rr.prepareD2DCopyDescEx(
+                engine.device,
+                1,
+                target_s_vas[r],
+                rr.target_s_gather.va,
+                tokens.len * @as(usize, HCH) * 2,
+                false,
+            );
+            // slot 4: restore saved indexer ring inside graph preamble so replayGraph stays on Metal 4 fast path
+            if (restore_ring) {
+                try rr.prepareD2DCopyDescEx(
+                    engine.device,
+                    4,
+                    rr.idx_ring_save[sl_idx].va,
+                    rr.idx_k_ring[sl_idx].va,
+                    rr.idx_k_ring[sl_idx].size,
+                    false,
+                );
+            }
+            if (tail_sample_only) {
+                const tail_s_src = rk.scratch.s.va + @as(u64, adv_len - 1) * @as(u64, HCH) * 2;
+                const tail_inj_src = rk.scratch.hc_inj.va + @as(u64, adv_len - 1) * @as(u64, HC) * 2;
+                // slot 2: move tail row of scratch.s -> row 0; slot 6: move tail hc_inj -> row 0.
+                try rr.prepareD2DCopyDescEx(engine.device, 2, tail_s_src, rk.scratch.s.va, @as(usize, HCH) * 2, false);
+                try rr.prepareD2DCopyDescEx(engine.device, 6, tail_inj_src, rk.scratch.hc_inj.va, @as(usize, HC) * 2, false);
+            }
+            // slot 0: persist post-advance last_s_mtp (row 0 after optional tail copy)
+            try rr.prepareD2DCopyDescEx(
+                engine.device,
+                0,
+                rk.scratch.s.va,
+                rr.last_s_mtp.va + @as(u64, sl_idx) * @as(u64, HCH) * 2,
+                @as(usize, HCH) * 2,
+                false,
+            );
+            // slot 3: save post-advance indexer ring before Phase B mutates it
+            try rr.prepareD2DCopyDescEx(
+                engine.device,
+                3,
+                rr.idx_k_ring[sl_idx].va,
+                rr.idx_ring_save[sl_idx].va,
+                rr.idx_k_ring[sl_idx].size,
+                false,
+            );
+            // slot 5: copy all `next_k` drafted tokens `tok_ids[1..1+next_k]` -> `out_tok_host`
+            if (r == 0) {
+                try rr.prepareD2DCopyDescEx(
+                    engine.device,
+                    5,
+                    rk.scratch.tok_ids.va + 4,
+                    rr.out_tok_host.va,
+                    next_k * 4,
+                    false,
+                );
+            }
+            if (rr.aux_descs_buf.host_ptr != null) need_sfence = true;
+        }
+        if (need_sfence) spec.driver.releaseHostFence();
+
+        var caches_g: [abi.HIX2_TP_MAX_WORLD]*MtpChainGraphCache = undefined;
+        var dev_idxs_g: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+        for (0..w) |r| {
+            caches_g[r] = &self.ranks[r].chain_graph_cache;
+            dev_idxs_g[r] = engine.rankAt(r).dev_idx;
+        }
+        const chain_patch_ctx = aql_graph.PatchContext{
+            .pos_per_seq = pos_arr[0..total_patches],
+            .tok_len_per_seq = len_arr[0..total_patches],
+            .rand_per_seq = rand_arr[0..total_patches],
+        };
+        var chain_ctxs: [abi.HIX2_TP_MAX_WORLD]aql_graph.PatchContext = undefined;
+        for (0..w) |r| chain_ctxs[r] = chain_patch_ctx;
+
+        var mrc: aql_graph.MultiRankCapture(abi.HIX2_TP_MAX_WORLD, MtpChainGraphCache) = .{};
+        if (try mrc.prepare(self.allocator, engine.device, caches_g[0..w], engine.tp_queues[0..w], dev_idxs_g[0..w], chain_key)) {
+            if (engine.cfg.enforce_zero_eager_decode) {
+                for (0..w) |r| {
+                    if (!mrc.entries[r].graph.hasRecordedOps()) return error.EagerDecodeForbidden;
+                }
+            }
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                mrc.entries[r].graph.applyPatchContext(chain_patch_ctx);
+                try engine.device.replayGraph(rk.q, &mrc.entries[r].graph, rk.sig);
+            }
+        } else {
+            errdefer mrc.abort(engine.device, engine.tp_queues[0..w], caches_g[0..w]);
+
+            // Phase A: Advance MTP state on `tokens[0..adv_len]` and emit `d0` into `tok_ids[1]`.
+            var sub_out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                const rr = &self.ranks[r];
+                const mw = &(rk.w.mtp.?);
+                sub_out_vas[r] = rk.scratch.sub_out.va;
+
+                // Snapshot target_s -> target_s_gather (slot 1) and optionally restore indexer ring (slot 4)
+                try rr.launchD2DCopySlot(engine.device, rk.q, rk.k.batch_copy_u32, 1, tokens.len * @as(usize, HCH) * 2, q_pipe);
+                if (restore_ring) {
+                    try rr.launchD2DCopySlot(engine.device, rk.q, rk.k.batch_copy_u32, 4, rr.idx_k_ring[sl_idx].size, q_par);
+                }
+
+                try submitMtpEmbedAndFc(engine, rk, rr, rr.tok_ids_host.va, rr.target_s_gather.va, adv_len);
+                try forward.submitHcSublayerIn(engine, rk, mw.attn_hc, adv_len, false);
+                try submitMtpDenseW8(engine, rk, rk.scratch.blk_in.va, mw.q_proj, rk.scratch.qsa_q_gate.va, adv_len, q_pipe);
+                try submitMtpDenseW8(engine, rk, rk.scratch.blk_in.va, mw.k_proj, rk.scratch.qsa_k.va, adv_len, q_par);
+                try submitMtpDenseW8(engine, rk, rk.scratch.blk_in.va, mw.v_proj, rk.scratch.qsa_v.va, adv_len, q_par);
+                try submitMtpDenseW8(engine, rk, rk.scratch.blk_in.va, mw.idx_qk, rk.scratch.qsa_idx_qk.va, adv_len, q_par);
+
+                const max_blks_per_seq: u64 = rr.kv_pager.maxLogicalBlocksForLayer(0);
+                const qsa_kv_va: u64 = rr.kv_pager.kv_pool_slices[0].va;
+                const qsa_bt_va: u64 = rr.kv_pager.block_table_slices[0].va + @as(u64, sl_idx) * max_blks_per_seq * 4;
+                var adv_used_base_scores = false;
+                try submitMtpQsaPrepTopk(
+                    engine,
+                    rk,
+                    rr,
+                    sl_idx,
+                    0,
+                    adv_len,
+                    adv_len,
+                    pos_start,
+                    adv_len,
+                    qsa_kv_va,
+                    0,
+                    0,
+                    0,
+                    0,
+                    qsa_bt_va,
+                    false,
+                    tail_sample_only,
+                    &mrc.entries[r].graph,
+                    0,
+                    0,
+                    false,
+                    &adv_used_base_scores,
+                );
+
+                const attn_toff: u64 = if (tail_sample_only) @as(u64, adv_len - 1) else 0;
+                const attn_pos: u32 = if (tail_sample_only) (pos_start + adv_len - 1) else pos_start;
+                const seq_len_a: u32 = pos_start + adv_len;
+                const use_sparse_a: u32 = if (forward.qsaUseSparseForSeqLen(seq_len_a, eff_budget, i_comp, util.env.getQsaSharedTopkEnabled())) 1 else 0;
+                const span_a: u32 = if (use_sparse_a != 0) @min(seq_len_a, eff_budget) else seq_len_a;
+                const sel_blks_va_a = if (use_sparse_a != 0) rk.scratch.qsa_sel_blocks.va + attn_toff * @as(u64, max_sel) * 4 else 0;
+                const sel_cnts_va_a = if (use_sparse_a != 0) rk.scratch.qsa_sel_counts.va + attn_toff * 4 else 0;
+                const can_split_a: bool = (1 <= engine.max_split_toks) and (span_a >= 128);
+                _ = try forward.submitQsaAttnExResGridPatched(
+                    engine,
+                    rk,
+                    qsa_kv_va,
+                    0,
+                    qsa_bt_va,
+                    sel_blks_va_a,
+                    sel_cnts_va_a,
+                    attn_toff,
+                    1,
+                    1,
+                    attn_pos,
+                    seq_len_a,
+                    use_sparse_a,
+                    max_sel,
+                    span_a,
+                    can_split_a,
+                    can_split_a,
+                    0,
+                    q_pipe,
+                    &mrc.entries[r].graph,
+                    0,
+                    1,
+                    if (tail_sample_only) .last_pos_u32 else .pos_u32,
+                    false,
+                );
+                const o_proj_x_va: u64 = if (tail_sample_only)
+                    rk.scratch.qsa_attn_out.va + @as(u64, adv_len - 1) * @as(u64, mw.o_proj.cols) * 2
+                else
+                    rk.scratch.qsa_attn_out.va;
+                try submitMtpDenseW8(engine, rk, o_proj_x_va, mw.o_proj, rk.scratch.sub_out.va, 1, q_pipe);
+
+                if (tail_sample_only) {
+                    try rr.launchD2DCopySlot(engine.device, rk.q, rk.k.batch_copy_u32, 2, @as(usize, HCH) * 2, q_pipe);
+                    try rr.launchD2DCopySlot(engine.device, rk.q, rk.k.batch_copy_u32, 6, @as(usize, HC) * 2, q_par);
+                }
+            }
+
+            try self.submitMtpMoePhases(engine, 1, sub_out_vas[0..w], false);
+
+            // Persist post-advance last_s_mtp (slot 0) and save indexer ring (slot 3) before Phase B.
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                const rr = &self.ranks[r];
+                const mw = &(rk.w.mtp.?);
+                try rr.launchD2DCopySlot(engine.device, rk.q, rk.k.batch_copy_u32, 0, @as(usize, HCH) * 2, q_pipe);
+                try rr.launchD2DCopySlot(engine.device, rk.q, rk.k.batch_copy_u32, 3, rr.idx_k_ring[sl_idx].size, q_par);
+                try forward.submitHcDownUpFrom(engine, rk, rk.scratch.s_hat.va, mw.final_hc.down.va, 0, mw.final_hc.up.va, rk.scratch.final_h.va, 1);
+                if (!all_q4_lm) {
+                    try forward.submitLmHead(engine, rk, rk.scratch.final_h.va, rk.scratch.logits.va, 1, rk.w.sh.vocab_local, true);
+                }
+            }
+            if (all_q4_lm) {
+                if (w == 1) {
+                    const rk = engine.rankAt(0);
+                    const rr = &self.ranks[0];
+                    try submitMtpQ4LmArgmax(engine, rk, rr, rk.scratch.tok_ids.va + 4, 0);
+                } else {
+                    var val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                    var idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                    var out_tok_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                    var vocab_offs: [abi.HIX2_TP_MAX_WORLD]u32 = @splat(0);
+                    for (0..w) |r| {
+                        const rk = engine.rankAt(r);
+                        const rr = &self.ranks[r];
+                        val_vas[r] = rk.scratch.argmax_tp_val.va;
+                        idx_vas[r] = rk.scratch.argmax_tp_idx.va;
+                        out_tok_vas[r] = rk.scratch.tok_ids.va + 4;
+                        vocab_offs[r] = rk.w.sh.vocab_start;
+                        try submitMtpQ4LmArgmax(engine, rk, rr, rk.scratch.argmax_tp_idx.va, rk.scratch.argmax_tp_val.va);
+                    }
+                    try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], 1, engine.tp_queues[0..w], null);
+                }
+            } else if (w == 1) {
+                const rk = engine.rankAt(0);
+                try submitMtpSoftcapArgmax(engine, rk, rk.scratch.logits.va, rk.scratch.argmax_part_val.va, rk.scratch.argmax_part_idx.va, rk.scratch.tok_ids.va + 4, null, vocab_size, mc.final_logit_softcapping, 1, q_pipe, q_pipe);
+            } else {
+                var val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                var idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                var out_tok_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                var vocab_offs: [abi.HIX2_TP_MAX_WORLD]u32 = @splat(0);
+                for (0..w) |r| {
+                    const rk = engine.rankAt(r);
+                    val_vas[r] = rk.scratch.argmax_tp_val.va;
+                    idx_vas[r] = rk.scratch.argmax_tp_idx.va;
+                    out_tok_vas[r] = rk.scratch.tok_ids.va + 4;
+                    vocab_offs[r] = rk.w.sh.vocab_start;
+                    try submitMtpSoftcapArgmax(engine, rk, rk.scratch.logits.va, rk.scratch.argmax_part_val.va, rk.scratch.argmax_part_idx.va, rk.scratch.argmax_tp_idx.va, rk.scratch.argmax_tp_val.va, rk.w.sh.vocab_local, mc.final_logit_softcapping, 1, q_pipe, q_pipe);
+                }
+                try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], 1, engine.tp_queues[0..w], null);
+            }
+
+            // Phase B: Chained greedy draft `s = 0..n_draft-1`, consuming `d0` from `tok_ids[1]`
+            // and `last_s` from `rk.scratch.s` (row 0) directly on GPU with zero CPU sync.
+            for (0..n_draft) |s| {
+                const pos_s: u32 = pos_arr[1 + s];
+                const seq_len_s: u32 = pos_s + 1;
+                const use_sparse: u32 = if (forward.qsaUseSparseForSeqLen(seq_len_s, eff_budget, i_comp, util.env.getQsaSharedTopkEnabled())) 1 else 0;
+                const span_s: u32 = if (use_sparse != 0) @min(seq_len_s, eff_budget) else seq_len_s;
+                const can_split: bool = (1 <= engine.max_split_toks) and (span_s >= 128);
+                var sub_out_b: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+
+                for (0..w) |r| {
+                    const rk = engine.rankAt(r);
+                    const rr = &self.ranks[r];
+                    const mw = &(rk.w.mtp.?);
+                    sub_out_b[r] = rk.scratch.sub_out.va;
+
+                    const tok_in_va: u64 = rk.scratch.tok_ids.va + @as(u64, s + 1) * 4;
+                    try submitMtpEmbedAndFc(engine, rk, rr, tok_in_va, rk.scratch.s.va, 1);
+
+                    try forward.submitHcSublayerIn(engine, rk, mw.attn_hc, 1, false);
+                    try submitMtpDenseW8(engine, rk, rk.scratch.blk_in.va, mw.q_proj, rk.scratch.qsa_q_gate.va, 1, q_pipe);
+                    try submitMtpDenseW8(engine, rk, rk.scratch.blk_in.va, mw.k_proj, rk.scratch.qsa_k.va, 1, q_par);
+                    try submitMtpDenseW8(engine, rk, rk.scratch.blk_in.va, mw.v_proj, rk.scratch.qsa_v.va, 1, q_par);
+                    try submitMtpDenseW8(engine, rk, rk.scratch.blk_in.va, mw.idx_qk, rk.scratch.qsa_idx_qk.va, 1, q_par);
+
+                    const max_blks_per_seq: u64 = rr.kv_pager.maxLogicalBlocksForLayer(0);
+                    const qsa_kv_va: u64 = rr.kv_pager.kv_pool_slices[0].va;
+                    const qsa_bt_va: u64 = rr.kv_pager.block_table_slices[0].va + @as(u64, sl_idx) * max_blks_per_seq * 4;
+                    var draft_used_base_scores = false;
+                    try submitMtpQsaPrepTopk(
+                        engine,
+                        rk,
+                        rr,
+                        sl_idx,
+                        0,
+                        1,
+                        1,
+                        pos_s,
+                        1,
+                        qsa_kv_va,
+                        0,
+                        0,
+                        0,
+                        0,
+                        qsa_bt_va,
+                        false,
+                        false,
+                        &mrc.entries[r].graph,
+                        @intCast(1 + s),
+                        0,
+                        false,
+                        &draft_used_base_scores,
+                    );
+                    const sel_blks_va = if (use_sparse != 0) rk.scratch.qsa_sel_blocks.va else 0;
+                    const sel_cnts_va = if (use_sparse != 0) rk.scratch.qsa_sel_counts.va else 0;
+                    _ = try forward.submitQsaAttnExRes(
+                        engine,
+                        rk,
+                        qsa_kv_va,
+                        0,
+                        qsa_bt_va,
+                        sel_blks_va,
+                        sel_cnts_va,
+                        0,
+                        1,
+                        pos_s,
+                        seq_len_s,
+                        use_sparse,
+                        max_sel,
+                        span_s,
+                        can_split,
+                        can_split,
+                        0,
+                        q_pipe,
+                        &mrc.entries[r].graph,
+                        @intCast(1 + s),
+                        1,
+                    );
+                    try submitMtpDenseW8(engine, rk, rk.scratch.qsa_attn_out.va, mw.o_proj, rk.scratch.sub_out.va, 1, q_pipe);
+                }
+
+                try self.submitMtpMoePhases(engine, 1, sub_out_b[0..w], false);
+
+                for (0..w) |r| {
+                    const rk = engine.rankAt(r);
+                    const mw = &(rk.w.mtp.?);
+                    try forward.submitHcDownUpFrom(engine, rk, rk.scratch.s_hat.va, mw.final_hc.down.va, 0, mw.final_hc.up.va, rk.scratch.final_h.va, 1);
+                    if (!all_q4_lm) {
+                        try forward.submitLmHead(engine, rk, rk.scratch.final_h.va, rk.scratch.logits.va, 1, rk.w.sh.vocab_local, true);
+                    }
+                }
+                if (all_q4_lm) {
+                    if (w == 1) {
+                        const rk = engine.rankAt(0);
+                        const rr = &self.ranks[0];
+                        try submitMtpQ4LmArgmax(engine, rk, rr, rk.scratch.tok_ids.va + @as(u64, s + 2) * 4, 0);
+                    } else {
+                        var val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                        var idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                        var out_tok_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                        var vocab_offs: [abi.HIX2_TP_MAX_WORLD]u32 = @splat(0);
+                        for (0..w) |r| {
+                            const rk = engine.rankAt(r);
+                            const rr = &self.ranks[r];
+                            val_vas[r] = rk.scratch.argmax_tp_val.va;
+                            idx_vas[r] = rk.scratch.argmax_tp_idx.va;
+                            out_tok_vas[r] = rk.scratch.tok_ids.va + @as(u64, s + 2) * 4;
+                            vocab_offs[r] = rk.w.sh.vocab_start;
+                            try submitMtpQ4LmArgmax(engine, rk, rr, rk.scratch.argmax_tp_idx.va, rk.scratch.argmax_tp_val.va);
+                        }
+                        try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], 1, engine.tp_queues[0..w], null);
+                    }
+                } else if (w == 1) {
+                    const rk = engine.rankAt(0);
+                    const tok_out_va = rk.scratch.tok_ids.va + @as(u64, s + 2) * 4;
+                    try submitMtpSoftcapArgmax(engine, rk, rk.scratch.logits.va, rk.scratch.argmax_part_val.va, rk.scratch.argmax_part_idx.va, tok_out_va, null, vocab_size, mc.final_logit_softcapping, 1, q_pipe, q_pipe);
+                } else {
+                    var val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                    var idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                    var out_tok_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                    var vocab_offs: [abi.HIX2_TP_MAX_WORLD]u32 = @splat(0);
+                    for (0..w) |r| {
+                        const rk = engine.rankAt(r);
+                        val_vas[r] = rk.scratch.argmax_tp_val.va;
+                        idx_vas[r] = rk.scratch.argmax_tp_idx.va;
+                        out_tok_vas[r] = rk.scratch.tok_ids.va + @as(u64, s + 2) * 4;
+                        vocab_offs[r] = rk.w.sh.vocab_start;
+                        try submitMtpSoftcapArgmax(engine, rk, rk.scratch.logits.va, rk.scratch.argmax_part_val.va, rk.scratch.argmax_part_idx.va, rk.scratch.argmax_tp_idx.va, rk.scratch.argmax_tp_val.va, rk.w.sh.vocab_local, mc.final_logit_softcapping, 1, q_pipe, q_pipe);
+                    }
+                    try engine.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_tok_vas[0..w], vocab_offs[0..w], 1, engine.tp_queues[0..w], null);
+                }
+            }
+
+            // Epilogue: copy all `next_k` drafted tokens `tok_ids[1..1+next_k]` -> `out_tok_host` (slot 5).
+            {
+                const rk0_ep = engine.rankAt(0);
+                const rr0_ep = &self.ranks[0];
+                try rr0_ep.launchD2DCopySlot(engine.device, rk0_ep.q, rk0_ep.k.batch_copy_u32, 5, next_k * 4, .{
+                    .barrier = true,
+                    .acquire = .agent,
+                    .release = .system,
+                    .flush_doorbell = false,
+                });
+            }
+
+            try mrc.endAndPatchAll(engine.device, engine.tp_queues[0..w], chain_ctxs[0..w]);
+            if (engine.cfg.enforce_zero_eager_decode) {
+                for (0..w) |r| {
+                    if (!mrc.entries[r].graph.hasRecordedOps()) return error.EagerDecodeForbidden;
+                }
+            }
+            for (0..w) |r| {
+                const rk = engine.rankAt(r);
+                try engine.device.replayGraph(rk.q, &mrc.entries[r].graph, rk.sig);
+            }
+        }
+
+        for (0..w) |r| {
+            const rk = engine.rankAt(r);
+            try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+        }
+
+        spec.driver.acquireHostFence();
+        const ptr: [*]const u32 = @ptrCast(@alignCast(self.ranks[0].out_tok_host.host_ptr.?));
+        @memcpy(out_toks[0..next_k], ptr[0..next_k]);
+        return true;
+    }
+
     pub fn mtpDraftChainGreedy(
         self: *MtpRuntime,
         engine: anytype,
@@ -4682,7 +5213,19 @@ pub const MtpRuntime = struct {
         const saved_req_id = ms.last_req_id;
         const slot_alive = try spec.driver.emitAndRecordTokens(engine, sl, saved_req_id, draft_toks[0..k_draft], n_accepted, bonus_or_fix_tok, &emit_toks);
 
-        if (k_draft > 1) {
+        const next_rem_toks: usize = sl.sampling.max_tokens -| sl.generated_count;
+        const next_rem_seq: usize = engine.cfg.max_seq_len -| (sl.history.items.len + 1);
+        const next_max_room: usize = @min(next_rem_toks, next_rem_seq);
+        const next_zero_replay = engine.supportsVerifyMegakernelForSlot(sl, self.max_draft_cap + 1) or slotSupportsBankedVerify(engine, sl);
+        const next_k: usize = if (!slot_alive or k0_verify or can_k0_verify_tail or next_max_room <= 1 or sl.processed_pos + (@as(usize, self.max_draft_cap) + 1) + 2 >= engine.cfg.max_seq_len)
+            0
+        else
+            @intCast(ms.peekAdaptiveK(1, self.max_draft_cap, next_zero_replay, next_max_room));
+        const try_fused_post = slot_alive and !k0_verify and !can_k0_verify_tail and !is_stoch and next_k > 1 and engine.cfg.enable_graphs and self.ranks[0].qsa_kvstream == null;
+        const prefer_mega = try_fused_post and engine.cfg.enable_megakernel and (self.ranks[0].mtp_mega_state_buf != null);
+        const try_fused_graph = try_fused_post and !prefer_mega;
+        var ring_restored = false;
+        if (k_draft > 1 and !try_fused_graph) {
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
                 const rr = &self.ranks[r];
@@ -4698,6 +5241,7 @@ pub const MtpRuntime = struct {
                     q_pipe,
                 );
             }
+            ring_restored = true;
         }
         for (self.ranks) |*rr| rr.kv_pager.truncateSequence(sl.slot_idx, local_pos_before);
 
@@ -4707,27 +5251,54 @@ pub const MtpRuntime = struct {
                 var advanced_mega = false;
                 var fused_draft_toks: [MAX_MTP_DRAFT]u32 = @splat(0);
                 var fused_k: usize = 0;
-                const next_rem_toks: usize = sl.sampling.max_tokens -| sl.generated_count;
-                const next_rem_seq: usize = engine.cfg.max_seq_len -| (sl.history.items.len + 1);
-                const next_max_room: usize = @min(next_rem_toks, next_rem_seq);
-                const next_zero_replay = engine.supportsVerifyMegakernelForSlot(sl, self.max_draft_cap + 1) or slotSupportsBankedVerify(engine, sl);
-                const next_k: usize = if (next_max_room <= 1 or sl.processed_pos + (@as(usize, self.max_draft_cap) + 1) + 2 >= engine.cfg.max_seq_len)
-                    0
-                else
-                    @intCast(ms.peekAdaptiveK(1, self.max_draft_cap, next_zero_replay, next_max_room));
-                if (!is_stoch and next_k > 1 and engine.cfg.enable_graphs and self.ranks[0].qsa_kvstream == null) {
-                    if (try self.mtpAdvanceAndDraftMega(
-                        engine,
-                        sl.slot_idx,
-                        emit_toks[0..commit_n],
-                        target_s_vas[0..w],
-                        @intCast(local_pos_before),
-                        next_k,
-                        &fused_draft_toks,
-                    )) {
-                        advanced_mega = true;
-                        d0 = fused_draft_toks[0];
-                        fused_k = next_k;
+                if (try_fused_post) {
+                    if (prefer_mega) {
+                        if (try self.mtpAdvanceAndDraftMega(
+                            engine,
+                            sl.slot_idx,
+                            emit_toks[0..commit_n],
+                            target_s_vas[0..w],
+                            @intCast(local_pos_before),
+                            next_k,
+                            &fused_draft_toks,
+                        )) {
+                            advanced_mega = true;
+                            d0 = fused_draft_toks[0];
+                            fused_k = next_k;
+                        }
+                    }
+                    if (!advanced_mega) {
+                        if (try self.mtpAdvanceAndDraftGraph(
+                            engine,
+                            sl.slot_idx,
+                            emit_toks[0..commit_n],
+                            target_s_vas[0..w],
+                            @intCast(local_pos_before),
+                            next_k,
+                            k_draft > 1 and !ring_restored,
+                            &fused_draft_toks,
+                        )) {
+                            advanced_mega = true;
+                            ring_restored = true;
+                            d0 = fused_draft_toks[0];
+                            fused_k = next_k;
+                        } else if (k_draft > 1 and !ring_restored) {
+                            for (0..w) |r| {
+                                const rk = engine.rankAt(r);
+                                const rr = &self.ranks[r];
+                                try rr.submitD2DCopy(
+                                    engine.device,
+                                    rk.q,
+                                    rk.k.batch_copy_u32,
+                                    4,
+                                    rr.idx_ring_save[sl.slot_idx].va,
+                                    rr.idx_k_ring[sl.slot_idx].va,
+                                    rr.idx_k_ring[sl.slot_idx].size,
+                                    q_pipe,
+                                );
+                            }
+                            ring_restored = true;
+                        }
                     }
                 }
                 if (!advanced_mega and !is_stoch) {

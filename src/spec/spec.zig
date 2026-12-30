@@ -58,6 +58,8 @@ pub const MtpStepsMode = enum(u8) {
     k1 = 1,
     k2 = 2,
     k3 = 3,
+    k4 = 4,
+    k5 = 5,
 };
 
 pub fn parseMtpStepsMode(raw: []const u8) !MtpStepsMode {

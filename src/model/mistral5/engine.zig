@@ -112,7 +112,7 @@ pub fn resolvedMtpMaxKForMode(
         .auto => if (mc.mtp_depth > 0) @min(mc.mtp_depth, types.MAX_MTP_K) else types.MAX_MTP_K,
         .k1 => 1,
         .k2 => 2,
-        .k3 => 3,
+        .k3, .k4, .k5 => 3,
     };
     const cfg_cap: u32 = if (cfg.mtp_max_k > 0) @min(cfg.mtp_max_k, types.MAX_MTP_K) else types.MAX_MTP_K;
     const max_m_cap: u32 = if (cfg.max_chunk > 1) @min(types.MAX_MTP_K, cfg.max_chunk - 1) else 0;

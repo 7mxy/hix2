@@ -16,6 +16,7 @@ const arena_mod = @import("../../mem/arena.zig");
 const arch_spec = @import("../../gpu/arch_spec.zig");
 const model_config = @import("../../loader/model_config.zig");
 const ds41_cfg = @import("config.zig");
+const mega_diag = @import("../mega_diag.zig");
 
 pub const MEGA_MAX_CTAS: u32 = 96;
 pub const MEGA_MAX_M: u32 = 8;
@@ -23,7 +24,7 @@ pub const MEGA_MAX_COMPRESS_LEVELS: usize = 4;
 pub const MEGA_MAX_INDEX_LEVELS: usize = 16;
 pub const MEGA_TIMEOUT_MS: u32 = 5000;
 pub const MEGA_SYNC_WORDS: usize = abi.HIX2_MEGA_SYNC_WORDS;
-pub const MEGA_ABORT_BYTE_OFF: usize = 128 * 4;
+pub const MEGA_ABORT_BYTE_OFF: usize = abi.HIX2_MEGA_ABORT_BYTE_OFF;
 pub const MEGA_BLOCK_THREADS: u32 = 256;
 
 pub const CMD_NONE: u32 = 0;
@@ -752,12 +753,35 @@ pub fn Ds41MegakernelSessionFor(comptime MaxM: u32) type {
             return seq;
         }
 
+        pub fn readBarrierAbortDiag(self: *const Self) ?mega_diag.MegaAbortDiag {
+            var buf: [abi.HIX2_MEGA_SYNC_BYTES]u8 = @splat(0);
+            if (self.gen_slice.size < buf.len) return null;
+            self.sync_arena.copyOut(self.device, &buf, self.gen_slice) catch return null;
+            return mega_diag.decode(&buf);
+        }
+
         pub fn finishStep(self: *Self, q: hal.QueueHandle, sig: *hal.Signal, seq: u64) !StepResult {
             // Give the GPU-side bounded timeout (MEGA_TIMEOUT_MS) headroom to write STATUS_ABORT cleanly.
-            try self.device.waitSignal(q, sig, @as(u64, MEGA_TIMEOUT_MS + 3000) * 1_000_000);
+            self.device.waitSignal(q, sig, @as(u64, MEGA_TIMEOUT_MS + 3000) * 1_000_000) catch |err| {
+                if (self.readBarrierAbortDiag()) |d| {
+                    mega_diag.logAbort("deepseek41 mega", self.dev_idx, d);
+                    return error.BarrierAborted;
+                }
+                std.log.err("deepseek41 mega waitSignal failed: dev={d} seq={d} err={s} abort=false", .{
+                    self.dev_idx, seq, @errorName(err),
+                });
+                return err;
+            };
             const pkt: *const Hix2Ds41StepPacket = @ptrCast(@alignCast(self.pkt_buf.host_ptr.?));
             const done = @atomicLoad(u64, &pkt.done_seq, .acquire);
             if (done != seq or pkt.status != STATUS_OK) {
+                if (self.readBarrierAbortDiag()) |d| {
+                    mega_diag.logAbort("deepseek41 mega", self.dev_idx, d);
+                } else {
+                    std.log.err("deepseek41 mega step aborted: dev={d} seq={d} done={d} status={d} abort=false", .{
+                        self.dev_idx, seq, done, pkt.status,
+                    });
+                }
                 return .{
                     .preds = pkt.preds,
                     .status = STATUS_ABORT,

@@ -168,7 +168,10 @@ __device__ __forceinline__ void hix2_mega_barrier_sync(
                                 wall_timed_out = (now_lo - t0_lo) >= static_cast<uint32_t>(HIX2_MEGA_BARRIER_MAX_TICKS);
                             }
                         }
-                        if (__builtin_expect(wall_timed_out || spins >= HIX2_MEGA_BARRIER_MAX_SPINS, 0)) {
+                        const bool timed_out = (WallTimeout && !IsIdleSync)
+                            ? wall_timed_out
+                            : (spins >= HIX2_MEGA_BARRIER_MAX_SPINS);
+                        if (__builtin_expect(timed_out, 0)) {
                             const uint32_t cta = hix2_uniform_u32<false>(hix2_phase_u32(static_cast<uint32_t>(blockIdx.x)));
                             const bool allow_timeout = !IsIdleSync || (cta == 0u);
                             if (allow_timeout) {
@@ -315,7 +318,10 @@ __device__ __forceinline__ bool hix2_mega_barrier_sync_striped_slow(
                             }
                         }
                     }
-                    if (__builtin_expect(wall_timed_out || spins >= HIX2_MEGA_BARRIER_MAX_SPINS, 0)) {
+                    const bool timed_out = (WallTimeout && !is_idle_sync)
+                        ? wall_timed_out
+                        : (spins >= HIX2_MEGA_BARRIER_MAX_SPINS);
+                    if (__builtin_expect(timed_out, 0)) {
                         const bool allow_timeout = !is_idle_sync ||
                             (hix2_uniform_u32<false>(hix2_phase_u32(cta)) == 0u);
                         if (allow_timeout) {
@@ -512,7 +518,14 @@ __device__ __forceinline__ bool hix2_mega_p2p_sync_fused(
             hix2_p2p_announce_fast<false>(ps, rank, world, seq);
             if (hix2_mega_p2p_wait_peers_bounded(ps, rank, world, seq, timeout_ticks_override)) {
                 asm volatile("s_waitcnt vmcnt(0)\n\ts_waitcnt_vscnt null, 0" ::: "memory");
-                hix2_store_u32_glc(gen + HIX2_MEGA_ABORT_WORD_OFF, 1u);
+                hix2_mega_record_abort(
+                    gen,
+                    HIX2_MEGA_ABORT_GRID,
+                    0xFFFFu,
+                    static_cast<uint32_t>(blockIdx.x),
+                    hix2_load_u32_glc(gen),
+                    hix2_load_u32_glc(ctr),
+                    seq);
                 next_lds = next_gen | kHix2MegaAbortBit;
             }
             asm volatile("s_waitcnt vmcnt(0)\n\ts_waitcnt_vscnt null, 0" ::: "memory");
@@ -542,7 +555,14 @@ __device__ __forceinline__ bool hix2_mega_p2p_sync_fused(
                             const bool is_cta0 = (hix2_uniform_u32<false>(hix2_phase_u32(static_cast<uint32_t>(blockIdx.x))) == 0u);
                             if (is_cta0) {
                                 asm volatile("s_waitcnt vmcnt(0)\n\ts_waitcnt_vscnt null, 0" ::: "memory");
-                                hix2_store_u32_glc(gen + HIX2_MEGA_ABORT_WORD_OFF, 1u);
+                                hix2_mega_record_abort(
+                                    gen,
+                                    HIX2_MEGA_ABORT_GRID,
+                                    0xFFFFu,
+                                    0u,
+                                    hix2_load_u32_glc(gen),
+                                    hix2_load_u32_glc(ctr),
+                                    seq);
                                 hix2_g_atomic_store_sys_u32(reinterpret_cast<G_PTR(uint32_t)>(ps->timeout_va), 1u);
                                 next_lds = next_gen | kHix2MegaAbortBit;
                                 break;
@@ -553,7 +573,14 @@ __device__ __forceinline__ bool hix2_mega_p2p_sync_fused(
                 if (__builtin_expect(spins >= HIX2_MEGA_BARRIER_MAX_SPINS, 0)) {
                     const bool is_cta0 = (hix2_uniform_u32<false>(hix2_phase_u32(static_cast<uint32_t>(blockIdx.x))) == 0u);
                     if (is_cta0) {
-                        hix2_store_u32_glc(gen + HIX2_MEGA_ABORT_WORD_OFF, 1u);
+                        hix2_mega_record_abort(
+                            gen,
+                            HIX2_MEGA_ABORT_GRID,
+                            0xFFFFu,
+                            0u,
+                            hix2_load_u32_glc(gen),
+                            hix2_load_u32_glc(ctr),
+                            seq);
                         next_lds = next_gen | kHix2MegaAbortBit;
                         break;
                     }
@@ -661,7 +688,14 @@ __device__ __forceinline__ bool hix2_mega_p2p_sync_mask_fused(
             hix2_p2p_announce_mask_fast<false>(ps, rank, peer_mask, seq);
             if (hix2_mega_p2p_wait_mask_bounded(ps, rank, peer_mask, seq, timeout_ticks_override)) {
                 asm volatile("s_waitcnt vmcnt(0)\n\ts_waitcnt_vscnt null, 0" ::: "memory");
-                hix2_store_u32_glc(gen + HIX2_MEGA_ABORT_WORD_OFF, 1u);
+                hix2_mega_record_abort(
+                    gen,
+                    HIX2_MEGA_ABORT_GRID,
+                    0xFFFFu,
+                    static_cast<uint32_t>(blockIdx.x),
+                    hix2_load_u32_glc(gen),
+                    hix2_load_u32_glc(ctr),
+                    seq);
                 next_lds = next_gen | kHix2MegaAbortBit;
             }
             asm volatile("s_waitcnt vmcnt(0)\n\ts_waitcnt_vscnt null, 0" ::: "memory");
@@ -691,7 +725,14 @@ __device__ __forceinline__ bool hix2_mega_p2p_sync_mask_fused(
                             const bool is_cta0 = (hix2_uniform_u32<false>(hix2_phase_u32(static_cast<uint32_t>(blockIdx.x))) == 0u);
                             if (is_cta0) {
                                 asm volatile("s_waitcnt vmcnt(0)\n\ts_waitcnt_vscnt null, 0" ::: "memory");
-                                hix2_store_u32_glc(gen + HIX2_MEGA_ABORT_WORD_OFF, 1u);
+                                hix2_mega_record_abort(
+                                    gen,
+                                    HIX2_MEGA_ABORT_GRID,
+                                    0xFFFFu,
+                                    0u,
+                                    hix2_load_u32_glc(gen),
+                                    hix2_load_u32_glc(ctr),
+                                    seq);
                                 hix2_g_atomic_store_sys_u32(reinterpret_cast<G_PTR(uint32_t)>(ps->timeout_va), 1u);
                                 next_lds = next_gen | kHix2MegaAbortBit;
                                 break;
@@ -702,7 +743,14 @@ __device__ __forceinline__ bool hix2_mega_p2p_sync_mask_fused(
                 if (__builtin_expect(spins >= HIX2_MEGA_BARRIER_MAX_SPINS, 0)) {
                     const bool is_cta0 = (hix2_uniform_u32<false>(hix2_phase_u32(static_cast<uint32_t>(blockIdx.x))) == 0u);
                     if (is_cta0) {
-                        hix2_store_u32_glc(gen + HIX2_MEGA_ABORT_WORD_OFF, 1u);
+                        hix2_mega_record_abort(
+                            gen,
+                            HIX2_MEGA_ABORT_GRID,
+                            0xFFFFu,
+                            0u,
+                            hix2_load_u32_glc(gen),
+                            hix2_load_u32_glc(ctr),
+                            seq);
                         next_lds = next_gen | kHix2MegaAbortBit;
                         break;
                     }

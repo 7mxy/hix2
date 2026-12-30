@@ -13,6 +13,7 @@ const expert_pager = @import("../../mem/expert_pager.zig");
 const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 const hi2_v7_pack = @import("hi2_v7_pack.zig");
 const inkling2_expert_pager = @import("expert_pager.zig");
+const mega_diag = @import("../mega_diag.zig");
 const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const fitq2_loader = @import("fitq2_loader.zig");
 const model_config = @import("../../loader/model_config.zig");
@@ -3071,11 +3072,15 @@ pub const MegaModel = struct {
         self.worker_bound_seq = seq_idx;
     }
 
-    pub fn readBarrierAbort(self: *const MegaModel) bool {
+    pub fn readBarrierAbortDiag(self: *const MegaModel) ?mega_diag.MegaAbortDiag {
         var buf: [abi.HIX2_MEGA_SYNC_BYTES]u8 = @splat(0);
-        if (self.barrier_gen_slice.size < buf.len) return false;
-        self.arena.copyOut(self.device, &buf, self.barrier_gen_slice) catch return false;
-        return std.mem.readInt(u32, buf[abi.HIX2_MEGA_ABORT_BYTE_OFF..][0..4], .little) != 0;
+        if (self.barrier_gen_slice.size < buf.len) return null;
+        self.arena.copyOut(self.device, &buf, self.barrier_gen_slice) catch return null;
+        return mega_diag.decode(&buf);
+    }
+
+    pub fn readBarrierAbort(self: *const MegaModel) bool {
+        return self.readBarrierAbortDiag() != null;
     }
 
     pub fn submitMegakernel(
@@ -3198,7 +3203,13 @@ pub const MegaModel = struct {
     pub fn waitRingDecodeStep(self: *MegaModel, doorbell_id: u64) !PersistentDecodeOut {
         const pkt: *volatile abi.Hix2StepPacket = @ptrCast(@alignCast(self.pkt_buf.host_ptr.?));
         pollRingComplete(pkt, doorbell_id, 10_000_000_000) catch |err| {
-            if (self.readBarrierAbort()) return error.BarrierAborted;
+            if (self.readBarrierAbortDiag()) |d| {
+                mega_diag.logAbort("inkling2 mega", self.dev_idx, d);
+                return error.BarrierAborted;
+            }
+            std.log.err("inkling2 mega waitRingDecodeStep failed: dev={d} doorbell={d} err={s} abort=false", .{
+                self.dev_idx, doorbell_id, @errorName(err),
+            });
             return err;
         };
         return .{

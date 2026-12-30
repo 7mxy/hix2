@@ -5,6 +5,7 @@ const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const model_config = @import("../../loader/model_config.zig");
 const moe_routing = @import("moe_routing.zig");
+const mega_diag = @import("../mega_diag.zig");
 
 const nowNs = util.common.nowNs;
 
@@ -887,15 +888,19 @@ pub const Qwen4MegaWorker = struct {
         return seq;
     }
 
-    pub fn readBarrierAbort(self: *const Qwen4MegaWorker) bool {
+    pub fn readBarrierAbortDiag(self: *const Qwen4MegaWorker) ?mega_diag.MegaAbortDiag {
         var buf: [abi.HIX2_MEGA_SYNC_BYTES]u8 = @splat(0);
-        if (self.barrier_gen_slice.size < buf.len) return false;
+        if (self.barrier_gen_slice.size < buf.len) return null;
         self.mega_arena.copyOut(self.device, &buf, .{
             .va = self.barrier_gen_slice.va,
             .offset = self.barrier_gen_slice.offset,
             .size = buf.len,
-        }) catch return false;
-        return std.mem.readInt(u32, buf[abi.HIX2_MEGA_ABORT_BYTE_OFF..][0..4], .little) != 0;
+        }) catch return null;
+        return mega_diag.decode(&buf);
+    }
+
+    pub fn readBarrierAbort(self: *const Qwen4MegaWorker) bool {
+        return self.readBarrierAbortDiag() != null;
     }
 
     pub fn checkStepPacketStatus(status: u32, barrier_aborted: bool) !void {
@@ -911,7 +916,14 @@ pub const Qwen4MegaWorker = struct {
             const cur = @atomicLoad(u64, @as(*const u64, @ptrCast(@volatileCast(&pkt.complete_seq))), .acquire);
             if (cur >= seq) break;
             if ((spin_i & 255) == 0 and (nowNs() - t0) > 10_000_000_000) {
-                if (self.readBarrierAbort()) return error.BarrierAborted;
+                const diag = self.readBarrierAbortDiag();
+                if (diag) |d| {
+                    mega_diag.logAbort("qwen4 mega", self.dev_idx, d);
+                    return error.BarrierAborted;
+                }
+                std.log.err("qwen4 mega waitStep timeout: dev={d} seq={d} complete_seq={d} cmd={d} status={d} abort=false", .{
+                    self.dev_idx, seq, cur, pkt.cmd, pkt.status,
+                });
                 return error.Timeout;
             }
             spin_i +%= 1;
@@ -919,7 +931,15 @@ pub const Qwen4MegaWorker = struct {
         }
         if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
         if (pkt.status != abi.HIX2_QWEN4_STEP_STATUS_OK) {
-            try checkStepPacketStatus(pkt.status, self.readBarrierAbort());
+            const diag = self.readBarrierAbortDiag();
+            if (diag) |d| {
+                mega_diag.logAbort("qwen4 mega", self.dev_idx, d);
+            } else {
+                std.log.err("qwen4 mega step failed: dev={d} seq={d} status={d} abort=false", .{
+                    self.dev_idx, seq, pkt.status,
+                });
+            }
+            try checkStepPacketStatus(pkt.status, diag != null);
         }
         self.steps_executed += 1;
         self.session_steps_executed += 1;
@@ -1711,7 +1731,12 @@ pub const Qwen4VerifyMegaWorker = struct {
         return self.finishRunOnceStep(seq);
     }
 
-    pub fn readBarrierAbort(self: *const Qwen4VerifyMegaWorker) bool {
+    pub const VerifyAbortHit = struct {
+        region_off: usize,
+        diag: mega_diag.MegaAbortDiag,
+    };
+
+    pub fn readBarrierAbortDiag(self: *const Qwen4VerifyMegaWorker) ?VerifyAbortHit {
         const sync_b: usize = abi.HIX2_MEGA_SYNC_BYTES;
         const reg_b: usize = 2 * sync_b + 1024;
         var buf: [abi.HIX2_MEGA_SYNC_BYTES]u8 = @splat(0);
@@ -1732,9 +1757,15 @@ pub const Qwen4VerifyMegaWorker = struct {
                 .offset = self.barrier_gen_slice.offset + reg_off,
                 .size = buf.len,
             }) catch continue;
-            if (std.mem.readInt(u32, buf[abi.HIX2_MEGA_ABORT_BYTE_OFF..][0..4], .little) != 0) return true;
+            if (mega_diag.decode(&buf)) |d| {
+                return .{ .region_off = reg_off, .diag = d };
+            }
         }
-        return false;
+        return null;
+    }
+
+    pub fn readBarrierAbort(self: *const Qwen4VerifyMegaWorker) bool {
+        return self.readBarrierAbortDiag() != null;
     }
 
     pub fn waitStep(self: *Qwen4VerifyMegaWorker, seq: u64) !VerifyStepOut {
@@ -1745,11 +1776,17 @@ pub const Qwen4VerifyMegaWorker = struct {
             const cur = @atomicLoad(u64, @as(*const u64, @ptrCast(@volatileCast(&pkt.done_seq))), .acquire);
             if (cur >= seq) break;
             if ((spin_i & 255) == 0 and (nowNs() - t0) > 10_000_000_000) {
-                const ab = self.readBarrierAbort();
-                std.log.err("verify_mega waitStep timeout: dev={d} seq={d} done_seq={d} cmd={d} status={d} m={d} slot={d} pos={d} abort={}", .{
-                    self.dev_idx, seq, cur, pkt.cmd, pkt.status, pkt.m_tokens, pkt.slot_idx, pkt.pos_start, ab,
+                const hit = self.readBarrierAbortDiag();
+                if (hit) |h| {
+                    std.log.err("verify_mega waitStep barrier abort: dev={d} region_off={d} seq={d} done_seq={d} cmd={d} status={d} m={d} slot={d} pos={d}", .{
+                        self.dev_idx, h.region_off, seq, cur, pkt.cmd, pkt.status, pkt.m_tokens, pkt.slot_idx, pkt.pos_start,
+                    });
+                    mega_diag.logAbort("verify_mega", self.dev_idx, h.diag);
+                    return error.BarrierAborted;
+                }
+                std.log.err("verify_mega waitStep timeout: dev={d} seq={d} done_seq={d} cmd={d} status={d} m={d} slot={d} pos={d} abort=false", .{
+                    self.dev_idx, seq, cur, pkt.cmd, pkt.status, pkt.m_tokens, pkt.slot_idx, pkt.pos_start,
                 });
-                if (ab) return error.BarrierAborted;
                 return error.Timeout;
             }
             spin_i +%= 1;
@@ -1757,7 +1794,18 @@ pub const Qwen4VerifyMegaWorker = struct {
         }
         if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
         if (pkt.status != abi.HIX2_QWEN4_STEP_STATUS_OK) {
-            try Qwen4MegaWorker.checkStepPacketStatus(pkt.status, self.readBarrierAbort());
+            const hit = self.readBarrierAbortDiag();
+            if (hit) |h| {
+                std.log.err("verify_mega step barrier abort: dev={d} region_off={d} seq={d} status={d} m={d} slot={d} pos={d}", .{
+                    self.dev_idx, h.region_off, seq, pkt.status, pkt.m_tokens, pkt.slot_idx, pkt.pos_start,
+                });
+                mega_diag.logAbort("verify_mega", self.dev_idx, h.diag);
+            } else {
+                std.log.err("verify_mega step failed: dev={d} seq={d} status={d} m={d} slot={d} pos={d} abort=false", .{
+                    self.dev_idx, seq, pkt.status, pkt.m_tokens, pkt.slot_idx, pkt.pos_start,
+                });
+            }
+            try Qwen4MegaWorker.checkStepPacketStatus(pkt.status, hit != null);
         }
         var preds: [abi.HIX2_QWEN4_VERIFY_MAX_M]u32 = undefined;
         for (0..abi.HIX2_QWEN4_VERIFY_MAX_M) |ti| {

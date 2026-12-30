@@ -289,7 +289,7 @@ __device__ __forceinline__ bool mega_p2p_sync_fused(
                 __HIP_MEMORY_SCOPE_SYSTEM);
             hix2_p2p_announce_fast<true>(ps, rank, world, seq);
             if (hix2_p2p_wait_peers_fast<true>(ps, rank, world, seq)) {
-                hix2_store_u32_glc(gen + HIX2_MEGA_ABORT_WORD_OFF, 1u);
+                hix2_store_u32_glc(gen + HIX2_MEGA_ABORT_WORD_OFF, HIX2_MEGA_ABORT_GRID);
                 next_lds = next_gen | kHix2MegaAbortBit;
             }
             hix2_store_u32_glc(gen, next_gen);
@@ -313,7 +313,7 @@ __device__ __forceinline__ bool mega_p2p_sync_fused(
                 if (__builtin_expect(spins >= HIX2_MEGA_BARRIER_MAX_SPINS, 0)) {
                     const bool is_cta0 = (hix2_uniform_u32<false>(hix2_phase_u32(static_cast<uint32_t>(blockIdx.x))) == 0u);
                     if (is_cta0) {
-                        hix2_store_u32_glc(gen + HIX2_MEGA_ABORT_WORD_OFF, 1u);
+                        hix2_store_u32_glc(gen + HIX2_MEGA_ABORT_WORD_OFF, HIX2_MEGA_ABORT_GRID);
                         next_lds = next_gen | kHix2MegaAbortBit;
                         break;
                     }

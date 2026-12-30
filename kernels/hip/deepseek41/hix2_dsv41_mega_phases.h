@@ -347,9 +347,15 @@ __device__ __forceinline__ void phase_engram_wait_cta0(
             if ((spins & 0xFFu) == 0u) {
                 if ((gpu_wall_clock64() - t0) > timeout_ticks) {
                     asm volatile("s_waitcnt vmcnt(0)\n\ts_waitcnt_vscnt null, 0" ::: "memory");
-                    hix2_store_u32_glc(
-                        reinterpret_cast<G_PTR(uint32_t)>(st->barrier_gen_va) + HIX2_MEGA_ABORT_WORD_OFF,
-                        1u);
+                    G_PTR(uint32_t) gen_p = reinterpret_cast<G_PTR(uint32_t)>(st->barrier_gen_va);
+                    hix2_mega_record_abort(
+                        gen_p,
+                        HIX2_MEGA_ABORT_GRID,
+                        0xFFFFu,
+                        cta,
+                        hix2_load_u32_glc(gen_p),
+                        hix2_load_u32_glc(reinterpret_cast<G_CPTR(uint32_t)>(st->barrier_ctr_va)),
+                        lay->engram_slot);
                     *s_step_gen |= kHix2MegaAbortBit;
                     break;
                 }

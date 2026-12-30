@@ -919,14 +919,16 @@ __device__ __forceinline__ void mtp_phase_router_and_sh_gu(
                 G_PTR(uint32_t) gen_p = reinterpret_cast<G_PTR(uint32_t)>(st->barrier_gen_va);
                 uint32_t spins = 0u;
                 uint64_t t0 = 0ull;
+                bool t0_init = false;
                 while (hix2_load_u32_glc(rc) < R) {
                     ++spins;
                     if (__builtin_expect((spins & 0xFFu) == 0u, 0)) {
                         if (__builtin_expect(hix2_load_u32_glc(gen_p + HIX2_MEGA_ABORT_WORD_OFF) != 0u, 0)) break;
                         const uint64_t now = gpu_wall_clock64();
-                        if (t0 == 0ull) t0 = now;
-                        if (__builtin_expect((now - t0) >= HIX2_MEGA_BARRIER_MAX_TICKS ||
-                                             spins >= HIX2_MEGA_BARRIER_MAX_SPINS, 0)) {
+                        if (!t0_init) {
+                            t0 = now;
+                            t0_init = true;
+                        } else if (__builtin_expect((now - t0) >= HIX2_MEGA_BARRIER_MAX_TICKS, 0)) {
                             hix2_mega_record_abort(
                                 gen_p,
                                 HIX2_MEGA_ABORT_ROUTER,

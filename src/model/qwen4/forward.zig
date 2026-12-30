@@ -976,9 +976,9 @@ fn submitFitqMoeMatmul(
                         continue;
                     }
                 }
-                // On Metal FITQ 2.0, MChunk=4 (grouped_m4) halves register pressure & beats MMax=8 even at M=5
-                // (w13: sk8t2_m4 77.4us vs sk4_m8 85.4us, 1.10x; w2: sk4_m4 42.9us vs sk4_m8 44.3us).
-                if (rk.k.is_metal and is_v2 and use_sk4 and m_tokens == 5 and fk.has_m4_m8) {
+                // On Metal FITQ 2.0, MChunk=4 (grouped_m4) halves register pressure & beats MMax=8 for M=5..8
+                // (M=5 w13: sk8t2_m4 77.4us vs sk4_m8 85.4us, 1.10x; M=6 eliminates cta_sk4_grouped fallback).
+                if (rk.k.is_metal and is_v2 and use_sk4 and m_tokens >= 5 and m_tokens <= 8 and fk.has_m4_m8) {
                     const use_sk8_t2_m4 = (fd0.r_total <= 1024 and (fd0.r_total & 31) == 0 and fk.gemv_a8_cta_sk8_t2_grouped_m4 != null);
                     const gk_m4 = if (use_sk8_t2_m4) fk.gemv_a8_cta_sk8_t2_grouped_m4.? else fk.gemv_a8_cta_sk4_grouped_m4;
                     try self.device.submitKernelEx(
@@ -4082,7 +4082,7 @@ pub fn submitRoutedMoeWave(
                 const w2_mask: u32 = if (lw.moe.w2.fitq_code_mask != 0) lw.moe.w2.fitq_code_mask else (@as(u32, 1) << @intCast(lw.moe.w2.fitq_desc0.code));
                 const w2_sk4_k = if (is_fitq2_moe and rk.k.fitq2.has_v4_split) rk.k.fitq2.v4_lo.gemv_a8_cta_sk4_t2_unrot128 else null;
                 const w2_grp_unrot_k = if (is_fitq2_moe and rk.k.fitq2.has_v4_split) rk.k.fitq2.v4_lo.gemv_a8_cta_sk4_grouped_m4_unrot128 else null;
-                const w2_ctr_off: usize = (types.v5_splitk_slots - 1) * 4096 + 2048;
+                const w2_ctr_off: usize = types.v5_splitk_slots * 4096;
                 const w2_ctr_need: usize = @as(usize, pairs) * @as(usize, lw.moe.w2.fitq_desc0.r_total / 128) * 4;
                 const w2_grp_ctr_need: usize = w2_ctr_need * 2;
                 const can_w2_unrot_common = !defer_w2_unrot and rk.k.is_metal and is_fitq2_moe and
@@ -4094,7 +4094,7 @@ pub fn submitRoutedMoeWave(
                     (lw.moe.w2.fitq_desc0.k_cols & 127) == 0 and
                     lw.moe.w2.fitq_desc0.k_cols >= 512 and
                     lw.moe.w2.fitq_desc0.r_total >= 128 and (H & 3) == 0;
-                const can_w2_grp_unrot = can_w2_unrot_common and use_grouped and m_tokens <= 5 and
+                const can_w2_grp_unrot = can_w2_unrot_common and use_grouped and m_tokens <= 8 and
                     w2_grp_unrot_k != null and
                     rk.scratch.fitq2_unrot_ctr.size >= w2_ctr_off + w2_grp_ctr_need;
                 const can_w2_sk4_unrot = can_w2_unrot_common and !use_grouped and

@@ -1055,9 +1055,63 @@ kernel void hix2_qwen4_hc_up_gate_mix_f16(
     }
 }
 
+template <uint32_t MVal>
+static inline void hix2_qwen4_hc_down_silu_inj_m_exact(
+    constant Hix2Qwen4HcDownSiluInjArgs& args,
+    uint32_t row,
+    bool is_inj,
+    uint32_t wave,
+    uint32_t lane,
+    uint32_t tid,
+    uint32_t nv4,
+    const device uint4* s_base,
+    const device uint4* w_row,
+    device uint16_t* u_out,
+    device uint16_t* inj_out,
+    threadgroup float* s_out) {
+    float acc[MVal];
+    #pragma unroll
+    for (uint m = 0u; m < MVal; ++m) acc[m] = 0.0f;
+    const uint nv4_u4 = nv4 & ~1023u;
+    uint i = tid;
+    for (; i < nv4_u4; i += 256u * 4u) {
+        uint4 w[4];
+        #pragma unroll
+        for (uint u = 0u; u < 4u; ++u) w[u] = w_row[i + u * 256u];
+        #pragma unroll
+        for (uint u = 0u; u < 4u; ++u) {
+            const uint idx = i + u * 256u;
+            #pragma unroll
+            for (uint m = 0u; m < MVal; ++m) {
+                acc[m] = hix2_dot_u4_f16(s_base[uint64_t(m) * nv4 + idx], w[u], acc[m]);
+            }
+        }
+    }
+    for (; i < nv4; i += 256u) {
+        const uint4 wv = w_row[i];
+        #pragma unroll
+        for (uint m = 0u; m < MVal; ++m) {
+            acc[m] = hix2_dot_u4_f16(s_base[uint64_t(m) * nv4 + i], wv, acc[m]);
+        }
+    }
+    #pragma unroll
+    for (uint m = 0u; m < MVal; ++m) {
+        const float ws = simd_sum(acc[m]);
+        if (lane == 0u) s_out[m * 8u + wave] = ws;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < MVal) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) tot += s_out[tid * 8u + k];
+        if (is_inj) inj_out[uint64_t(tid) * args.hc_count + row] = hix2_f2h_bits(tot);
+        else u_out[uint64_t(tid) * args.r_hc + row] = hix2_f2h_bits(q4_silu(tot * args.inv_hc));
+    }
+}
+
 // Multi-M HC down+SiLU+inj GEMV (M = 2..8): reads each down_w/inj_w row ONCE across all M tokens.
 // 1-row/TG, Grid: (r_hc + (has_inj ? hc_count : 0), 1, 1), Threadgroup: (256, 1, 1).
-// M<=4 fast path uses UNROLL_W=4 weight prefetch + 4 accumulators (1.73x cold-DRAM on M5U).
+// Branchless exact-M UNROLL_W=4 paths for M=5..8 and M<=4 (1.50x-1.73x cold-DRAM on M5U).
 kernel void hix2_qwen4_hc_down_silu_inj_m_f16(
     constant Hix2Qwen4HcDownSiluInjArgs& args [[buffer(0)]],
     uint3 bg [[threadgroup_position_in_grid]],
@@ -1081,124 +1135,15 @@ kernel void hix2_qwen4_hc_down_silu_inj_m_f16(
     device uint16_t* u_out = reinterpret_cast<device uint16_t*>(args.hc_u_out_va);
     device uint16_t* inj_out = reinterpret_cast<device uint16_t*>(args.hc_inj_out_va);
 
-    if (M <= 4u) {
-        float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        const uint nv4_u4 = nv4 & ~1023u;
-        uint i = tid;
-        for (; i < nv4_u4; i += 256u * 4u) {
-            uint4 w[4];
-            #pragma unroll
-            for (uint u = 0u; u < 4u; ++u) w[u] = w_row[i + u * 256u];
-            #pragma unroll
-            for (uint u = 0u; u < 4u; ++u) {
-                const uint idx = i + u * 256u;
-                #pragma unroll
-                for (uint m = 0u; m < 4u; ++m) {
-                    if (m < M) acc[m] = hix2_dot_u4_f16(s_base[uint64_t(m) * nv4 + idx], w[u], acc[m]);
-                }
-            }
-        }
-        for (; i < nv4; i += 256u) {
-            const uint4 wv = w_row[i];
-            #pragma unroll
-            for (uint m = 0u; m < 4u; ++m) {
-                if (m < M) acc[m] = hix2_dot_u4_f16(s_base[uint64_t(m) * nv4 + i], wv, acc[m]);
-            }
-        }
-        #pragma unroll
-        for (uint m = 0u; m < 4u; ++m) {
-            if (m < M) {
-                const float ws = simd_sum(acc[m]);
-                if (lane == 0u) s_out[m * 8u + wave] = ws;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < M) {
-            float tot = 0.0f;
-            #pragma unroll
-            for (uint k = 0u; k < 8u; ++k) tot += s_out[tid * 8u + k];
-            if (is_inj) inj_out[uint64_t(tid) * HC + row] = hix2_f2h_bits(tot);
-            else u_out[uint64_t(tid) * R + row] = hix2_f2h_bits(q4_silu(tot * args.inv_hc));
-        }
-        return;
-    }
-
-    if (M == 5u) {
-        float acc[5] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-        const uint nv4_u4 = nv4 & ~1023u;
-        uint i = tid;
-        for (; i < nv4_u4; i += 256u * 4u) {
-            uint4 w[4];
-            #pragma unroll
-            for (uint u = 0u; u < 4u; ++u) w[u] = w_row[i + u * 256u];
-            #pragma unroll
-            for (uint u = 0u; u < 4u; ++u) {
-                const uint idx = i + u * 256u;
-                #pragma unroll
-                for (uint m = 0u; m < 5u; ++m) {
-                    acc[m] = hix2_dot_u4_f16(s_base[uint64_t(m) * nv4 + idx], w[u], acc[m]);
-                }
-            }
-        }
-        for (; i < nv4; i += 256u) {
-            const uint4 wv = w_row[i];
-            #pragma unroll
-            for (uint m = 0u; m < 5u; ++m) {
-                acc[m] = hix2_dot_u4_f16(s_base[uint64_t(m) * nv4 + i], wv, acc[m]);
-            }
-        }
-        #pragma unroll
-        for (uint m = 0u; m < 5u; ++m) {
-            const float ws = simd_sum(acc[m]);
-            if (lane == 0u) s_out[m * 8u + wave] = ws;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < 5u) {
-            float tot = 0.0f;
-            #pragma unroll
-            for (uint k = 0u; k < 8u; ++k) tot += s_out[tid * 8u + k];
-            if (is_inj) inj_out[uint64_t(tid) * HC + row] = hix2_f2h_bits(tot);
-            else u_out[uint64_t(tid) * R + row] = hix2_f2h_bits(q4_silu(tot * args.inv_hc));
-        }
-        return;
-    }
-
-    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-    const uint nv4_u2 = nv4 & ~511u;
-    uint i = tid;
-    for (; i < nv4_u2; i += 256u * 2u) {
-        const uint4 w0 = w_row[i];
-        const uint4 w1 = w_row[i + 256u];
-        #pragma unroll
-        for (uint m = 0u; m < 8u; ++m) {
-            if (m < M) {
-                const uint64_t mb = uint64_t(m) * nv4 + i;
-                acc[m] = hix2_dot_u4_f16(s_base[mb], w0, acc[m]);
-                acc[m] = hix2_dot_u4_f16(s_base[mb + 256u], w1, acc[m]);
-            }
-        }
-    }
-    for (; i < nv4; i += 256u) {
-        const uint4 wv = w_row[i];
-        #pragma unroll
-        for (uint m = 0u; m < 8u; ++m) {
-            if (m < M) acc[m] = hix2_dot_u4_f16(s_base[uint64_t(m) * nv4 + i], wv, acc[m]);
-        }
-    }
-    #pragma unroll
-    for (uint m = 0u; m < 8u; ++m) {
-        if (m < M) {
-            const float ws = simd_sum(acc[m]);
-            if (lane == 0u) s_out[m * 8u + wave] = ws;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < M) {
-        float tot = 0.0f;
-        #pragma unroll
-        for (uint k = 0u; k < 8u; ++k) tot += s_out[tid * 8u + k];
-        if (is_inj) inj_out[uint64_t(tid) * HC + row] = hix2_f2h_bits(tot);
-        else u_out[uint64_t(tid) * R + row] = hix2_f2h_bits(q4_silu(tot * args.inv_hc));
+    switch (M) {
+        case 2u: hix2_qwen4_hc_down_silu_inj_m_exact<2u>(args, row, is_inj, wave, lane, tid, nv4, s_base, w_row, u_out, inj_out, s_out); return;
+        case 3u: hix2_qwen4_hc_down_silu_inj_m_exact<3u>(args, row, is_inj, wave, lane, tid, nv4, s_base, w_row, u_out, inj_out, s_out); return;
+        case 4u: hix2_qwen4_hc_down_silu_inj_m_exact<4u>(args, row, is_inj, wave, lane, tid, nv4, s_base, w_row, u_out, inj_out, s_out); return;
+        case 5u: hix2_qwen4_hc_down_silu_inj_m_exact<5u>(args, row, is_inj, wave, lane, tid, nv4, s_base, w_row, u_out, inj_out, s_out); return;
+        case 6u: hix2_qwen4_hc_down_silu_inj_m_exact<6u>(args, row, is_inj, wave, lane, tid, nv4, s_base, w_row, u_out, inj_out, s_out); return;
+        case 7u: hix2_qwen4_hc_down_silu_inj_m_exact<7u>(args, row, is_inj, wave, lane, tid, nv4, s_base, w_row, u_out, inj_out, s_out); return;
+        case 8u: hix2_qwen4_hc_down_silu_inj_m_exact<8u>(args, row, is_inj, wave, lane, tid, nv4, s_base, w_row, u_out, inj_out, s_out); return;
+        default: hix2_qwen4_hc_down_silu_inj_m_exact<1u>(args, row, is_inj, wave, lane, tid, nv4, s_base, w_row, u_out, inj_out, s_out); return;
     }
 }
 

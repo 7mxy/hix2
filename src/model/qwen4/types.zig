@@ -2582,7 +2582,8 @@ pub fn moeMaxCtas(pairs: u32, n_exp: u32, bm: u32) u32 {
 
 pub const qsa_max_splits: usize = 64;
 pub const v5_splitk_slots: usize = 3;
-pub const fitq2_unrot_ctr_bytes: usize = v5_splitk_slots * 4096 + 4096;
+// Slots 0..v5_splitk_slots-1 hold split-K/HC counters; trailing 8192 B holds disjoint grouped w2 unrot128 counters (up to M=8, pairs=64).
+pub const fitq2_unrot_ctr_bytes: usize = v5_splitk_slots * 4096 + 8192;
 
 pub const qsa_score_tile_rows: usize = 128;
 

@@ -10,6 +10,7 @@ const api = @import("../server/openai_anthropic.zig");
 const mm = @import("../server/multimodal_decode.zig");
 
 pub const MAX_COORD_SEQS: usize = 64;
+pub const MAX_PP_BATCH_DECODE: usize = 32;
 const STAGE_QUEUE_CAP: usize = 64;
 pub const MAX_PP_SPEC_DRAFT: usize = 7;
 
@@ -509,6 +510,14 @@ pub const StageChannelMesh = struct {
 };
 
 /// Minimal model-agnostic adapter implemented by each pipeline-parallel stage engine.
+pub const BatchDecodeItem = struct {
+    req_id: u64 = 0,
+    slot_idx: usize = 0,
+    token: u32 = 0,
+    pos_start: u32 = 0,
+    sampling: api.SamplingParams = .{},
+};
+
 pub const StageHandle = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -526,6 +535,15 @@ pub const StageHandle = struct {
             sampling: api.SamplingParams,
             pp_seq: u32,
         ) anyerror!?u32,
+        /// Optional batched multi-slot decode hook (`items.len >= 2`, 1 token per slot).
+        /// Writes sampled token IDs to `out_tokens[0..items.len]` on the final stage (`out_tokens.len == items.len`);
+        /// non-final stages receive an empty `out_tokens` slice.
+        runBatchStep: ?*const fn (
+            ptr: *anyopaque,
+            items: []const BatchDecodeItem,
+            pp_seq: u32,
+            out_tokens: []u32,
+        ) anyerror!void = null,
         resetSlot: *const fn (ptr: *anyopaque, slot_idx: usize) void,
         snapshotMetrics: *const fn (ptr: *anyopaque) api.EngineMetricsSnapshot,
         modelInfo: *const fn (ptr: *anyopaque) backend_mod.ModelInfo,
@@ -615,6 +633,16 @@ pub const StageHandle = struct {
         return self.vtable.runStep(self.ptr, slot_idx, tokens, pos_start, do_sample, sampling, pp_seq);
     }
 
+    pub fn runBatchStep(
+        self: StageHandle,
+        items: []const BatchDecodeItem,
+        pp_seq: u32,
+        out_tokens: []u32,
+    ) anyerror!void {
+        const f = self.vtable.runBatchStep orelse return error.BatchDecodeNotSupported;
+        return f(self.ptr, items, pp_seq, out_tokens);
+    }
+
     pub fn resetSlot(self: StageHandle, slot_idx: usize) void {
         self.vtable.resetSlot(self.ptr, slot_idx);
     }
@@ -644,6 +672,8 @@ const StageCmd = struct {
     is_reset: bool = false,
     is_final_prefill: bool = false,
     is_decode: bool = false,
+    is_batch_decode: bool = false,
+    batch_len: usize = 0,
     is_verify: bool = false,
     is_commit_verify: bool = false,
     verify_base_bank: u8 = 0,
@@ -797,10 +827,14 @@ pub const PpCoordinator = struct {
     total_requests_completed: u64 = 0,
     total_requests_cancelled: u64 = 0,
     prefill_rr_cursor: usize = 0,
+    batch_decode_rr_cursor: usize = 0,
     worker_ctxs: [pp_plan.MAX_PP_WORLD]WorkerCtx = undefined,
     spec_verify_preds: [MAX_PP_SPEC_DRAFT + 1]u32 = @splat(0),
     spec_verify_tokens: [MAX_PP_SPEC_DRAFT + 1]u32 = @splat(0),
     spec_capable: bool = false,
+    batch_decode_items: [MAX_COORD_SEQS]BatchDecodeItem = undefined,
+    batch_decode_out: [MAX_COORD_SEQS]u32 = @splat(0),
+    batch_decode_capable: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -830,6 +864,13 @@ pub const PpCoordinator = struct {
                 }
             }
         }
+        var batch_ok = true;
+        for (stages_owned) |sh| {
+            if (sh.vtable.runBatchStep == null) {
+                batch_ok = false;
+                break;
+            }
+        }
 
         const slots = try allocator.alloc(ActiveSlot, max_seqs);
         errdefer allocator.free(slots);
@@ -853,6 +894,7 @@ pub const PpCoordinator = struct {
             .mesh = mesh,
             .slots = slots,
             .spec_capable = spec_ok,
+            .batch_decode_capable = batch_ok,
         };
         errdefer coord.stopAndJoinWorkers();
 
@@ -958,6 +1000,19 @@ pub const PpCoordinator = struct {
             const cmd = self.queues[s].pop(self.io, &self.failed) orelse return;
             if (cmd.is_reset) {
                 stage.resetSlot(cmd.slot_idx);
+                continue;
+            }
+            if (cmd.is_batch_decode) {
+                const items = self.batch_decode_items[0..cmd.batch_len];
+                const out_dst: []u32 = if (is_last) self.batch_decode_out[0..cmd.batch_len] else &.{};
+                stage.runBatchStep(items, cmd.pp_seq, out_dst) catch |err| {
+                    self.recordError(err);
+                    return;
+                };
+                self.stage_done_mu.lockUncancelable(self.io);
+                self.stage_done_seq[s] += 1;
+                self.stage_done_cv.broadcast(self.io);
+                self.stage_done_mu.unlock(self.io);
                 continue;
             }
             if (cmd.is_verify) {
@@ -1459,8 +1514,71 @@ pub const PpCoordinator = struct {
             }
         }
 
-        // 4. Pipeline decode across all active decoding slots (overlaps concurrently when c >= 2
-        //    and interleaves directly behind any single prefill micro-chunk dispatched above).
+        // 4. Batched multi-slot decode when >= 2 slots are ready and all stages expose `runBatchStep`
+        //    (loads dense/shared/lm_head weights 1x instead of c x per round). Falls back cleanly to
+        //    pipelined single-token decode when only 1 slot is ready or a stage lacks `runBatchStep`.
+        var ready_dec_count: usize = 0;
+        for (self.slots) |sl| {
+            if (sl.in_use and sl.prefill_done and !sl.decode_inflight and !sl.canceled) {
+                ready_dec_count += 1;
+            }
+        }
+        if (self.batch_decode_capable and ready_dec_count >= 2) {
+            if (did_work) {
+                try self.waitStageDrain(self.total_dispatched);
+                if (dispatched_final_prefill) {
+                    _ = try self.drainCompletedResults(true);
+                } else {
+                    _ = try self.drainCompletedResults(false);
+                }
+            }
+            var batch_n: usize = 0;
+            const b_n_slots = self.slots.len;
+            const b_rr_start = if (b_n_slots > 0) self.batch_decode_rr_cursor % b_n_slots else 0;
+            for (0..b_n_slots) |off| {
+                const idx = (b_rr_start + off) % b_n_slots;
+                const sl = self.slots[idx];
+                if (!sl.in_use or !sl.prefill_done or sl.decode_inflight or sl.canceled) continue;
+                self.batch_decode_items[batch_n] = .{
+                    .req_id = sl.req_id,
+                    .slot_idx = idx,
+                    .token = sl.last_token,
+                    .pos_start = sl.pos,
+                    .sampling = sl.sampling,
+                };
+                batch_n += 1;
+                if (batch_n == MAX_PP_BATCH_DECODE) {
+                    self.batch_decode_rr_cursor = (idx + 1) % b_n_slots;
+                    break;
+                }
+            }
+            if (batch_n >= 2) {
+                const seq = self.allocPpSeq();
+                try self.dispatchAllStages(.{
+                    .pp_seq = seq,
+                    .is_batch_decode = true,
+                    .batch_len = batch_n,
+                });
+                try self.waitStageDrain(self.total_dispatched);
+                for (0..batch_n) |bi| {
+                    const it = self.batch_decode_items[bi];
+                    const sl = &self.slots[it.slot_idx];
+                    if (!sl.in_use or sl.req_id != it.req_id) continue;
+                    sl.pos += 1;
+                    self.total_decode_steps += 1;
+                    const tok = self.batch_decode_out[bi];
+                    if (sl.canceled) {
+                        try self.emitTokenDelta(sl, tok, "stop");
+                    } else {
+                        try self.emitTokenDelta(sl, tok, null);
+                    }
+                }
+                return true;
+            }
+        }
+
+        // 4b. Pipeline decode across all active decoding slots (overlaps concurrently when c >= 2
+        //     and interleaves directly behind any single prefill micro-chunk dispatched above).
         var dispatched_decode: usize = 0;
         for (self.slots, 0..) |*sl, idx| {
             if (!sl.in_use or !sl.prefill_done or sl.decode_inflight) continue;
@@ -2365,4 +2483,104 @@ test "PpCoordinator frees canceled decode slot before speculative early return" 
     alloc.free(ds2);
     try t.expectEqual(@as(u64, 1), coord.snapshotMetrics().total_requests_cancelled);
     _ = try coord.enqueue(&prompt, &.{}, .{ .max_tokens = 8, .temperature = 0.0 }, null);
+}
+
+test "PpCoordinator batches multiple concurrent decode slots into one runBatchStep per stage" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const io = t.io;
+
+    const BatchMock = struct {
+        is_last: bool,
+        single_calls: usize = 0,
+        batch_calls: usize = 0,
+        last_batch_len: usize = 0,
+
+        fn runStep(ptr: *anyopaque, _: usize, _: []const u32, _: u32, do_sample: bool, _: api.SamplingParams, _: u32) anyerror!?u32 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.single_calls += 1;
+            return if (self.is_last and do_sample) 10 else null;
+        }
+        fn runBatchStep(ptr: *anyopaque, items: []const BatchDecodeItem, _: u32, out_tokens: []u32) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.batch_calls += 1;
+            self.last_batch_len = items.len;
+            if (self.is_last) {
+                for (items, 0..) |it, bi| {
+                    out_tokens[bi] = it.token + 1;
+                }
+            }
+        }
+        fn resetSlot(_: *anyopaque, _: usize) void {}
+        fn snapshotMetrics(_: *anyopaque) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        fn modelInfo(_: *anyopaque) backend_mod.ModelInfo {
+            return .{ .max_seq_len = 128, .vocab_size = 256, .eos_token_ids = .{ 99, 0, 0, 0 }, .eos_token_count = 1 };
+        }
+        fn deinit(_: *anyopaque) void {}
+        fn handle(self: *@This()) StageHandle {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .runStep = runStep,
+                    .runBatchStep = runBatchStep,
+                    .resetSlot = resetSlot,
+                    .snapshotMetrics = snapshotMetrics,
+                    .modelInfo = modelInfo,
+                    .deinit = deinit,
+                },
+            };
+        }
+    };
+
+    var mocks = [_]BatchMock{
+        .{ .is_last = false },
+        .{ .is_last = true },
+    };
+    const handles = [_]StageHandle{ mocks[0].handle(), mocks[1].handle() };
+    const plan = try pp_plan.planStages(40, 1, 2, 2, .{}, null);
+    var coord = try PpCoordinator.init(alloc, io, plan, &handles, null, .{
+        .max_chunk = 16,
+        .micro_chunk = 16,
+        .max_active_seqs = 4,
+        .owns_stages = false,
+        .owns_mesh = false,
+    });
+    defer coord.deinit();
+
+    const prompt = [_]u32{ 1, 2, 3 };
+    for (0..3) |_| {
+        _ = try coord.enqueue(&prompt, &.{}, .{ .max_tokens = 6, .temperature = 0.0 }, null);
+    }
+    while (!coord.slots[0].prefill_done or !coord.slots[1].prefill_done or !coord.slots[2].prefill_done) {
+        try t.expect(try coord.step());
+        const ds = try coord.takeDeltas(alloc);
+        alloc.free(ds);
+    }
+    const singles_before_dec = mocks[1].single_calls;
+    const batches_before_dec = mocks[1].batch_calls;
+    const exp_tok0: u32 = coord.slots[0].last_token + 1;
+    const exp_tok1: u32 = coord.slots[1].last_token + 1;
+    const exp_tok2: u32 = coord.slots[2].last_token + 1;
+    try t.expect(try coord.step());
+    const ds1 = try coord.takeDeltas(alloc);
+    defer alloc.free(ds1);
+    try t.expectEqual(batches_before_dec + 1, mocks[0].batch_calls);
+    try t.expectEqual(batches_before_dec + 1, mocks[1].batch_calls);
+    try t.expectEqual(@as(usize, 3), mocks[1].last_batch_len);
+    try t.expectEqual(singles_before_dec, mocks[1].single_calls);
+    try t.expectEqual(@as(usize, 3), ds1.len);
+    try t.expectEqual(exp_tok0, ds1[0].token_id);
+    try t.expectEqual(exp_tok1, ds1[1].token_id);
+    try t.expectEqual(exp_tok2, ds1[2].token_id);
+
+    try t.expect(try coord.step());
+    const ds2 = try coord.takeDeltas(alloc);
+    defer alloc.free(ds2);
+    try t.expectEqual(batches_before_dec + 2, mocks[1].batch_calls);
+    try t.expectEqual(@as(usize, 3), ds2.len);
+    try t.expectEqual(exp_tok0 + 1, ds2[0].token_id);
+    try t.expectEqual(exp_tok1 + 1, ds2[1].token_id);
+    try t.expectEqual(exp_tok2 + 1, ds2[2].token_id);
 }

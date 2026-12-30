@@ -2928,6 +2928,44 @@ pub const MtpRuntime = struct {
         }
     }
 
+    /// Flushes any buffered `cooldown_s` hidden states for `sl` into MTP state and refreshes
+    /// `first_draft_tok` / `next_draft_valid`. Returns `true` when an MTP forward ran.
+    pub fn flushSlotCooldown(self: *MtpRuntime, engine: anytype, sl: anytype) !bool {
+        const ms = &self.slots[sl.slot_idx];
+        const n_pend: usize = ms.cooldown_pending;
+        if (n_pend == 0) return false;
+        if (ms.last_req_id != sl.req_id or sl.history.items.len < ms.synced_pos + 1 + n_pend) {
+            ms.cooldown_pending = 0;
+            ms.next_draft_valid = false;
+            return false;
+        }
+        const w: usize = @intCast(engine.tp_world);
+        const vocab_size: usize = @intCast(engine.w.mc.vocab_size);
+        const is_stoch = (sl.sampling.temperature > 0.0);
+        if (is_stoch) try self.ensureStochasticHostBuffers(vocab_size, MAX_MTP_DRAFT, MAX_VERIFY_ROWS);
+        const tok_slice = sl.history.items[ms.synced_pos + 1 .. ms.synced_pos + 1 + n_pend];
+        var cd_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        for (0..w) |r| cd_vas[r] = self.ranks[r].cooldown_s[sl.slot_idx].va;
+        const out_lg: ?[]f32 = if (is_stoch) self.draft_logits_host[0..vocab_size] else null;
+        const d0 = try self.mtpForwardTokens(
+            engine,
+            sl.slot_idx,
+            tok_slice,
+            cd_vas[0..w],
+            @intCast(ms.synced_pos - ms.pos_offset),
+            true,
+            sl.sampling,
+            out_lg,
+            false,
+        );
+        ms.synced_pos += n_pend;
+        ms.cooldown_pending = 0;
+        ms.first_draft_tok = d0;
+        ms.next_draft_valid = true;
+        if (is_stoch) self.saveSlotD0Logits(sl.slot_idx, vocab_size, self.draft_logits_host[0..vocab_size]);
+        return true;
+    }
+
     /// Syncs MTP state after a `forwardBatch` step (prefill chunks, ragged-mixed decode slots,
     /// or fallback batched decode). Decode slots buffer target hidden states into `cooldown_s`
     /// before any prefill `mtpForwardTokens` overwrites `rk.scratch.s`.
@@ -2940,7 +2978,6 @@ pub const MtpRuntime = struct {
         try self.drainAsyncPrefill(engine);
         const w: usize = @intCast(engine.tp_world);
         const mc = &engine.w.mc;
-        const vocab_size: usize = @intCast(mc.vocab_size);
         const HCH: usize = @as(usize, mc.hc_count) * @as(usize, mc.hidden_size);
         const flush_cap: usize = self.cooldownFlushCap(engine.cfg.max_chunk);
 
@@ -3068,30 +3105,7 @@ pub const MtpRuntime = struct {
                 const sl = &engine.slots[c.slot_idx];
                 const ms = &self.slots[c.slot_idx];
                 if (ms.cooldown_pending < flush_cap) continue;
-                const is_stoch = (sl.sampling.temperature > 0.0);
-                if (is_stoch) try self.ensureStochasticHostBuffers(vocab_size, MAX_MTP_DRAFT, MAX_VERIFY_ROWS);
-                const n_pend: usize = ms.cooldown_pending;
-                const tok_slice = sl.history.items[ms.synced_pos + 1 .. ms.synced_pos + 1 + n_pend];
-                var cd_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-                for (0..w) |r| cd_vas[r] = self.ranks[r].cooldown_s[c.slot_idx].va;
-                const out_lg: ?[]f32 = if (is_stoch) self.draft_logits_host[0..vocab_size] else null;
-                const d0 = try self.mtpForwardTokens(
-                    engine,
-                    c.slot_idx,
-                    tok_slice,
-                    cd_vas[0..w],
-                    @intCast(ms.synced_pos - ms.pos_offset),
-                    true,
-                    sl.sampling,
-                    out_lg,
-                    false,
-                );
-                ms.synced_pos += n_pend;
-                ms.cooldown_pending = 0;
-                ms.first_draft_tok = d0;
-                ms.next_draft_valid = true;
-                if (is_stoch) self.saveSlotD0Logits(c.slot_idx, vocab_size, self.draft_logits_host[0..vocab_size]);
-                ran_mtp_forward = true;
+                if (try self.flushSlotCooldown(engine, sl)) ran_mtp_forward = true;
             }
             if (!ran_mtp_forward) {
                 for (0..w) |r| {

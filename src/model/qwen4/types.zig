@@ -527,6 +527,7 @@ pub const Qwen4Kernels = struct {
     mtp_moe_gate_up_w8a16: hal.KernelDesc,
     mtp_moe_down_w8a16: hal.KernelDesc,
     mtp_q4_lm_argmax_part: hal.KernelDesc,
+    mtp_q4_lm_argmax_part_h8k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     mtp_embed_gemma_norm: hal.KernelDesc,
     mtp_dense_gate_up_swiglu_w8a16: hal.KernelDesc,
     mtp_draft_mega: hal.KernelDesc,
@@ -821,6 +822,7 @@ fn loadQwen4KernelsMetal(
     k.mtp_moe_gate_up_w8a16 = device.getKernel(q4m_mod, "hix2_qwen4_mtp_moe_gate_up_swiglu_w8a16") catch std.mem.zeroes(hal.KernelDesc);
     k.mtp_moe_down_w8a16 = device.getKernel(q4m_mod, "hix2_qwen4_mtp_moe_down_w8a16") catch std.mem.zeroes(hal.KernelDesc);
     k.mtp_q4_lm_argmax_part = device.getKernel(q4m_mod, "hix2_qwen4_mtp_q4_lm_argmax_part") catch std.mem.zeroes(hal.KernelDesc);
+    k.mtp_q4_lm_argmax_part_h8k = device.getKernel(q4m_mod, "hix2_qwen4_mtp_q4_lm_argmax_part_h8k") catch std.mem.zeroes(hal.KernelDesc);
     k.mtp_embed_gemma_norm = device.getKernel(q4m_mod, "hix2_qwen4_mtp_embed_gemma_norm_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.mtp_dense_gate_up_swiglu_w8a16 = device.getKernel(q4m_mod, "hix2_qwen4_mtp_dense_gate_up_swiglu_w8a16") catch std.mem.zeroes(hal.KernelDesc);
     k.dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16");
@@ -1307,6 +1309,7 @@ fn loadQwen4KernelsRocm(
         .mtp_moe_gate_up_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_moe_gate_up_swiglu_w8a16"),
         .mtp_moe_down_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_moe_down_w8a16"),
         .mtp_q4_lm_argmax_part = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_q4_lm_argmax_part"),
+        .mtp_q4_lm_argmax_part_h8k = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_q4_lm_argmax_part_h8k"),
         .mtp_embed_gemma_norm = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_embed_gemma_norm_f16"),
         .mtp_dense_gate_up_swiglu_w8a16 = try device.getKernel(mtp_mod, "hix2_qwen4_mtp_dense_gate_up_swiglu_w8a16"),
         .mtp_draft_mega = try device.getKernel(mtp_mega_mod, "hix2_qwen4_mtp_draft_mega"),

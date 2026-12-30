@@ -292,6 +292,21 @@ pub fn isExactMatrix(src: *const fitq.Fitq2Source, prefix: []const u8) !bool {
     return meta.kind == .exact;
 }
 
+/// Resolves and uploads one packed/plain8 matrix for a TP slice, reusing `signs`.
+pub fn loadMatCached(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *arena_mod.VramArena,
+    src: *const fitq.Fitq2Source,
+    prefix: []const u8,
+    s: Slice,
+    signs: *fitq.SignCache,
+) !fitq2_projection.Projection {
+    var nb: [192]u8 = undefined;
+    const mp = try resolveMat(src, &nb, prefix, s, 0, 0);
+    return mp.upload(allocator, device, arena, src, signs);
+}
+
 /// Resolves and uploads one packed/plain8 matrix for a TP slice.
 pub fn loadMat(
     allocator: std.mem.Allocator,
@@ -301,11 +316,9 @@ pub fn loadMat(
     prefix: []const u8,
     s: Slice,
 ) !fitq2_projection.Projection {
-    var nb: [192]u8 = undefined;
-    const mp = try resolveMat(src, &nb, prefix, s, 0, 0);
     var signs = fitq.SignCache.init(allocator);
     defer signs.deinit();
-    return mp.upload(allocator, device, arena, src, &signs);
+    return loadMatCached(allocator, device, arena, src, prefix, s, &signs);
 }
 
 /// Arena bytes `loadMat` needs for the same matrix and slice.

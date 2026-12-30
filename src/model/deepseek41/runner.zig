@@ -2045,7 +2045,7 @@ pub const Runner = struct {
             @max(@as(usize, rcfg.nax_row_chunk) * nax_k, o_tot_loc * o_grp_in_sz)
         else
             2048 * nax_k;
-        const gate_buf_bytes: usize = @max(m * tk * inter_loc, @max(@as(usize, 2), m) * sh_inter_loc) * 2;
+        const gate_buf_bytes: usize = @max(m * tk * inter_loc, m * 2 * sh_inter_loc) * 2;
         const up_buf_bytes: usize = @max(m * tk * inter_loc, m * sh_inter_loc) * 2;
         const max_pairs: usize = m * tk;
         const ne: usize = @max(@as(usize, mc.n_routed_experts), 1);
@@ -2306,7 +2306,7 @@ pub const Runner = struct {
             const need_i8_act = (w_r.quant_mode == .hi2_v6 or w_r.quant_mode == .trellismx);
             const max_k_act: usize = @max(h, @max(mc.q_lora_rank, @max(o_tot_loc, @max(inter_loc, sh_inter_loc))));
             const nax_k: usize = @max(h, @max(mc.q_lora_rank, @max(ds41_cfg.oTotalRank(mc), @max(inter, sh_inter))));
-            const gate_buf_bytes: usize = @max(m * tk * inter_loc, @max(@as(usize, 2), m) * sh_inter_loc) * 2;
+            const gate_buf_bytes: usize = @max(m * tk * inter_loc, m * 2 * sh_inter_loc) * 2;
             const up_buf_bytes: usize = @max(m * tk * inter_loc, m * sh_inter_loc) * 2;
 
             var arena = try VramArena.init(device, dev_i, scratch_bytes, mem_kind);
@@ -2426,7 +2426,7 @@ pub const Runner = struct {
             const moe_slot_map_s = try arena.alloc(@max(@as(usize, mc.n_routed_experts), 512) * 4, 256);
             const ne_l: usize = @max(@as(usize, mc.n_routed_experts), 1);
             const max_pairs = m * tk;
-            const moe_sorted_ids_va = (try arena.alloc((max_pairs + ne_l * 32 + 64) * 4, 256)).va;
+            const moe_sorted_ids_va = (try arena.alloc((max_pairs + ne_l * 64 + 64) * 4, 256)).va;
             const moe_expert_ids_va = (try arena.alloc((max_pairs + ne_l + 64) * 4, 256)).va;
             const moe_n_pad_va = (try arena.alloc(64, 64)).va;
             const moe_cta_info_va = (try arena.alloc((max_pairs + ne_l + 64) * @sizeOf(abi.Hix2MoeCtaInfo), 256)).va;
@@ -3886,9 +3886,25 @@ pub const Runner = struct {
         out_stride: u32,
         tokens: u32,
     ) !void {
+        return self.submitFitq2DenseOpts(rk, fm, kernels, scratch, x_va, x_stride, out_va, out_stride, tokens, .{});
+    }
+
+    fn submitFitq2DenseOpts(
+        self: *const Runner,
+        rk: *const RankState,
+        fm: fitq2_projection.Projection,
+        kernels: *const fitq_loader_common.Fitq2Kernels,
+        scratch: fitq2_projection.Scratch,
+        x_va: u64,
+        x_stride: u32,
+        out_va: u64,
+        out_stride: u32,
+        tokens: u32,
+        sopts: fitq2_projection.SubmitOpts,
+    ) !void {
         var proj = fm;
         proj.prefill = self.fitq2_prefill;
-        return proj.submit(self.device, rk.q, kernels, scratch, x_va, x_stride, out_va, out_stride, tokens, .{ .flush_doorbell = false });
+        return proj.submitWithOpts(self.device, rk.q, kernels, scratch, x_va, x_stride, out_va, out_stride, tokens, .{ .flush_doorbell = false }, sopts);
     }
 
     fn submitMat(
@@ -4830,10 +4846,21 @@ pub const Runner = struct {
                         break :mode .{ .grouped_verify = groups };
                     }
                     const sort = rk.k.qwen4_moe_sort_tiles_1cta orelse break :mode .routed;
+                    const all_codes = bank.gate_up_codes | bank.down_codes;
+                    const has_v4_bm32 = forward.kernels.v4_lo_bm32_bn64 != null and forward.kernels.v4_hi_bm32_bn64 != null;
+                    const tile_bm = fitq2_experts.GroupedTiles.selectRows(
+                        pairs,
+                        bank.n_experts_local,
+                        rk.is_rdna2,
+                        fitq2_experts.GroupedTiles.allCodesV4(all_codes),
+                        has_v4_bm32,
+                        fitq2_experts.GroupedTiles.allCodesHaveBm64(&forward.kernels, all_codes),
+                    );
                     const tiles: fitq2_experts.GroupedTiles = .{
                         .sorted_ids_va = rk.moe_sorted_ids_va,
                         .cta_info_va = rk.moe_cta_info_va,
                         .num_ctas_va = rk.moe_n_cta_va,
+                        .rows = tile_bm,
                     };
                     try tiles.sort(self.device, rk.q, sort, rids_va, m_tokens, tk, bank.n_experts_local);
                     break :mode .{ .grouped_prefill = tiles };
@@ -8355,6 +8382,42 @@ pub const Runner = struct {
                             .pad0 = 0,
                         });
                         try self.submitMat(rk, sw2, rk.gate_buf_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.shared_out_va);
+                    } else if (!self.is_metal and sw1 == .fitq2 and sw3 == .fitq2 and sw2 == .fitq2 and
+                        rk.dense_fitq2 != null and rk.dense_fitq2.?.kernels.clamped_swiglu_quant_a8_blk128 != null and
+                        sw1.fitq2.desc.r_total == sh_inter_loc and sw3.fitq2.desc.r_total == sh_inter_loc and
+                        sw2.fitq2.desc.k_cols == sh_inter_loc and
+                        sw1.fitq2.desc.rot_out <= 128 and sw3.fitq2.desc.rot_out == sw1.fitq2.desc.rot_out and
+                        sw1.fitq2.desc.out_signs_va == sw3.fitq2.desc.out_signs_va and
+                        sw2.fitq2.desc.rot_in <= 128)
+                    {
+                        // Fuse sh_w1/sh_w3 output unrot + clamped SwiGLU + sh_w2 input quant into 1 kernel
+                        // and share sh_w1/sh_w3 input quant + run sh_w3 concurrently when sign_in_va matches.
+                        const st = &rk.dense_fitq2.?;
+                        const can_share_q = (sw1.fitq2.desc.k_cols == sw3.fitq2.desc.k_cols and
+                            sw1.fitq2.desc.rot_in == sw3.fitq2.desc.rot_in and
+                            sw1.fitq2.desc.sign_in_va == sw3.fitq2.desc.sign_in_va);
+                        const gu_stride: u32 = 2 * sh_inter_loc;
+                        try self.submitFitq2DenseOpts(rk, sw1.fitq2, &st.kernels, st.scratch, rk.norm_out_va, h, rk.gate_buf_va, gu_stride, m_tokens, .{ .skip_unrot = true });
+                        try self.submitFitq2DenseOpts(rk, sw3.fitq2, &st.kernels, st.scratch, rk.norm_out_va, h, rk.gate_buf_va + @as(u64, sh_inter_loc) * 2, gu_stride, m_tokens, .{ .skip_quant = can_share_q, .skip_unrot = true, .barrier = !can_share_q });
+                        const sw_args: abi.Hix2FitqClampedSwigluQuantA8Args = .{
+                            .swiglu = .{
+                                .gate_up_va = rk.gate_buf_va,
+                                .w13_descs_va = sw1.fitq2.desc_va,
+                                .w2_descs_va = sw2.fitq2.desc_va,
+                                .sorted_ids_va = 0,
+                                .out_i8_va = st.scratch.activation.va,
+                                .out_sc_va = st.scratch.scales.va,
+                                .out_sum_va = st.scratch.sums.va,
+                                .n_pairs = m_tokens,
+                                .k_cols = sh_inter_loc,
+                                .expert_mod = 1,
+                                .gate_up_stride = gu_stride,
+                            },
+                            .limit = mc.swiglu_limit,
+                            ._pad = 0,
+                        };
+                        try self.sub(rk, st.kernels.clamped_swiglu_quant_a8_blk128.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, sw_args);
+                        try self.submitFitq2DenseOpts(rk, sw2.fitq2, &st.kernels, st.scratch, rk.gate_buf_va, sh_inter_loc, rk.shared_out_va, sw2.fitq2.desc.r_total, m_tokens, .{ .skip_quant = true });
                     } else {
                         try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
                         try self.submitMat(rk, sw3, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.up_buf_va);

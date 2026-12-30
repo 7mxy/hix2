@@ -96,12 +96,12 @@ pub const CompactPlacement = struct {
 };
 
 pub fn compactResidencyEnabled() bool {
-    return util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_compact_residency) orelse "0");
+    return util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_compact_residency) orelse "1");
 }
 
 pub fn hotLoanSlots() u32 {
     const env = util.env;
-    return if (env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_wide_loan) orelse "0")) abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS else 2;
+    return if (env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_wide_loan) orelse "1")) abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS else 2;
 }
 
 pub fn prefillBankSlots(cold: usize, layers: usize) usize {
@@ -248,12 +248,12 @@ test "DeepSeek FITQ2 grouped prefill auto requires homogeneous gfx1030 TP2 or TP
 
 pub fn decodeStageEnabled() bool {
     const env = util.env;
-    return env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_decode_stage) orelse "0");
+    return env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_decode_stage) orelse "1");
 }
 
 pub fn hotLoanEnabled() bool {
     const env = util.env;
-    return env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_hot_loan) orelse "0");
+    return env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_hot_loan) orelse "1");
 }
 
 pub fn groupedVerifyEnabled() bool {
@@ -453,8 +453,37 @@ pub const GroupedTiles = struct {
     sorted_ids_va: u64,
     cta_info_va: u64,
     num_ctas_va: u64,
+    rows: u32 = 16,
 
-    const rows: u32 = 16;
+    pub fn selectRows(
+        pairs: u32,
+        expert_count: u32,
+        is_rdna2: bool,
+        all_v4: bool,
+        has_v4_bm32_bn64: bool,
+        has_bm64: bool,
+    ) u32 {
+        if (expert_count == 0 or pairs <= expert_count * 2) return 16;
+        if (is_rdna2 and has_v4_bm32_bn64 and all_v4 and pairs <= expert_count * 32) return 32;
+        if (has_bm64 and pairs > expert_count * 12) return 64;
+        return 16;
+    }
+
+    pub fn allCodesV4(codes: u32) bool {
+        return codes != 0 and (codes & ~(fitq.FITQ2_V4_LO_CODE_MASK | fitq.FITQ2_V4_HI_CODE_MASK)) == 0;
+    }
+
+    pub fn allCodesHaveBm64(kernels: *const fitq.Fitq2Kernels, codes: u32) bool {
+        var pending = codes;
+        if (pending == 0) return false;
+        while (pending != 0) {
+            const code = @ctz(pending);
+            pending &= pending - 1;
+            const ck = kernels.forCode(code);
+            if (!ck.has_bm64_bn128 and ck.gemm_a8_bm64.symbol_ptr == 0) return false;
+        }
+        return true;
+    }
 
     pub fn sort(
         self: GroupedTiles,
@@ -474,7 +503,7 @@ pub const GroupedTiles = struct {
             .m_tokens = tokens,
             .top_k = top_k,
             .expert_mod = expert_count,
-            .tile_bm = rows,
+            .tile_bm = self.rows,
         };
         try device.submitKernelEx(q, kernel, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
     }
@@ -641,21 +670,27 @@ pub const Forward = struct {
         opts: hal.DispatchOpts,
     ) !void {
         var pending = codes;
-        for ([_]struct { mask: u32, kernels: fitq.Fitq2CodeKernels }{
-            .{ .mask = fitq.FITQ2_V4_LO_CODE_MASK, .kernels = self.kernels.v4_lo },
-            .{ .mask = fitq.FITQ2_V4_HI_CODE_MASK, .kernels = self.kernels.v4_hi },
+        for ([_]struct { mask: u32, kernels: fitq.Fitq2CodeKernels, bm32: ?hal.KernelDesc }{
+            .{ .mask = fitq.FITQ2_V4_LO_CODE_MASK, .kernels = self.kernels.v4_lo, .bm32 = self.kernels.v4_lo_bm32_bn64 },
+            .{ .mask = fitq.FITQ2_V4_HI_CODE_MASK, .kernels = self.kernels.v4_hi, .bm32 = self.kernels.v4_hi_bm32_bn64 },
         }) |group| {
             // Preserve the decode launches while measuring grouped prefill independently.
             if (dispatch == .routed and group.mask == fitq.FITQ2_V4_HI_CODE_MASK) break;
             if (self.kernels.has_v4_split and @popCount(pending & group.mask) > 1) {
-                try submitMatmul(device, q, group.kernels, args, dispatch, opts);
+                try submitMatmul(device, q, group.kernels, group.bm32, args, dispatch, opts);
                 pending &= ~group.mask;
             }
         }
         while (pending != 0) {
             const code = @ctz(pending);
             pending &= pending - 1;
-            try submitMatmul(device, q, self.kernels.forCode(code), args, dispatch, opts);
+            const bm32: ?hal.KernelDesc = if ((fitq.FITQ2_V4_LO_CODE_MASK & (@as(u32, 1) << @intCast(code))) != 0)
+                self.kernels.v4_lo_bm32_bn64
+            else if ((fitq.FITQ2_V4_HI_CODE_MASK & (@as(u32, 1) << @intCast(code))) != 0)
+                self.kernels.v4_hi_bm32_bn64
+            else
+                null;
+            try submitMatmul(device, q, self.kernels.forCode(code), bm32, args, dispatch, opts);
         }
     }
 
@@ -663,6 +698,7 @@ pub const Forward = struct {
         device: hal.DeviceHAL,
         q: hal.QueueHandle,
         kernels: fitq.Fitq2CodeKernels,
+        v4_bm32_bn64: ?hal.KernelDesc,
         args: abi.Hix2FitqGemvA8Args,
         dispatch: Dispatch,
         opts: hal.DispatchOpts,
@@ -703,9 +739,17 @@ pub const Forward = struct {
                 .split_k = 0,
             };
             // Per-expert tail CTAs add at most BM-1 padded rows per nonempty expert.
-            const padding = @as(u64, GroupedTiles.rows - 1) * @min(args.m_tokens, args.expert_mod);
-            const max_ctas: u32 = @intCast((args.m_tokens + padding) / GroupedTiles.rows);
-            try device.submitKernelEx(q, kernels.gemm_a8_bm16, .{ max_ctas, (args.out_stride + 127) / 128, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gemm), null, opts);
+            const padding = @as(u64, tiles.rows - 1) * @min(args.m_tokens, args.expert_mod);
+            const max_ctas: u32 = @intCast((args.m_tokens + padding) / tiles.rows);
+            if (tiles.rows == 64 and kernels.has_bm64_bn128) {
+                try device.submitKernelEx(q, kernels.gemm_a8_bm64_bn128, .{ max_ctas, (args.out_stride + 127) / 128, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gemm), null, opts);
+            } else if (tiles.rows == 64) {
+                try device.submitKernelEx(q, kernels.gemm_a8_bm64, .{ max_ctas, (args.out_stride + 63) / 64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gemm), null, opts);
+            } else if (tiles.rows == 32 and v4_bm32_bn64 != null) {
+                try device.submitKernelEx(q, v4_bm32_bn64.?, .{ max_ctas, (args.out_stride + 63) / 64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gemm), null, opts);
+            } else {
+                try device.submitKernelEx(q, kernels.gemm_a8_bm16, .{ max_ctas, (args.out_stride + 127) / 128, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gemm), null, opts);
+            }
         } else {
             try device.submitKernelEx(q, kernels.gemv_a8, .{ (args.out_stride + 63) / 64, args.m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
         }
@@ -995,4 +1039,18 @@ test "CompactPlacement.fromTotals increases resident slots within fixed budget" 
     try t.expectEqual(@as(usize, 200), got.ram_bytes);
     // Already fits everything -> null.
     try t.expectEqual(@as(?StaticPlacement, null), try CompactPlacement.fromTotals(&.{ 80, 100 }, 200, baseline));
+}
+
+test "GroupedTiles.selectRows picks BM16/BM32/BM64 for DSv4.1 TP4 shapes" {
+    const t = std.testing;
+    // Small m (pairs <= 2 * ne_l) -> BM16
+    try t.expectEqual(@as(u32, 16), GroupedTiles.selectRows(192, 96, true, false, true, true));
+    // All-V4 medium batch (2 < pairs/ne_l <= 32) on RDNA2 -> BM32x64
+    try t.expectEqual(@as(u32, 32), GroupedTiles.selectRows(1536, 96, true, true, true, true));
+    // Mixed (fq0p75..fq1p5 + v4_lo) medium/large batch (pairs > 12 * ne_l) -> BM64
+    try t.expectEqual(@as(u32, 64), GroupedTiles.selectRows(1536, 96, true, false, true, true));
+    try t.expectEqual(@as(u32, 64), GroupedTiles.selectRows(12288, 96, true, false, true, true));
+    try t.expectEqual(@as(u32, 64), GroupedTiles.selectRows(12288, 96, true, true, true, true));
+    // Fallback to BM16 when BM64 kernels are not loaded
+    try t.expectEqual(@as(u32, 16), GroupedTiles.selectRows(12288, 96, true, false, true, false));
 }

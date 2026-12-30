@@ -1124,7 +1124,10 @@ pub const MtpRuntime = struct {
             .rot_in = q4.rot_in,
             .pad = 0,
         };
-        try engine.device.submitKernelEx(rk.q, rk.k.mtp_q4_lm_argmax_part, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&q_args), null, q_pipe);
+        if (q4.hidden_size > 8192) return error.UnsupportedHiddenSize;
+        const q4_lm_kern = if (q4.hidden_size > 4096) rk.k.mtp_q4_lm_argmax_part_h8k else rk.k.mtp_q4_lm_argmax_part;
+        if (q4.hidden_size > 4096 and q4_lm_kern.symbol_ptr == 0) return error.MissingKernelModule;
+        try engine.device.submitKernelEx(rk.q, q4_lm_kern, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&q_args), null, q_pipe);
         const f_args = abi.Hix2SoftcapArgmaxFinalArgs{
             .part_val_va = rr.q4_part_val.va,
             .part_idx_va = rr.q4_part_idx.va,

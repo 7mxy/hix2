@@ -66,6 +66,12 @@ test "deepseek41 FITQ2 wide prefill only for compatible gfx1030 TP4 matrices" {
     try t.expectEqual([3]u32{ 128, 1, 1 }, fallback.block);
 }
 
+pub const SubmitOpts = struct {
+    skip_quant: bool = false,
+    skip_unrot: bool = false,
+    barrier: bool = true,
+};
+
 pub const Projection = struct {
     prefill: Prefill = .base,
     desc: abi.Hix2FitqDesc,
@@ -84,6 +90,23 @@ pub const Projection = struct {
         tokens: u32,
         opts: hal.DispatchOpts,
     ) !void {
+        return self.submitWithOpts(device, q, kernels, scratch, x_va, x_stride, out_va, out_stride, tokens, opts, .{});
+    }
+
+    pub fn submitWithOpts(
+        self: Projection,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        kernels: *const fitq.Fitq2Kernels,
+        scratch: Scratch,
+        x_va: u64,
+        x_stride: u32,
+        out_va: u64,
+        out_stride: u32,
+        tokens: u32,
+        opts: hal.DispatchOpts,
+        sopts: SubmitOpts,
+    ) !void {
         if (tokens == 0) return;
         if (!kernels.loaded) return error.MissingFitq2Kernels;
         const k = self.desc.k_cols;
@@ -96,24 +119,29 @@ pub const Projection = struct {
             return error.InsufficientFitq2ProjectionScratch;
         }
 
-        const quant = abi.Hix2FitqQuantA8Blk128Args{
-            .x_va = x_va,
-            .sign_in_va = self.desc.sign_in_va,
-            .out_i8_va = scratch.activation.va,
-            .out_sc_va = scratch.scales.va,
-            .out_sum_va = scratch.sums.va,
-            .n_rows = tokens,
-            .k_cols = k,
-            .rot_in = self.desc.rot_in,
-            .x_stride = x_stride,
-            .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
-            ._pad = 0,
-        };
-        const lds: u32 = if (self.desc.rot_in > 1024) 16384 else 0;
-        try device.submitKernelEx(q, kernels.quant_a8_blk128, .{ tokens, 1, 1 }, .{ 256, 1, 1 }, lds, std.mem.asBytes(&quant), null, opts);
+        if (!sopts.skip_quant) {
+            const quant = abi.Hix2FitqQuantA8Blk128Args{
+                .x_va = x_va,
+                .sign_in_va = self.desc.sign_in_va,
+                .out_i8_va = scratch.activation.va,
+                .out_sc_va = scratch.scales.va,
+                .out_sum_va = scratch.sums.va,
+                .n_rows = tokens,
+                .k_cols = k,
+                .rot_in = self.desc.rot_in,
+                .x_stride = x_stride,
+                .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
+                ._pad = 0,
+            };
+            const lds: u32 = if (self.desc.rot_in > 1024) 16384 else 0;
+            try device.submitKernelEx(q, kernels.quant_a8_blk128, .{ tokens, 1, 1 }, .{ 256, 1, 1 }, lds, std.mem.asBytes(&quant), null, opts);
+        }
 
+        var mm_opts = opts;
+        if (sopts.skip_quant and !sopts.barrier) mm_opts.barrier = false;
         const matmul = kernels.forCode(self.desc.code);
         if (tokens <= 4) {
+            const use_sk4 = (k >= 512 and matmul.gemv_a8_cta_sk4.symbol_ptr != 0);
             const gemv = abi.Hix2FitqGemvA8Args{
                 .x_i8_va = scratch.activation.va,
                 .x_sc_va = scratch.scales.va,
@@ -128,7 +156,16 @@ pub const Projection = struct {
                 .out_f32 = 0,
                 .use_slc = 0,
             };
-            try device.submitKernelEx(q, matmul.gemv_a8, .{ (n + 63) / 64, tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gemv), null, opts);
+            try device.submitKernelEx(
+                q,
+                if (use_sk4) matmul.gemv_a8_cta_sk4 else matmul.gemv_a8,
+                .{ (n + 63) / 64, tokens, 1 },
+                .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 },
+                0,
+                std.mem.asBytes(&gemv),
+                null,
+                mm_opts,
+            );
         } else {
             const gemm = abi.Hix2FitqGemmA8Args{
                 .x_i8_va = scratch.activation.va,
@@ -147,10 +184,10 @@ pub const Projection = struct {
                 .split_k = 0,
             };
             const launch = self.prefill.launch(matmul, tokens, k, n);
-            try device.submitKernelEx(q, launch.kernel, launch.grid, launch.block, 0, std.mem.asBytes(&gemm), null, opts);
+            try device.submitKernelEx(q, launch.kernel, launch.grid, launch.block, 0, std.mem.asBytes(&gemm), null, mm_opts);
         }
 
-        if (self.desc.rot_out > 1) {
+        if (!sopts.skip_unrot and self.desc.rot_out > 1) {
             const unrot = abi.Hix2FitqUnrotOutArgs{
                 .y_va = out_va,
                 .out_signs_va = self.desc.out_signs_va,

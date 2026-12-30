@@ -2913,7 +2913,17 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         .host_embed = (c.host_embed_opt == @as(?bool, true)),
         .kv_resident_tokens = dsv41_kv_ring,
         .kv_i8 = dsv41_kv_i8,
-        .fitq2_stage_prefill = is_fitq2 and util_mod.env.parseBoolTrue(util_mod.env.getSlice(util_mod.env.Names.ds41_fitq2_stage_prefill) orelse "0"),
+        .fitq2_stage_prefill = is_fitq2 and blk_sp: {
+            const raw = util_mod.env.getSlice(util_mod.env.Names.ds41_fitq2_stage_prefill);
+            if (raw == null or std.mem.eql(u8, raw.?, "auto")) {
+                if (c.topo.backend == .metal or c.gpu_ids.len < c.tp_world or (c.tp_world != 2 and c.tp_world != 4)) break :blk_sp false;
+                for (c.gpu_ids[0..c.tp_world]) |gid| {
+                    if (!hal.isRdna2GfxTarget(c.device.gfxTarget(gid))) break :blk_sp false;
+                }
+                break :blk_sp true;
+            }
+            break :blk_sp util_mod.env.parseBoolTrue(raw.?);
+        },
         // FITQ2 projections currently execute through the eager runner.
         .enforce_zero_eager_decode = c.topo.backend != .metal and !is_fitq2,
         .steer_file = c.steer_file,
@@ -2924,6 +2934,8 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         .capture_resid_dir = c.capture_resid_dir,
     };
 
+    const stage_prefill_raw = util_mod.env.getSlice(util_mod.env.Names.ds41_fitq2_stage_prefill);
+    const stage_prefill_auto = stage_prefill_raw == null or std.mem.eql(u8, stage_prefill_raw.?, "auto");
     var spill = SpillPaths{ .allocator = c.allocator };
     defer spill.deinit();
 
@@ -3106,6 +3118,8 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                     } else if (explicit_chunk == null and ecfg.max_chunk > 512) {
                         // Otherwise retain the detailed staging error below.
                         offload_plan.can_fit = false;
+                    } else if (stage_prefill_auto) {
+                        ecfg.fitq2_stage_prefill = false;
                     }
                 }
                 if (offload_plan.can_fit or explicit_chunk != null or ecfg.max_chunk <= 512) break;

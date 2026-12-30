@@ -3194,6 +3194,11 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_ds41_sparse_mla_splitk_reduce", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_copy_rows", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_strided_copy_2d", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_materialize_selected_kv_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_materialize_selected_kv_i8", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_sparse_mla_mqa8_splitk_premat", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_sparse_mla_mqa8_splitk_i8_premat", .max_vgprs = if (is_rdna3) "96" else "64", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_idx_topk_merge_pairs", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dsv41_mla_kvstream.hip", "dsv41_mla_kvstream", isa_audit_step, &.{

@@ -2,6 +2,7 @@
 #include "hix2_abi.h"
 #include "hix2_arch_spec.h"
 #include "hix2_common.h"
+#include "hix2_kir_dsv41_comm.h"
 #include "hix2_kir_mma.h"
 #include "hix2_kir_sched.h"
 
@@ -2541,7 +2542,7 @@ void hix2_ds41_sparse_mla(Hix2Ds41SparseMlaArgs a) {
 // 8-head MQA Wave32 Sparse MLA Attention (FP16 or INT8 per-32 compressed KV gather + optional split-K).
 // Phase 1 attends FP16 SWA window/recent keys; Phase 2 attends main_kv_va (FP16 or 576B/row INT8 per-32 sdot4).
 // Grid: (ceil(n_heads / 8), m_tokens, split_k), Block: (256, 1, 1), requires head_dim <= 512.
-template <bool MainKvI8, bool SplitK, bool UseRing = false>
+template <bool MainKvI8, bool SplitK, bool UseRing = false, bool PreMat = false>
 __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
     uint64_t q_va,
     uint64_t window_va,
@@ -2873,6 +2874,9 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
             G_CPTR(uint16_t) main_ptr = reinterpret_cast<G_CPTR(uint16_t)>(main_kv_va);
             const bool main_aligned16 = (head_dim == 512u) && ((main_kv_va & 15ull) == 0ull);
             auto resolve_f16_row = [&](uint32_t s_idx) __attribute__((always_inline)) -> G_CPTR(uint16_t) {
+                if constexpr (PreMat) {
+                    return hix2_kir::ds41_resolve_premat_row_f16(main_ptr, sel_ptr, m, selected_k, head_dim, s_idx, sel_hi);
+                }
                 if (s_idx >= sel_hi) return nullptr;
                 const int32_t crow = sel_ptr[s_idx];
                 if constexpr (UseRing) {
@@ -2998,6 +3002,9 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
             G_CPTR(uint8_t) main_i8_ptr = reinterpret_cast<G_CPTR(uint8_t)>(main_kv_va);
 
             auto resolve_i8_rec = [&](uint32_t s_idx) __attribute__((always_inline)) -> G_CPTR(uint8_t) {
+                if constexpr (PreMat) {
+                    return hix2_kir::ds41_resolve_premat_row_i8(main_i8_ptr, sel_ptr, m, selected_k, rec_bytes, s_idx, sel_hi);
+                }
                 if (s_idx >= sel_hi) return nullptr;
                 const int32_t crow = sel_ptr[s_idx];
                 if constexpr (UseRing) {
@@ -3398,4 +3405,57 @@ void hix2_ds41_strided_copy_2d(Hix2Ds41StridedCopy2dArgs a) {
     const uint32_t c = idx % a.width;
     reinterpret_cast<G_PTR(uint16_t)>(a.dst_va)[static_cast<uint64_t>(m) * a.dst_stride + c] =
         reinterpret_cast<G_CPTR(uint16_t)>(a.src_va)[static_cast<uint64_t>(m) * a.src_stride + c];
+}
+
+// Issue #307: Materialize selected FP16 compressed KV rows once via HIX2-KIR.
+// Grid: (selected_k, m_tokens, 1), Block: (128, 1, 1).
+extern "C" __global__ __launch_bounds__(128)
+void hix2_ds41_materialize_selected_kv_f16(Hix2Ds41MatKvArgs a) {
+    hix2_kir::ds41_materialize_selected_kv_f16(a, blockIdx.x, blockIdx.y, threadIdx.x);
+}
+
+// Issue #307: Materialize selected packed INT8 per-32 KV records verbatim via HIX2-KIR,
+// preserving exact INT8 query quantization and dot-product semantics in splitk_i8_premat.
+// Grid: (selected_k, m_tokens, 1), Block: (128, 1, 1).
+extern "C" __global__ __launch_bounds__(128)
+void hix2_ds41_materialize_selected_kv_i8(Hix2Ds41MatKvArgs a) {
+    hix2_kir::ds41_materialize_selected_kv_i8_packed(a, blockIdx.x, blockIdx.y, threadIdx.x);
+}
+
+// Issue #307: Consumer Split-K 8-head MQA Sparse MLA reading pre-materialized contiguous FP16 selected KV.
+// Grid: (ceil(n_heads / 8), m_tokens, split_k), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+#if defined(__gfx1011__) || defined(__gfx1030__)
+__attribute__((amdgpu_waves_per_eu(16, 16)))
+#endif
+void hix2_ds41_sparse_mla_mqa8_splitk_premat(Hix2Ds41SparseMlaMqaArgs a) {
+    ds41_sparse_mla_mqa8_impl<false, true, false, true>(
+        a.q_va, a.window_va, a.recent_kv_va, a.main_kv_va, a.selected_va, a.sink_va, a.out_va,
+        a.partial_o_va, a.partial_lse_va,
+        a.m_tokens, a.start_pos, a.n_heads, a.head_dim, a.window_cap, a.ratio,
+        a.selected_k, a.selected_stride, a.prefill_kv_len, a.split_k, a.scale);
+}
+
+// Issue #307: Consumer Split-K 8-head MQA Sparse MLA reading pre-materialized packed INT8 per-32 selected KV.
+// Preserves exact baseline _i8 query quantization, sdot4 math, and zero-point correction (bit-exact).
+// Grid: (ceil(n_heads / 8), m_tokens, split_k), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+#if defined(__gfx1011__) || defined(__gfx1030__)
+__attribute__((amdgpu_waves_per_eu(16, 16)))
+#endif
+void hix2_ds41_sparse_mla_mqa8_splitk_i8_premat(Hix2Ds41SparseMlaMqaArgs a) {
+    ds41_sparse_mla_mqa8_impl<true, true, false, true>(
+        a.q_va, a.window_va, a.recent_kv_va, a.main_kv_va, a.selected_va, a.sink_va, a.out_va,
+        a.partial_o_va, a.partial_lse_va,
+        a.m_tokens, a.start_pos, a.n_heads, a.head_dim, a.window_cap, a.ratio,
+        a.selected_k, a.selected_stride, a.prefill_kv_len, a.split_k, a.scale);
+}
+
+// Issue #308: Deterministic single-workgroup merge of TP-sharded (score, global_id) top-K pairs via HIX2-KIR.
+// Grid: (1, 1, 1), Block: (256, 1, 1). Supports world * k_local <= 2048 (16 KiB LDS).
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_idx_topk_merge_pairs(Hix2Ds41IdxTopkMergeArgs a) {
+    __shared__ uint32_t s_key[hix2_kir::kDs41IdxMergeMaxPairs];
+    __shared__ int32_t s_id[hix2_kir::kDs41IdxMergeMaxPairs];
+    hix2_kir::ds41_idx_topk_merge_pairs(a, s_key, s_id, threadIdx.x);
 }

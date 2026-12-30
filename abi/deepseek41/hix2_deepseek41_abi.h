@@ -1065,6 +1065,33 @@ struct Hix2Mxfp8W13SwigluArgs {
     float limit;
 };
 
+/* Issue #307: materialize selected compressed KV rows once per verify step for KV-sharing layers. */
+struct Hix2Ds41MatKvArgs {
+    uint64_t src_kv_va;   /* FP16 [rows, head_dim] or INT8 per-32 [rows, head_dim + 4*(head_dim/32)] */
+    uint64_t selected_va; /* int32_t[m_tokens, selected_stride] */
+    uint64_t out_kv_va;   /* FP16 [m, k, head_dim] (_f16) or packed INT8 per-32 [m, k, rec_bytes] (_i8) */
+    uint64_t res_va;      /* optional int32_t[n_src_rows] VRAM ring map (0 => flat) */
+    uint32_t m_tokens;
+    uint32_t selected_k;
+    uint32_t selected_stride;
+    uint32_t head_dim;
+    uint32_t n_src_rows;
+    uint32_t n_slots;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
+/* Issue #308: deterministic TP4 position-sharded top-K (score, id) pair merge. */
+struct Hix2Ds41IdxTopkMergeArgs {
+    uint64_t in_scores_va; /* float[world, k_local] */
+    uint64_t in_ids_va;    /* int32_t[world, k_local] (<0 => invalid sentinel) */
+    uint64_t out_ids_va;   /* int32_t[topk_out] */
+    uint32_t world;
+    uint32_t k_local;
+    uint32_t topk_out;
+    uint32_t pad0;
+};
+
 #ifdef __cplusplus
 }
 #endif
@@ -1140,6 +1167,8 @@ static_assert(sizeof(struct Hix2Ds41SparseMlaMqaI8Args) == 128, "Hix2Ds41SparseM
 static_assert(sizeof(struct Hix2Ds41ClampedSwigluFwhtCtaArgs) == 104, "Hix2Ds41ClampedSwigluFwhtCtaArgs size");
 static_assert(sizeof(struct Hix2Ds41RmsNormFwhtRouterArgs) == 104, "Hix2Ds41RmsNormFwhtRouterArgs size");
 static_assert(sizeof(struct Hix2Mxfp8W13SwigluArgs) == 80, "Hix2Mxfp8W13SwigluArgs size");
+static_assert(sizeof(struct Hix2Ds41MatKvArgs) == 64, "Hix2Ds41MatKvArgs size");
+static_assert(sizeof(struct Hix2Ds41IdxTopkMergeArgs) == 40, "Hix2Ds41IdxTopkMergeArgs size");
 #endif
 
 #endif /* HIX2_DEEPSEEK41_ABI_H */

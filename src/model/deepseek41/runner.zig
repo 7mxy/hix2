@@ -87,8 +87,123 @@ pub const IdxTokenShard = struct {
 
 pub const comp_idx_shard_min_m: u32 = 64;
 pub const comp_idx_shard_min_c_rows: u32 = 4096;
+pub const decode_idx_row_shard_max_m: u32 = 48;
+pub const decode_idx_row_shard_max_ctx: u32 = 262_144;
+pub const decode_idx_pos_shard_min_ctx: u32 = 200_000;
+pub const mat_kv_min_ctx: u32 = 4096;
+pub const mat_kv_max_ctx: u32 = 65_536;
 pub const mhc_gates_shard_min_m: u32 = 64;
 pub const mhc_gates_cols: usize = 24;
+
+/// Issue #307 gate: materialize selected compressed latents once per verify step when
+/// multiple KV-sharing consumer layers read the same source selection on TP=4.
+pub fn shouldMaterializeSharedKv(
+    is_metal: bool,
+    world: usize,
+    m_tokens: u32,
+    total_ctx: u32,
+    n_consumers: usize,
+    head_dim: u32,
+    has_mat_buf: bool,
+) bool {
+    if (is_metal or world != 4 or !has_mat_buf or head_dim != 512 or n_consumers < 2) return false;
+    if (m_tokens < 2 or m_tokens > 8) return false;
+    return total_ctx >= mat_kv_min_ctx and total_ctx <= mat_kv_max_ctx;
+}
+
+/// Issue #308 Part A gate: verify-batch query-row indexer sharding on TP=4 (2..48 rows, ctx <= 262K).
+pub fn shouldShardDecodeIdxQueryRows(
+    is_metal: bool,
+    world: usize,
+    has_tp_group: bool,
+    is_graph_capture: bool,
+    is_index_source: bool,
+    m_tokens: u32,
+    total_ctx: u32,
+    max_c_rows: u32,
+    has_shard_buf: bool,
+) bool {
+    if (is_metal or world != 4 or !has_tp_group or is_graph_capture or !is_index_source or !has_shard_buf) return false;
+    if (m_tokens < 2 or m_tokens > decode_idx_row_shard_max_m) return false;
+    if (total_ctx > decode_idx_row_shard_max_ctx) return false;
+    return max_c_rows >= comp_idx_shard_min_c_rows;
+}
+
+/// Issue #308 Part B gate: single-token position-sharded indexer scoring on TP=4 (ctx >= 200K).
+pub fn shouldShardDecodeIdxPositions(
+    is_metal: bool,
+    world: usize,
+    has_tp_group: bool,
+    is_graph_capture: bool,
+    is_index_source: bool,
+    m_tokens: u32,
+    total_ctx: u32,
+    has_merge_buf: bool,
+) bool {
+    if (is_metal or world != 4 or !has_tp_group or is_graph_capture or !is_index_source or !has_merge_buf) return false;
+    return m_tokens == 1 and total_ctx >= decode_idx_pos_shard_min_ctx;
+}
+
+pub const IdxPosShard = struct {
+    c_start: u32,
+    c_len: u32,
+};
+
+pub fn computeIdxPosShardRange(max_c_rows: u32, world: usize, rank: usize) IdxPosShard {
+    const w: u32 = @intCast(@max(world, 1));
+    const r: u32 = @intCast(rank);
+    const chunk: u32 = (max_c_rows + w - 1) / w;
+    const c_start: u32 = @min(r * chunk, max_c_rows);
+    const c_len: u32 = @min(chunk, max_c_rows - c_start);
+    return .{ .c_start = c_start, .c_len = c_len };
+}
+
+/// Reference total-order merge matching `hix2_ds41_idx_topk_merge_pairs`.
+/// Higher score wins; ties break by smaller global id; id < 0 loses; -0.0 == +0.0.
+pub fn mergeIdxTopkPairsCpu(
+    scores: []const f32,
+    ids: []const i32,
+    out_ids: []i32,
+) void {
+    std.debug.assert(scores.len == ids.len);
+    const total = scores.len;
+    const toKey = struct {
+        fn f(s_in: f32) u32 {
+            const s: f32 = if (s_in == 0.0) 0.0 else s_in;
+            const bits: u32 = @bitCast(s);
+            return if ((bits & 0x80000000) != 0) ~bits else (bits ^ 0x80000000);
+        }
+    }.f;
+    var used_buf: [2048]bool = @splat(false);
+    std.debug.assert(total <= used_buf.len);
+    for (out_ids) |*dst| {
+        var best_i: ?usize = null;
+        var best_k: u32 = 0;
+        var best_id: i32 = -1;
+        for (0..total) |i| {
+            if (used_buf[i] or ids[i] < 0) continue;
+            const ki = toKey(scores[i]);
+            const idi = ids[i];
+            const beats = if (best_i == null)
+                true
+            else if (ki != best_k)
+                ki > best_k
+            else
+                idi < best_id;
+            if (beats) {
+                best_i = i;
+                best_k = ki;
+                best_id = idi;
+            }
+        }
+        if (best_i) |bi| {
+            used_buf[bi] = true;
+            dst.* = best_id;
+        } else {
+            dst.* = -1;
+        }
+    }
+}
 
 pub fn shouldShardMhcGates(
     is_metal: bool,
@@ -11661,6 +11776,46 @@ test "deepseek41 TP=W comp_idx token sharding handles uneven tails, empty ranks,
     // Odd byte budget: 251 * 2048 * 4 = 2,056,192 B > 1 MiB -> 2 chunks.
     try std.testing.expectEqual(@as(usize, 2), computeIdxAllGatherChunks(251 * 2048, 1024 * 1024));
     try std.testing.expectEqual(@as(usize, 0), computeIdxAllGatherChunks(0, 1024 * 1024));
+}
+
+test "deepseek41 #307 and #308 policy gates and deterministic merge" {
+    // #307 shared-KV latent materialization gate
+    try std.testing.expect(shouldMaterializeSharedKv(false, 4, 5, 8192, 4, 512, true));
+    try std.testing.expect(!shouldMaterializeSharedKv(false, 4, 1, 8192, 4, 512, true));
+    try std.testing.expect(!shouldMaterializeSharedKv(false, 4, 5, 2048, 4, 512, true));
+    try std.testing.expect(!shouldMaterializeSharedKv(false, 4, 5, 131_072, 4, 512, true));
+    try std.testing.expect(!shouldMaterializeSharedKv(false, 2, 5, 8192, 4, 512, true));
+    try std.testing.expect(!shouldMaterializeSharedKv(false, 4, 5, 8192, 1, 512, true));
+
+    // #308 Part A verify query-row sharding gate (TP=4, m=2..48, ctx<=262K)
+    try std.testing.expect(shouldShardDecodeIdxQueryRows(false, 4, true, false, true, 5, 204_816, 102_408, true));
+    try std.testing.expect(shouldShardDecodeIdxQueryRows(false, 4, true, false, true, 48, 262_144, 131_072, true));
+    try std.testing.expect(!shouldShardDecodeIdxQueryRows(false, 4, true, false, true, 1, 204_816, 102_408, true));
+    try std.testing.expect(!shouldShardDecodeIdxQueryRows(false, 4, true, false, true, 49, 204_816, 102_408, true));
+    try std.testing.expect(!shouldShardDecodeIdxQueryRows(false, 4, true, false, true, 5, 262_145, 131_072, true));
+    try std.testing.expect(!shouldShardDecodeIdxQueryRows(false, 8, true, false, true, 5, 204_816, 102_408, true));
+
+    // #308 Part B single-token position sharding gate (TP=4, m=1, ctx>=200K)
+    try std.testing.expect(shouldShardDecodeIdxPositions(false, 4, true, false, true, 1, 200_000, true));
+    try std.testing.expect(shouldShardDecodeIdxPositions(false, 4, true, false, true, 1, 450_000, true));
+    try std.testing.expect(!shouldShardDecodeIdxPositions(false, 4, true, false, true, 1, 199_999, true));
+    try std.testing.expect(!shouldShardDecodeIdxPositions(false, 4, true, false, true, 2, 200_000, true));
+
+    // Disjoint full-coverage position shards
+    var covered: u32 = 0;
+    for (0..4) |r| {
+        const s = computeIdxPosShardRange(100_003, 4, r);
+        try std.testing.expectEqual(covered, s.c_start);
+        covered += s.c_len;
+    }
+    try std.testing.expectEqual(@as(u32, 100_003), covered);
+
+    // Deterministic tie-break merge (ties break by smaller id; -0.0 == +0.0; id < 0 loses)
+    const scores = [_]f32{ -0.0, 2.5, 2.5, 0.0, 99.0, -3.0, 2.5 };
+    const ids = [_]i32{ 10, 42, 7, 3, -1, 1, 9 };
+    var out: [7]i32 = undefined;
+    mergeIdxTopkPairsCpu(&scores, &ids, &out);
+    try std.testing.expectEqualSlices(i32, &.{ 7, 9, 42, 3, 10, 1, -1 }, &out);
 }
 
 test "selectMhcGatesP1Chunks scales chunks dynamically from live_cus and caps at 64" {

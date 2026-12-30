@@ -293,6 +293,16 @@ pub const Qwen4Engine = struct {
     pp_in: [abi.HIX2_TP_MAX_WORLD]?*p2p_pp.StageChannel = @splat(null),
     pp_out: [abi.HIX2_TP_MAX_WORLD]?*p2p_pp.StageChannel = @splat(null),
     pp_seq: u32 = 1,
+    pp_last_max_draft: u32 = 5,
+    pp_prof_steps: u64 = 0,
+    pp_prof_pf_hits: u64 = 0,
+    pp_prof_k_sum: u64 = 0,
+    pp_prof_acc_sum: u64 = 0,
+    pp_prof_draft_ns: u64 = 0,
+    pp_prof_verify_ns: u64 = 0,
+    pp_prof_copy_ns: u64 = 0,
+    pp_prof_mtp_ns: u64 = 0,
+    pp_prof_last_ns: i128 = 0,
     peer_ranks: []weights.Qwen4PeerRank = &.{},
     tp_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
     host_tp_logits: []f32 = &.{},
@@ -5020,6 +5030,24 @@ pub const Qwen4Engine = struct {
         return ver_n > 2;
     }
 
+    pub const PpPrefetchAction = enum { exact_or_prefix_hit, invalidate_and_single, invalidate_and_draft, miss };
+
+    pub fn classifyPpMtpPrefetch(
+        prefetched_count: u32,
+        prefetched_pos: usize,
+        prefetched_req_id: u64,
+        pos_before: usize,
+        req_id: u64,
+        k_draft: usize,
+    ) PpPrefetchAction {
+        if (prefetched_count == 0) return .miss;
+        if (prefetched_pos == pos_before and prefetched_req_id == req_id and k_draft > 1 and k_draft <= prefetched_count) {
+            return .exact_or_prefix_hit;
+        }
+        if (k_draft <= 1) return .invalidate_and_single;
+        return .invalidate_and_draft;
+    }
+
     pub fn setPpChannels(
         self: *Qwen4Engine,
         pp_in: [abi.HIX2_TP_MAX_WORLD]?*p2p_pp.StageChannel,
@@ -5054,6 +5082,7 @@ pub const Qwen4Engine = struct {
         }
         sl.in_use = true;
         sl.processed_pos = pos_start;
+        sl.sampling = sampling;
         self.pp_seq = if (pp_seq == 0) 1 else pp_seq;
         if (self.kv_pager != null) {
             try self.ensureRangeAllRanks(slot_idx, pos_start, tokens.len);
@@ -5145,10 +5174,36 @@ pub const Qwen4Engine = struct {
         const sl = &self.slots[slot_idx];
         const ms = &mt.slots[slot_idx];
         if (ms.last_req_id != sl.req_id or !ms.next_draft_valid or ms.synced_pos != pos_before) return 0;
+        const prof_pp = (std.c.getenv("HIX2_MTP_PROF") != null);
+        const t0 = if (prof_pp) util.nowNs() else 0;
+        if (max_draft > self.pp_last_max_draft) self.pp_last_max_draft = max_draft;
         const cap: u32 = @min(max_draft, @min(mt.max_draft_cap, @as(u32, @intCast(out_drafts.len))));
         const k_draft: usize = @intCast(ms.selectAdaptiveK(1, cap, true, cap + 1));
         if (k_draft == 0) return 0;
         out_drafts[0] = ms.first_draft_tok;
+        const pf_action = classifyPpMtpPrefetch(
+            ms.prefetched_draft_count,
+            ms.prefetched_draft_pos,
+            ms.prefetched_draft_req_id,
+            pos_before,
+            sl.req_id,
+            k_draft,
+        );
+        if (pf_action == .exact_or_prefix_hit) {
+            @memcpy(out_drafts[0..k_draft], ms.prefetched_draft_toks[0..k_draft]);
+            ms.prefetched_draft_count = 0;
+            ms.prefetched_draft_pos = 0;
+            ms.prefetched_draft_req_id = 0;
+            ms.prefetched_draft_toks = @splat(0);
+            if (prof_pp) {
+                self.pp_prof_pf_hits += 1;
+                self.pp_prof_draft_ns += @intCast(@max(@as(i128, 0), util.nowNs() - t0));
+            }
+            return @intCast(k_draft);
+        }
+        if (pf_action == .invalidate_and_single or pf_action == .invalidate_and_draft) {
+            try mt.invalidatePrefetchedDraft(self, slot_idx);
+        }
         if (k_draft > 1) {
             const w: usize = @intCast(self.tp_world);
             for (0..w) |r| {
@@ -5193,6 +5248,9 @@ pub const Qwen4Engine = struct {
                 k_draft - 1,
                 out_drafts[1..k_draft],
             );
+        }
+        if (prof_pp) {
+            self.pp_prof_draft_ns += @intCast(@max(@as(i128, 0), util.nowNs() - t0));
         }
         return @intCast(k_draft);
     }
@@ -5244,6 +5302,8 @@ pub const Qwen4Engine = struct {
             .sampling = sl.sampling,
         }};
         if (self.mtp) |*mt| {
+            const prof_pp = (std.c.getenv("HIX2_MTP_PROF") != null);
+            const tv0 = if (prof_pp) util.nowNs() else 0;
             const vio = spec_common.fillVerifyIoVas(mt.ranks, w, true);
             try forward.forwardBatchVerify(self, &item, .{
                 .need_full_logits = false,
@@ -5259,6 +5319,9 @@ pub const Qwen4Engine = struct {
                 .snap_pool_vas = snap_pool_vas,
             });
             try spec.driver.readVerifyPreds(self.device, &mt.ranks[0], out_preds[0..tokens.len]);
+            if (prof_pp) {
+                self.pp_prof_verify_ns += @intCast(@max(@as(i128, 0), util.nowNs() - tv0));
+            }
         } else {
             const zero_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
             try forward.forwardBatchVerify(self, &item, .{
@@ -5293,39 +5356,24 @@ pub const Qwen4Engine = struct {
         const sl = &self.slots[slot_idx];
         const w: usize = @intCast(self.tp_world);
         const commit_n: u32 = n_accepted + 1;
-        if (n_accepted > 0) {
+        const prof_pp = (self.mtp != null) and (std.c.getenv("HIX2_MTP_PROF") != null);
+        const tc0 = if (prof_pp) util.nowNs() else 0;
+        const restore_ring: bool = (self.mtp != null) and shouldRestorePpMtpDraftState(ver_n);
+        if (n_accepted > 0 or restore_ring) {
             for (0..w) |r| {
                 const rk = self.rankAt(r);
-                if (self.mtp) |*mt| {
-                    try mt.ranks[r].submitBankStateCopy(self.device, rk.q, rk.k.batch_copy_u32, &rk.slots[slot_idx], @intCast(n_accepted), false, types.q_pipe);
-                } else {
-                    const vp = &(self.pp_verify_pools[r] orelse return error.SpecVerifyNotSupported);
-                    try vp.submitBankToLive(self.device, rk.q, rk.k.batch_copy_u32, &rk.slots[slot_idx], @intCast(n_accepted), types.q_pipe);
+                var submitted_any = false;
+                if (n_accepted > 0) {
+                    if (self.mtp) |*mt| {
+                        try mt.ranks[r].submitBankStateCopy(self.device, rk.q, rk.k.batch_copy_u32, &rk.slots[slot_idx], @intCast(n_accepted), false, types.q_pipe);
+                    } else {
+                        const vp = &(self.pp_verify_pools[r] orelse return error.SpecVerifyNotSupported);
+                        try vp.submitBankToLive(self.device, rk.q, rk.k.batch_copy_u32, &rk.slots[slot_idx], @intCast(n_accepted), types.q_pipe);
+                    }
+                    submitted_any = true;
                 }
-                try self.device.submitBarrier(rk.q, &.{}, rk.sig);
-            }
-            for (0..w) |r| {
-                const rk = self.rankAt(r);
-                try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
-            }
-        }
-        sl.processed_pos = pos_before + commit_n;
-        sl.generated_count += commit_n;
-        if (self.w.num_ple_layers > 0 and sl.history.items.len > pos_before + commit_n) {
-            sl.history.items.len = pos_before + commit_n;
-        }
-        if (commit_n < ver_n) {
-            self.truncateSequenceAllRanks(slot_idx, pos_before + commit_n);
-        }
-        if (self.mtp) |*mt| {
-            const ms = &mt.slots[slot_idx];
-            const local_pos: u32 = @intCast(@as(usize, pos_before) -| ms.pos_offset);
-            // Match `runDecodeSpecStep`: restore the saved indexer ring and drop speculative
-            // MTP KV suffix from chained drafting (`k_draft > 1`, i.e. `ver_n > 2`) before resync.
-            if (shouldRestorePpMtpDraftState(ver_n)) {
-                for (0..w) |r| {
-                    const rk = self.rankAt(r);
-                    const rr = &mt.ranks[r];
+                if (restore_ring) {
+                    const rr = &self.mtp.?.ranks[r];
                     const rsz = rr.idx_k_ring[slot_idx].size;
                     if (rsz > 0) {
                         try rr.submitD2DCopy(
@@ -5338,15 +5386,37 @@ pub const Qwen4Engine = struct {
                             rsz,
                             types.q_pipe,
                         );
-                        try self.device.submitBarrier(rk.q, &.{}, rk.sig);
+                        submitted_any = true;
                     }
                 }
-                for (0..w) |r| {
-                    const rk = self.rankAt(r);
-                    if (mt.ranks[r].idx_k_ring[slot_idx].size > 0) {
-                        try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
-                    }
+                if (submitted_any) {
+                    try self.device.submitBarrier(rk.q, &.{}, rk.sig);
                 }
+            }
+            for (0..w) |r| {
+                const rk = self.rankAt(r);
+                const has_ring = restore_ring and self.mtp.?.ranks[r].idx_k_ring[slot_idx].size > 0;
+                if (n_accepted > 0 or has_ring) {
+                    try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                }
+            }
+        }
+        sl.processed_pos = pos_before + commit_n;
+        sl.generated_count += commit_n;
+        if (self.w.num_ple_layers > 0 and sl.history.items.len > pos_before + commit_n) {
+            sl.history.items.len = pos_before + commit_n;
+        }
+        if (commit_n < ver_n) {
+            self.truncateSequenceAllRanks(slot_idx, pos_before + commit_n);
+        }
+        if (self.mtp) |*mt| {
+            const tm0 = if (prof_pp) util.nowNs() else 0;
+            if (prof_pp) {
+                self.pp_prof_copy_ns += @intCast(@max(@as(i128, 0), tm0 - tc0));
+            }
+            const ms = &mt.slots[slot_idx];
+            const local_pos: u32 = @intCast(@as(usize, pos_before) -| ms.pos_offset);
+            if (restore_ring) {
                 for (mt.ranks) |*rr| rr.kv_pager.truncateSequence(slot_idx, local_pos);
             }
             var next_toks: [mtp_mod.MAX_VERIFY_ROWS]u32 = @splat(0);
@@ -5354,24 +5424,114 @@ pub const Qwen4Engine = struct {
                 @memcpy(next_toks[0..n_accepted], tokens[1 .. 1 + n_accepted]);
             }
             next_toks[n_accepted] = bonus_tok;
+            if (ver_n > 1) {
+                ms.observeTokenAlpha(n_accepted, ver_n - 1);
+            }
             const target_s_vas = try mt.stageTargetSFromScratch(self, 0, commit_n);
-            const next_d0 = try mt.mtpForwardTokensEx(
-                self,
-                slot_idx,
-                next_toks[0..commit_n],
-                target_s_vas[0..w],
-                local_pos,
-                true,
-                false,
-                sl.sampling,
-                null,
-                false,
-            );
+            const pp_cap: u32 = @min(self.pp_last_max_draft, @min(mt.max_draft_cap, @as(u32, mtp_mod.MAX_MTP_DRAFT)));
+            const next_rem_toks: usize = if (sl.sampling.max_tokens > 0)
+                @as(usize, sl.sampling.max_tokens) -| sl.generated_count
+            else
+                std.math.maxInt(usize);
+            const next_rem_seq: usize = self.cfg.max_seq_len -| (sl.processed_pos + 1);
+            const next_max_room: usize = @min(next_rem_toks, next_rem_seq);
+            const next_k: usize = if (next_max_room <= 1 or sl.processed_pos + (@as(usize, pp_cap) + 1) + 2 >= self.cfg.max_seq_len)
+                0
+            else
+                @intCast(ms.peekAdaptiveK(1, pp_cap, true, next_max_room));
+
+            var next_d0: u32 = 0;
+            var advanced_mega = false;
+            var fused_draft_toks: [mtp_mod.MAX_MTP_DRAFT]u32 = @splat(0);
+            var fused_k: usize = 0;
+            if (next_k > 1 and self.cfg.enable_graphs and mt.ranks[0].qsa_kvstream == null) {
+                if (try mt.mtpAdvanceAndDraftMega(
+                    self,
+                    slot_idx,
+                    next_toks[0..commit_n],
+                    target_s_vas[0..w],
+                    local_pos,
+                    next_k,
+                    &fused_draft_toks,
+                )) {
+                    advanced_mega = true;
+                    next_d0 = fused_draft_toks[0];
+                    fused_k = next_k;
+                }
+            }
+            if (!advanced_mega) {
+                advanced_mega = try mt.mtpAdvanceTokensMega(
+                    self,
+                    slot_idx,
+                    next_toks[0..commit_n],
+                    target_s_vas[0..w],
+                    local_pos,
+                    &next_d0,
+                );
+            }
+            if (!advanced_mega) {
+                next_d0 = try mt.mtpForwardTokensEx(
+                    self,
+                    slot_idx,
+                    next_toks[0..commit_n],
+                    target_s_vas[0..w],
+                    local_pos,
+                    true,
+                    false,
+                    sl.sampling,
+                    null,
+                    false,
+                );
+            }
             ms.synced_pos = pos_before + commit_n;
             ms.first_draft_tok = next_d0;
             ms.next_draft_valid = true;
-            if (ver_n > 1) {
-                ms.observeTokenAlpha(n_accepted, ver_n - 1);
+            if (fused_k > 1) {
+                ms.prefetched_draft_count = @intCast(fused_k);
+                ms.prefetched_draft_pos = pos_before + commit_n;
+                ms.prefetched_draft_req_id = sl.req_id;
+                @memcpy(ms.prefetched_draft_toks[0..fused_k], fused_draft_toks[0..fused_k]);
+            } else {
+                ms.prefetched_draft_count = 0;
+                ms.prefetched_draft_pos = 0;
+                ms.prefetched_draft_req_id = 0;
+                ms.prefetched_draft_toks = @splat(0);
+            }
+            if (prof_pp) {
+                const tm1 = util.nowNs();
+                self.pp_prof_mtp_ns += @intCast(@max(@as(i128, 0), tm1 - tm0));
+                self.pp_prof_steps += 1;
+                self.pp_prof_k_sum += if (ver_n > 1) ver_n - 1 else 0;
+                self.pp_prof_acc_sum += n_accepted;
+                if (self.pp_prof_steps % 32 == 0) {
+                    const inv_n = 1.0 / 32.0 / 1e6;
+                    const wall_ms: f64 = if (self.pp_prof_last_ns != 0) @as(f64, @floatFromInt(tm1 - self.pp_prof_last_ns)) / 32.0 / 1e6 else 0.0;
+                    std.log.info(
+                        "pp_mtp_prof pos={d} steps={d} mega={} fused_k={d} verify={d:.2}ms copy={d:.2}ms mtp={d:.2}ms draft={d:.2}ms wall={d:.2}ms pf_hit={d}/32 k_avg={d:.2} acc_avg={d:.2}",
+                        .{
+                            pos_before,
+                            self.pp_prof_steps,
+                            advanced_mega,
+                            fused_k,
+                            @as(f64, @floatFromInt(self.pp_prof_verify_ns)) * inv_n,
+                            @as(f64, @floatFromInt(self.pp_prof_copy_ns)) * inv_n,
+                            @as(f64, @floatFromInt(self.pp_prof_mtp_ns)) * inv_n,
+                            @as(f64, @floatFromInt(self.pp_prof_draft_ns)) * inv_n,
+                            wall_ms,
+                            self.pp_prof_pf_hits,
+                            @as(f64, @floatFromInt(self.pp_prof_k_sum)) / 32.0,
+                            @as(f64, @floatFromInt(self.pp_prof_acc_sum)) / 32.0,
+                        },
+                    );
+                    self.pp_prof_verify_ns = 0;
+                    self.pp_prof_copy_ns = 0;
+                    self.pp_prof_mtp_ns = 0;
+                    self.pp_prof_draft_ns = 0;
+                    self.pp_prof_pf_hits = 0;
+                    self.pp_prof_k_sum = 0;
+                    self.pp_prof_acc_sum = 0;
+                    self.pp_prof_last_ns = tm1;
+                }
             }
         }
     }
@@ -7298,4 +7458,14 @@ test "Qwen4Engine skips PP MTP maintenance for stochastic requests" {
     try std.testing.expect(!Qwen4Engine.shouldRestorePpMtpDraftState(2));
     try std.testing.expect(Qwen4Engine.shouldRestorePpMtpDraftState(3));
     try std.testing.expect(Qwen4Engine.shouldRestorePpMtpDraftState(6));
+}
+
+test "classifyPpMtpPrefetch handles exact hit, prefix hit, shrink-to-1, and mismatch" {
+    try std.testing.expectEqual(Qwen4Engine.PpPrefetchAction.miss, Qwen4Engine.classifyPpMtpPrefetch(0, 10, 1, 10, 1, 4));
+    try std.testing.expectEqual(Qwen4Engine.PpPrefetchAction.exact_or_prefix_hit, Qwen4Engine.classifyPpMtpPrefetch(4, 10, 1, 10, 1, 4));
+    try std.testing.expectEqual(Qwen4Engine.PpPrefetchAction.exact_or_prefix_hit, Qwen4Engine.classifyPpMtpPrefetch(4, 10, 1, 10, 1, 2));
+    try std.testing.expectEqual(Qwen4Engine.PpPrefetchAction.invalidate_and_single, Qwen4Engine.classifyPpMtpPrefetch(4, 10, 1, 10, 1, 1));
+    try std.testing.expectEqual(Qwen4Engine.PpPrefetchAction.invalidate_and_draft, Qwen4Engine.classifyPpMtpPrefetch(3, 10, 1, 10, 1, 4));
+    try std.testing.expectEqual(Qwen4Engine.PpPrefetchAction.invalidate_and_draft, Qwen4Engine.classifyPpMtpPrefetch(4, 9, 1, 10, 1, 4));
+    try std.testing.expectEqual(Qwen4Engine.PpPrefetchAction.invalidate_and_draft, Qwen4Engine.classifyPpMtpPrefetch(4, 10, 2, 10, 1, 4));
 }

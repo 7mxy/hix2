@@ -3340,7 +3340,7 @@ pub const MtpRuntime = struct {
     /// (the verify output layout) and returning the next draft token in `out_tok`.
     /// Falls back (`false`) when the mega path is unavailable or inputs are not
     /// contiguous in `rk.scratch.s`.
-    fn invalidatePrefetchedDraft(self: *MtpRuntime, engine: anytype, sl_idx: usize) !void {
+    pub fn invalidatePrefetchedDraft(self: *MtpRuntime, engine: anytype, sl_idx: usize) !void {
         if (sl_idx >= self.slots.len) return;
         const ms = &self.slots[sl_idx];
         const cnt = ms.prefetched_draft_count;
@@ -3377,7 +3377,7 @@ pub const MtpRuntime = struct {
 
     /// Fuses post-verify token advance (`tokens.len` rows in `rk.scratch.s`) and
     /// `next_k - 1` chained greedy draft steps into a single `pad = 2` persistent launch.
-    fn mtpAdvanceAndDraftMega(
+    pub fn mtpAdvanceAndDraftMega(
         self: *MtpRuntime,
         engine: anytype,
         sl_idx: usize,
@@ -3464,7 +3464,7 @@ pub const MtpRuntime = struct {
         return true;
     }
 
-    fn mtpAdvanceTokensMega(
+    pub fn mtpAdvanceTokensMega(
         self: *MtpRuntime,
         engine: anytype,
         sl_idx: usize,

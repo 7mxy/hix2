@@ -1357,6 +1357,8 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
     const q4_max_seq: u32 = if (c.max_seq_len_opt) |ms| @intCast(ms) else @min(@as(u32, 262_144), pack_info.mc.max_position_embeddings);
     const q4_chunk: u32 = if (c.prefill_chunk_opt) |pc|
         @intCast(std.math.clamp(pc, 64, 4096))
+    else if (tp_w == 2 and pp_w == 2 and c.no_vision)
+        2048
     else
         512;
     const q4_max_seqs: usize = @max(@as(usize, 1), c.max_active_seqs);
@@ -1663,6 +1665,8 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const q4_eff_cu_count: u32 = if (q4_is_rdna1 and c.tp_world >= 4) @max(q4_cu_count, 54) else q4_cu_count;
     const q4_chunk_env: u32 = if (std.c.getenv("HIX2_QWEN4_PREFILL_CHUNK")) |raw|
         std.math.clamp(std.fmt.parseInt(u32, std.mem.sliceTo(raw, 0), 10) catch 0, 256, 8192)
+    else if (c.prefill_chunk_opt) |pc|
+        @intCast(std.math.clamp(pc, 256, 4096))
     else
         0;
     const want_q4_solospec: bool = (c.speculator_mode == .solospec) or (c.speculator_mode == .auto and c.solospec_adapter_spec != null);

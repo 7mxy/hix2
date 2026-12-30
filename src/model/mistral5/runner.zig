@@ -3085,7 +3085,11 @@ pub const Runner = struct {
         var dispatch_v4_hi = (@popCount(v4_hi_mask) > 1);
         if (dispatch_v4_lo) mask &= ~v4_lo_mask;
         if (dispatch_v4_hi) mask &= ~v4_hi_mask;
+        const q_par: hal.DispatchOpts = .{ .barrier = false, .flush_doorbell = false };
+        var first_launch = true;
         while (dispatch_v4_lo or dispatch_v4_hi or mask != 0) {
+            const launch_opts = if (first_launch) pipe_opts else q_par;
+            first_launch = false;
             var use_v4_lo = false;
             var use_v4_hi = false;
             const cid: u32 = if (dispatch_v4_lo) blk_lo: {
@@ -3133,7 +3137,7 @@ pub const Runner = struct {
                     .x_is_pid = x_is_pid,
                 };
                 const gk = fk.selectGroupedKernel(true, use_sk4, sub_m);
-                try self.submitKernel(rk, gk, .{ g_r, sub_pairs, 1 }, .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 }, &ga);
+                try self.device.submitKernelEx(rk.q, gk, .{ g_r, sub_pairs, 1 }, .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 }, 0, std.mem.asBytes(&ga), null, launch_opts);
             } else {
                 const is_bm16 = (tile_bm == 16);
                 const is_bm64 = (tile_bm == 64);
@@ -3163,7 +3167,7 @@ pub const Runner = struct {
                 else
                     fk.gemm_a8;
                 const gy: u32 = if (is_bm16 or use_code_bn128) (n_rows + 127) / 128 else g_r;
-                try self.submitKernel(rk, gk, .{ max_ctas, gy, 1 }, .{ if (is_bm64) @as(u32, 256) else 128, 1, 1 }, &mm);
+                try self.device.submitKernelEx(rk.q, gk, .{ max_ctas, gy, 1 }, .{ if (is_bm64) @as(u32, 256) else 128, 1, 1 }, 0, std.mem.asBytes(&mm), null, launch_opts);
             }
         }
     }

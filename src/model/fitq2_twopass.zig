@@ -97,7 +97,7 @@ pub fn planTwoPass(in: PlanInput) ?TwoPassPlan {
     const threshold = @max(@as(u32, 1), in.min_m);
     if (in.m_tokens < threshold) return null;
     if (in.m_tokens == 0 or in.r_total == 0 or in.k_total == 0) return null;
-    if ((in.r_total & 15) != 0 or (in.k_total & 127) != 0) return null;
+    if ((in.r_total & 15) != 0 or (in.k_total & 15) != 0) return null;
     if (in.eff_scale_va == 0) return null;
 
     // Skip v2_plain8 (already contiguous u8 in memory), non-FITQ-2.0, and codes below arch crossover.
@@ -337,6 +337,35 @@ test "fitq2_twopass: crossover, chunking, split_k, and offset helpers" {
     try std.testing.expectEqual(@as(u32, 64), decodeGridX(128, 128));
     try std.testing.expectEqual(@as(u32, 16), gemmGridX(1024));
     try std.testing.expectEqual(@as(u32, 32), gemmGridY(4096));
+
+    // Partial 128-column K tail (e.g. DeepSeek-V4.1 TP=4 shared_w2: 5120x576, fq4).
+    var k576 = base;
+    k576.min_code = abi.HIX2_FITQ_CODE_FQ0P5;
+    k576.code = abi.HIX2_FITQ_CODE_FQ4;
+    k576.m_tokens = 2048;
+    k576.r_total = 5120;
+    k576.k_total = 576;
+    k576.out_stride = 5120;
+    k576.scratch_bytes = 12 * 1024 * 1024;
+    const p576 = planTwoPass(k576).?;
+    try std.testing.expectEqual(@as(u32, 36), p576.n_kt);
+    try std.testing.expectEqual(@as(u32, 5120), p576.n_chunk);
+    try std.testing.expectEqual(@as(u32, 1), p576.split_k);
+    try std.testing.expect(p576.canFuseUnrot());
+    try std.testing.expectEqual(alignUp256(@as(u64, 5120) * 576), p576.w_i8_bytes);
+
+    var k568 = k576;
+    k568.k_total = 568;
+    try std.testing.expect(planTwoPass(k568) == null);
+
+    var k576_sk = k576;
+    k576_sk.m_tokens = 1024;
+    k576_sk.r_total = 256;
+    k576_sk.out_stride = 256;
+    const p576_sk = planTwoPass(k576_sk).?;
+    try std.testing.expectEqual(@as(u32, 2), p576_sk.split_k);
+    try std.testing.expect(!p576_sk.canFuseUnrot());
+    try std.testing.expect(p576_sk.total_scratch_bytes <= k576_sk.scratch_bytes);
 
     // Metal 4 NAX two-pass planner checks
     var m_in = base;

@@ -82,4 +82,32 @@ static inline float kir_metal_fitq2_splitk_sum_tg(
     return tot;
 }
 
+// Self-resetting modulo-4 atomic last-TG 128-element FWHT unrotation.
+// Each 128-row output block is written by exactly 4 t2_sk8 TGs (32 rows/TG); the 4th
+// arrival performs the in-place FWHT + output sign flip with zero extra dispatch or barrier.
+template <typename LoadVec4Fn, typename ApplySignFn, typename StoreVec4Fn>
+static inline void kir_metal_fitq2_atomic_unrot128_wave0(
+    device atomic_uint* ctr,
+    uint32_t ctr_idx,
+    uint32_t lane,
+    LoadVec4Fn load4_fn,
+    ApplySignFn apply_sign_fn,
+    StoreVec4Fn store4_fn) {
+    simdgroup_barrier(mem_flags::mem_device);
+    uint32_t is_last = 0u;
+    if (lane == 0u) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        const uint32_t old = atomic_fetch_add_explicit(&ctr[ctr_idx], 1u, memory_order_relaxed);
+        is_last = ((old & 3u) == 3u) ? 1u : 0u;
+    }
+    if (simd_broadcast(is_last, 0) != 0u) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        float v[4];
+        load4_fn(v);
+        hix2_metal::kir_metal_fwht_block_simd_regs(v, lane, 128u);
+        apply_sign_fn(v);
+        store4_fn(v);
+    }
+}
+
 } // namespace hix2_metal

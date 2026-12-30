@@ -2677,7 +2677,7 @@ pub fn computeScratchSizesTpForPle(
     tp_world: u32,
     qsa_ws_enabled: bool,
     num_ple_layers_override: ?usize,
-) [69 + v5_splitk_slots]usize {
+) [70 + v5_splitk_slots]usize {
     const sh = Qwen4ShardingPlan.initWithOptions(mc, tp_world, 0, .{
         .allow_hc_shard = true,
         .allow_moe_ep = Qwen4ShardingPlan.resolveAllowMoeEp(mc, tp_world),
@@ -2797,6 +2797,7 @@ pub fn computeScratchSizesTpForPle(
         if (is_ggml or is_fitq2) max_m * h_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, // aux_x_sum_0
         if (is_ggml or is_fitq2) max_m * h_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, // aux_x_sum_1
         if (is_ggml or is_fitq2) max_m * sh_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, // sh_x_sum
+        v5_splitk_slots * 4096, // fitq2_unrot_ctr
     };
 }
 
@@ -2807,7 +2808,7 @@ pub fn computeScratchSizesTp(
     max_active_seqs: usize,
     tp_world: u32,
     qsa_ws_enabled: bool,
-) [69 + v5_splitk_slots]usize {
+) [70 + v5_splitk_slots]usize {
     return computeScratchSizesTpForPle(mc, max_seq, max_m, max_active_seqs, tp_world, qsa_ws_enabled, null);
 }
 
@@ -2910,6 +2911,7 @@ pub const Qwen4Scratch = struct {
     gdn_out: arena_mod.VramSlice,
     gdn_y_raw: arena_mod.VramSlice,
     gdn_arrive_ctr: arena_mod.VramSlice,
+    fitq2_unrot_ctr: arena_mod.VramSlice,
 
     qsa_q_gate: arena_mod.VramSlice,
     qsa_k: arena_mod.VramSlice,

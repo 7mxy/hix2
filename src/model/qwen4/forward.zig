@@ -1564,11 +1564,19 @@ pub fn submitV5DenseMatmulGroupUnrot(
             // smaller-N projections need cta_sk4 (m<=4) or bm16_splitk (m=5..8) to saturate all CUs.
             // On Metal 4, t2_sk8 (32 rows/TG, 8-way split-K) keeps all 64 cores saturated for R<=16384
             // (1.39-1.95x faster than t4_sk4 on 2048-8192); cta_sk4_m4/m8 handles larger R (e.g. lm_head).
+            // When rot_out==128, *_unrot128 uses a self-resetting per-slot atomic counter so all 4 t2_sk8
+            // TGs per 128-row block fuse unrot_out_128 in place with zero extra dispatch or barrier.
             const metal_use_t2_sk8 = rk.k.is_metal and is_v2 and fd0.r_total <= 16384 and fd0.k_cols >= 512;
-            const metal_t2_sk8_kern: ?hal.KernelDesc = if (metal_use_t2_sk8)
-                (if (m_tokens == 1) fk.gemv_a8_cta_sk8_t2 else if (m_tokens <= 4) fk.gemv_a8_cta_sk8_t2_m4 else if (m_tokens <= 8) fk.gemv_a8_cta_sk8_t2_m8 else null)
+            const can_metal_fused_unrot = metal_use_t2_sk8 and op.apply_unrot and fd0.rot_out == 128 and
+                (fd0.r_total & 127) == 0 and (op.out_stride & 3) == 0 and m_tokens <= 8;
+            const metal_t2_unrot_kern: ?hal.KernelDesc = if (can_metal_fused_unrot)
+                (if (m_tokens == 1) fk.gemv_a8_cta_sk8_t2_unrot128 else if (m_tokens <= 4) fk.gemv_a8_cta_sk8_t2_m4_unrot128 else fk.gemv_a8_cta_sk8_t2_m8_unrot128)
             else
                 null;
+            const metal_t2_sk8_kern: ?hal.KernelDesc = metal_t2_unrot_kern orelse (if (metal_use_t2_sk8)
+                (if (m_tokens == 1) fk.gemv_a8_cta_sk8_t2 else if (m_tokens <= 4) fk.gemv_a8_cta_sk8_t2_m4 else if (m_tokens <= 8) fk.gemv_a8_cta_sk8_t2_m8 else null)
+            else
+                null);
             const metal_sk4_multi_kern: ?hal.KernelDesc = if (metal_t2_sk8_kern != null and m_tokens > 1)
                 metal_t2_sk8_kern
             else if (rk.k.is_metal and is_v2 and m_tokens > 1 and m_tokens <= 8 and fk.has_m4_m8)
@@ -1580,6 +1588,8 @@ pub fn submitV5DenseMatmulGroupUnrot(
                 types.Fitq2Kernels.canUsePlain8Wave32(self.tp_world, m_tokens, fd0.k_cols, fd0.r_total, op.out_stride);
             if (m_tokens <= 4 or use_v2_multi or use_plain8) {
                 const use_t2_sk8 = (metal_t2_sk8_kern != null);
+                const use_fused_t2_unrot = (metal_t2_unrot_kern != null);
+                if (use_fused_t2_unrot) fused_unrot[i] = true;
                 const use_sk4 = use_t2_sk8 or (metal_sk4_multi_kern != null) or (!use_v2_multi and canUseGgmlCtaSk4(m_tokens, fd0.r_total, fd0.k_cols));
                 const fitq_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
                 const model_vram_est: u64 = @as(u64, @max(@as(u32, 1), rk.w.mc.num_hidden_layers)) * 128 * 1024 * 1024;
@@ -1589,7 +1599,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
                     .x_sc_va = op.x_sc_va,
                     .x_sum_va = op.x_sum_va,
                     .desc_va = op.vh.descs.va,
-                    .router_ids_va = 0,
+                    .router_ids_va = if (use_fused_t2_unrot) rk.scratch.fitq2_unrot_ctr.va + @as(u64, i) * 4096 else 0,
                     .out_va = op.out_va,
                     .m_tokens = m_tokens,
                     .out_stride = op.out_stride,

@@ -6073,6 +6073,7 @@ pub fn initRankResources(
         .gdn_out = try scratch_arena.alloc(max_m * vdim * 2, 256),
         .gdn_y_raw = try scratch_arena.alloc(max_m * vdim * 4, 256),
         .gdn_arrive_ctr = try scratch_arena.alloc(64, 256),
+        .fitq2_unrot_ctr = try scratch_arena.alloc(types.v5_splitk_slots * 4096, 256),
         .qsa_q_gate = try scratch_arena.alloc(max_m * h_q * 2 * D * 2, 256),
         .qsa_k = try scratch_arena.alloc(max_m * h_kv * D * 2, 256),
         .qsa_v = try scratch_arena.alloc(max_m * h_kv * D * 2, 256),
@@ -6120,6 +6121,7 @@ pub fn initRankResources(
         .pred_rwts = try scratch_arena.alloc(@max(top_k, 8) * 4, 256),
     };
     try scratch_arena.zeroSlice(allocator, device, scratch.gdn_arrive_ctr);
+    try scratch_arena.zeroSlice(allocator, device, scratch.fitq2_unrot_ctr);
 
     const arbiter_plan: ?Qwen4ArbiterPlan = if (weights.expert_pager != null) blk_arb: {
         const w_bytes: u64 = @intCast(weights.weights_arena.buf.size);

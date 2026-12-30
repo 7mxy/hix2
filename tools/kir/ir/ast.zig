@@ -833,6 +833,7 @@ pub const Kernel = struct {
         wave_uniform_vars: *std.DynamicBitSet,
         cf_uniform: bool,
         cf_wave_uniform: bool,
+        seed_locals: bool,
     ) bool {
         var changed = false;
         for (stmts) |sid| {
@@ -841,14 +842,14 @@ pub const Kernel = struct {
                 .decl_var => |dv| {
                     if (dv.var_id >= self.vars.len) continue;
                     const is_u = cf_uniform and self.isExprUniform(dv.init, uniform_vars);
-                    if (is_u and !defined.isSet(dv.var_id)) {
+                    if (seed_locals and is_u and !defined.isSet(dv.var_id)) {
                         if (!uniform_vars.isSet(dv.var_id)) uniform_vars.set(dv.var_id);
                     } else if (!is_u and uniform_vars.isSet(dv.var_id)) {
                         uniform_vars.unset(dv.var_id);
                         changed = true;
                     }
                     const is_wu = cf_wave_uniform and self.isExprWaveUniform(dv.init, wave_uniform_vars);
-                    if (is_wu and !defined.isSet(dv.var_id)) {
+                    if (seed_locals and is_wu and !defined.isSet(dv.var_id)) {
                         if (!wave_uniform_vars.isSet(dv.var_id)) wave_uniform_vars.set(dv.var_id);
                     } else if (!is_wu and wave_uniform_vars.isSet(dv.var_id)) {
                         wave_uniform_vars.unset(dv.var_id);
@@ -888,13 +889,13 @@ pub const Kernel = struct {
                         wave_uniform_vars.unset(lp.iter_var);
                         changed = true;
                     }
-                    if (self.taintLoopUniformity(lp.body, defined, uniform_vars, wave_uniform_vars, inner_u, inner_wu)) changed = true;
+                    if (self.taintLoopUniformity(lp.body, defined, uniform_vars, wave_uniform_vars, inner_u, inner_wu, seed_locals)) changed = true;
                 },
                 .if_stmt => |ifs| {
                     const inner_u = cf_uniform and self.isExprUniform(ifs.cond, uniform_vars);
                     const inner_wu = cf_wave_uniform and self.isExprWaveUniform(ifs.cond, wave_uniform_vars);
-                    if (self.taintLoopUniformity(ifs.then_body, defined, uniform_vars, wave_uniform_vars, inner_u, inner_wu)) changed = true;
-                    if (self.taintLoopUniformity(ifs.else_body, defined, uniform_vars, wave_uniform_vars, inner_u, inner_wu)) changed = true;
+                    if (self.taintLoopUniformity(ifs.then_body, defined, uniform_vars, wave_uniform_vars, inner_u, inner_wu, seed_locals)) changed = true;
+                    if (self.taintLoopUniformity(ifs.else_body, defined, uniform_vars, wave_uniform_vars, inner_u, inner_wu, seed_locals)) changed = true;
                 },
                 .store_global, .store_global_vec4, .store_lds, .wmma_16x16_f16, .fwht_128, .barrier => {},
             }
@@ -1108,7 +1109,9 @@ pub const Kernel = struct {
                         self.isExprWaveUniform(lp.step, wave_uniform_vars);
                     if (loop_uniform) uniform_vars.set(lp.iter_var) else uniform_vars.unset(lp.iter_var);
                     if (loop_wave_uniform) wave_uniform_vars.set(lp.iter_var) else wave_uniform_vars.unset(lp.iter_var);
-                    while (self.taintLoopUniformity(lp.body, defined, uniform_vars, wave_uniform_vars, loop_uniform, loop_wave_uniform)) {
+                    var seed_locals = true;
+                    while (self.taintLoopUniformity(lp.body, defined, uniform_vars, wave_uniform_vars, loop_uniform, loop_wave_uniform, seed_locals)) {
+                        seed_locals = false;
                         loop_uniform = cf_uniform and
                             self.isExprUniform(lp.start, uniform_vars) and
                             self.isExprUniform(lp.stop, uniform_vars) and

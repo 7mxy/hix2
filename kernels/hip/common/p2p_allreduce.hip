@@ -1600,6 +1600,9 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_ti8_impl(Hix2P2pAllReduceArg
                 p3_buf = nb;
             }
         }
+        // The last packet has no prefetch barrier. All waves must finish
+        // reading it before the next peer writes into the same LDS buffer.
+        if (step + 1u < world) ti8_lds_barrier();
     }
     if (tail_elems > 0u && b == 0u && rank != 0u && t < tail_elems) {
         G_CPTR(uint16_t) tail_src = reinterpret_cast<G_CPTR(uint16_t)>(mine_p2 + tail_off);

@@ -2489,7 +2489,7 @@ fn testDeepSeekFitq2RoutedExpert(
             defer allocator.destroy(pager);
             defer pager.deinit();
             const hot_loan = ds41_experts.hotLoanEnabled();
-            const stage_slots = ds41_experts.prefillBankSlots(if (hot_loan) 8 else 1, 3);
+            const stage_slots = ds41_experts.prefillBankSlots(if (hot_loan) 8 else 1, 3, 0);
             try pager.reserveFixedPrefillStage(stage_slots, stage_slots * staged_page, mem_kind);
             var banks: [3]ds41_experts.Bank = undefined;
             for (&banks, 0..) |*bank, li| {
@@ -2572,7 +2572,7 @@ fn testDeepSeekFitq2RoutedExpert(
                     var desc: abi.Hix2FitqDesc = undefined;
                     try device.copyD2H(std.mem.asBytes(&desc), scratch.buf, @intCast(staged_bank.gate_up_descs_va - scratch.buf.va));
                     const layer_va = if (hot_loan)
-                        loan.va + (@min(ds41_experts.DecodeStage.default_single_slots, loan.slots) + li * ds41_experts.hotLoanSlots()) * loan.slot_bytes
+                        loan.va + (@min(ds41_experts.DecodeStage.default_single_slots, loan.slots) + li * ds41_experts.hotLoanSlots(0)) * loan.slot_bytes
                     else
                         loan.va;
                     if (desc.qdata_va != meta.makeDescFitqW13(layer_va).qdata_va) return error.DecodeStagePageMismatch;

@@ -2953,6 +2953,20 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     const is_fitq2 = c.active_model_cfg.quant_format == .fitq and c.active_model_cfg.quant_version == 2;
     const fitq2_has_bundled_dspark = is_fitq2 and c.topo.backend != .metal and c.mtp_model_spec == null and c.speculator_mode != .none and
         ds41_mtp.MtpWeights.hasFitq2MtpInPath(c.allocator, c.io, pfp);
+    if (util_mod.env.fitq2_preset.active != .off) {
+        if (c.tp_world != 4 or c.gpu_ids.len != 4) return error.InvalidArgs;
+        if (c.steer_file != null or c.capture_resid_dir != null or dsv41_kv_ring != 0 or dsv41_kv_i8) {
+            try out.print("The experimental V620 preset requires full FP16 KV without steering or residual capture.\n", .{});
+            return error.InvalidArgs;
+        }
+        try out.print("[hix2-serve] Experimental V620 TP4 preset enabled (pass --approx-prefill explicitly to opt into approximate prompt processing).\n", .{});
+        for (c.gpu_ids) |id| {
+            if (c.device.gfxTarget(id) != hal.parseGfxTarget("gfx1030")) {
+                try out.print("The V620 TP4 preset requires four gfx1030 devices.\n", .{});
+                return error.InvalidArgs;
+            }
+        }
+    }
     const fitq2_dspark_path = if (is_fitq2) switch (c.speculator_mode) {
         .dspark => blk: {
             if (c.mtp_model_spec) |path| {
@@ -3016,6 +3030,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         .kv_resident_tokens = dsv41_kv_ring,
         .kv_i8 = dsv41_kv_i8,
         .kv_mode = dsv41_kv_mode,
+        .fitq2_request_depth = util_mod.env.fitq2_preset.active != .off,
         .approx_prefill = c.approx_prefill,
         .fitq2_stage_prefill = is_fitq2 and blk_sp: {
             const raw = util_mod.env.getSlice(util_mod.env.Names.ds41_fitq2_stage_prefill);
@@ -3121,6 +3136,8 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 target_spec: arch_spec.ArchSpec,
             ) struct { kv: u64, scratch: u64, floor: u64 } {
                 const rc = ds41_runner.RunnerConfig{
+                    .fitq2_index_scratch = ds41_runner.fitq2IndexScratch(mc_ptr, tp_world, qm == .fitq2, !is_mtl and target_spec.id == .gfx1030, kv_res_toks, kv_i8_en),
+                    .min_verify_logits_cap = if (tp_world == 4 and qm == .fitq2 and util_mod.env.parseBoolTrue(util_mod.env.getSlice("HIX2_DS41_FITQ2_JOINT24") orelse "0")) 24 else 1,
                     .max_seq_len = max_s,
                     .max_chunk = chk,
                     .prefill_span = span,
@@ -3289,6 +3306,12 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         var fitq2_stage_bytes: u64 = 0;
         if (offload_plan.moe_offload_vram_mb > 0) {
             if (ecfg.fitq2_stage_prefill) {
+                const pack_loan = util_mod.env.parseBoolTrue(util_mod.env.getSlice("HIX2_DS41_FITQ2_PACK_LOAN") orelse "0");
+                if (fp.tp_plan.fitq2PairBankEligible(pack_loan) and
+                    util_mod.env.parseBoolTrue(util_mod.env.getSlice("HIX2_DS41_FITQ2_BANK_CREDIT") orelse "0"))
+                {
+                    ecfg.fitq2_bank_budget_bytes = try fp.fitq2BankBytes(offload_plan.moe_offload_vram_mb);
+                }
                 fitq2_stage_bytes = try fp.fitq2StageBytes(offload_plan.moe_offload_vram_mb);
                 const min_required = off_weights +| scratch_b +| mtp_fp.runtimeBytes() +| ds41_steer_vram +| kv_per_slot +|
                     (@as(u64, offload_plan.moe_offload_vram_mb) *| (1024 * 1024)) +| fitq2_stage_bytes;

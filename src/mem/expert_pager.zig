@@ -3646,6 +3646,22 @@ pub const MoeExpertPager = struct {
         return self.core.hasExpertHostRamSlab(layer_idx, eid);
     }
 
+    /// Publish an initialized FITQ2 cold layer in GPU-cacheable host memory.
+    /// The caller uses this only for static placement, before creating any
+    /// descriptors for the RAM pages. Prefill and decode only read this slab.
+    pub fn publishImmutableFitqRam(self: *MoeExpertPager, layer_idx: usize) !void {
+        const pool = &self.core.layers[layer_idx].pool;
+        const pinned = pool.ram_buf orelse return;
+        const dev = self.core.device orelse return error.Unsupported;
+        if (pool.cfg.disk_fd != null) return error.Unsupported;
+        const src = pinned.host_ptr orelse return error.Unsupported;
+        const cached = try dev.allocMem(pinned.dev_idx, pinned.size, .host_gpu_cached);
+        errdefer dev.freeMem(cached);
+        try dev.copyH2D(cached, 0, src[0..pinned.size]);
+        pool.ram_buf = cached;
+        dev.freeMem(pinned);
+    }
+
     pub fn getExpertRamSlabSlice(self: *MoeExpertPager, layer_idx: usize, eid: u32) ?[]u8 {
         return self.core.getExpertRamSlabSlice(layer_idx, eid);
     }

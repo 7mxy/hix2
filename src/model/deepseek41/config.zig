@@ -293,12 +293,25 @@ pub const PromptTailPlan = struct {
 
         const window: usize = mc.sliding_window_size;
         const upper_layers = mc.num_hidden_layers - prefix_layers;
+        // Leave room for the target and drafter windows and for speculative verification.
         const required_rows = upper_layers * (window - 1) + 2 * (window + @as(usize, draft_block));
         return .{ .prefix_layers = prefix_layers, .full_tail_rows = @max(4096, required_rows) };
     }
 
-    /// Move the short final chunk into the prefix when the complete suffix fits
-    /// one chunk or an integral number of complete chunks.
+    // V4.1 1214 uses a 128-row local window above the last KV owner.
+    // Keep both the target and draft windows plus one position of margin
+    // for a possible sixth proposal. Round the full suffix up to 128 rows.
+    // Only the existing checked plan can be narrowed.
+    pub fn cone(self: PromptTailPlan, enabled: bool, world: usize, capacity: usize, cached: usize, layers: usize, window: usize, block: usize) PromptTailPlan {
+        if (!enabled or world != 4 or capacity != 4096 or cached != 0 or
+            self.prefix_layers != 21 or self.full_tail_rows != 4096 or
+            layers != 40 or window != 128 or block != 5) return self;
+        const required = (layers - self.prefix_layers) * (window - 1) + 2 * (window + block) + 1;
+        return .{ .prefix_layers = self.prefix_layers, .full_tail_rows = std.mem.alignForward(usize, required, 128) };
+    }
+
+    /// Move the short final chunk into the prefix when the complete
+    /// suffix fits one chunk or an integral number of complete chunks.
     pub fn alignedChunk(self: PromptTailPlan, remaining: usize, capacity: usize, cached: usize) usize {
         const normal = @min(remaining, capacity);
         if (cached != 0 or capacity < 256 or self.full_tail_rows == 0 or (self.full_tail_rows % capacity != 0 and !(self.full_tail_rows == 2688 and capacity == 4096))) return normal;
@@ -337,15 +350,6 @@ test "prompt-tail requires a shared KV prefix and leaves a full-depth suffix" {
     mc.compress_ratios[24] = 1;
     mc.kv_source_layer_ids[3] = 39;
     try std.testing.expect(PromptTailPlan.forModel(&mc, 5) == null);
-}
-
-test "prompt-tail chunk alignment preserves complete suffix and chunk count" {
-    const t = std.testing;
-    const plan: PromptTailPlan = .{ .prefix_layers = 21, .full_tail_rows = 4096 };
-    try t.expectEqual(@as(usize, 394), plan.alignedChunk(4490, 2048, 0));
-    try t.expectEqual(@as(usize, 2048), plan.alignedChunk(4490, 2048, 1));
-    try t.expectEqual(@as(usize, 2048), plan.alignedChunk(4351, 2048, 0));
-    try t.expectEqual(@as(usize, 1536), plan.alignedChunk(4490, 1536, 0));
 }
 
 /// Hook-table schema and plan-validation contract for DeepSeek-V4.1.
@@ -455,4 +459,60 @@ test "DeepSeek-V4.1 defaultModelConfig validates cleanly and computes Engram/KV 
     try std.testing.expect(s1.has_engram);
     try std.testing.expect(s14.has_engram);
     try std.testing.expect(!hasEngramAtLayer(&mc, 2));
+}
+
+test "prompt-tail chunk alignment preserves complete suffix and chunk count" {
+    const t = std.testing;
+    const plan: PromptTailPlan = .{ .prefix_layers = 21, .full_tail_rows = 4096 };
+    try t.expectEqual(@as(usize, 394), plan.alignedChunk(4490, 2048, 0));
+    try t.expectEqual(@as(usize, 2048), plan.alignedChunk(4490, 2048, 1));
+    try t.expectEqual(@as(usize, 2048), plan.alignedChunk(4351, 2048, 0));
+    try t.expectEqual(@as(usize, 1536), plan.alignedChunk(4490, 1536, 0));
+    for ([_]usize{ 512, 1024, 2048, 4096 }) |cap| {
+        for (1..16500) |len| {
+            var left = len;
+            var chunks: usize = 0;
+            var tail: usize = 0;
+            while (left != 0) {
+                const n = plan.alignedChunk(left, cap, 0);
+                try t.expect(n != 0 and n <= left and n <= cap);
+                left -= n;
+                chunks += 1;
+                if (plan.canShorten(left, 0)) {
+                    try t.expect(n >= 256 and tail == 0);
+                } else tail += n;
+            }
+            try t.expectEqual((len + cap - 1) / cap, chunks);
+            try t.expect(tail >= @min(len, 4096));
+            if (len > 4096 and len % cap >= 256) try t.expectEqual(@as(usize, 4096), tail);
+        }
+    }
+}
+
+test "prompt-tail TP4 cone preserves full suffix and TP8 behavior" {
+    const original = PromptTailPlan{ .prefix_layers = 21, .full_tail_rows = 4096 };
+    const narrow = original.cone(true, 4, 4096, 0, 40, 128, 5);
+    try std.testing.expectEqual(@as(usize, 2688), narrow.full_tail_rows);
+    try std.testing.expect(narrow.canShorten(2688, 0));
+    try std.testing.expect(!narrow.canShorten(2687, 0));
+    try std.testing.expect(!narrow.canShorten(5000, 1));
+    try std.testing.expectEqual(original, original.cone(false, 4, 4096, 0, 40, 128, 5));
+    try std.testing.expectEqual(original, original.cone(true, 8, 4096, 0, 40, 128, 5));
+    try std.testing.expectEqual(original, original.cone(true, 4, 2048, 0, 40, 128, 5));
+    try std.testing.expectEqual(original, original.cone(true, 4, 4096, 1, 40, 128, 5));
+    try std.testing.expectEqual(original, original.cone(true, 4, 4096, 0, 40, 129, 5));
+    try std.testing.expectEqual(original, original.cone(true, 4, 4096, 0, 41, 128, 5));
+    try std.testing.expectEqual(original, original.cone(true, 4, 4096, 0, 40, 128, 6));
+    try std.testing.expectEqual(@as(usize, 4096), narrow.alignedChunk(7645, 4096, 0));
+    try std.testing.expectEqual(@as(usize, 3549), narrow.alignedChunk(3549, 4096, 0));
+    try std.testing.expectEqual(@as(usize, 2334), narrow.alignedChunk(5022, 4096, 0));
+    // For every last pair of chunks, keep the same chunk count and one full suffix.
+    for (4097..8193) |remaining| {
+        const first = narrow.alignedChunk(remaining, 4096, 0);
+        const second = remaining - first;
+        try std.testing.expect(first >= 256 and first <= 4096);
+        try std.testing.expect(second >= 2688 and second <= 4096);
+        try std.testing.expect(narrow.canShorten(second, 0));
+        try std.testing.expectEqual(second, narrow.alignedChunk(second, 4096, 0));
+    }
 }

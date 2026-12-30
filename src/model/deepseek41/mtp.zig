@@ -5,6 +5,7 @@
 //! from `inference/model.py`, reusing body `embed.weight` and `head.weight` without duplication.
 
 const std = @import("std");
+const FitqTrace = @import("fitq2_trace.zig");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
@@ -2100,6 +2101,7 @@ pub const MtpRuntime = struct {
     draft_graph_lm_rows: u32 = 0,
     joint_lm_prefix: bool = false,
     batch_enabled: bool = false,
+    fitq_trace: ?*FitqTrace = null,
     greedy_score_limit: u32 = 0,
     draft_graph_n_ranks: usize = 0,
     draft_graph_markov_ranks: usize = 0,
@@ -3518,7 +3520,9 @@ pub const MtpRuntime = struct {
         }
         try aql_graph.validateMultiRankGraphsNonEmpty(&gs, true);
         for (0..4) |ri| {
-            try self.device.replayGraph(self.tp_queues[ri], gs[ri], sigs[ri]);
+            if (self.fitq_trace) |t| {
+                try t.replay(ri, self.device, self.tp_queues[ri], gs[ri], sigs[ri]);
+            } else try self.device.replayGraph(self.tp_queues[ri], gs[ri], sigs[ri]);
             self.device.flushQueue(self.tp_queues[ri]);
         }
         for (0..4) |ri| try self.device.waitSignal(self.tp_queues[ri], sigs[ri], 60_000_000_000);

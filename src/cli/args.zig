@@ -47,6 +47,7 @@ pub fn parseDecodeQosMode(raw: []const u8) ?DecodeQosMode {
 }
 
 pub const CliConfig = struct {
+    fitq2_preset: util_mod.env.fitq2_preset.Mode = .off,
     command: Command = .help,
     show_help: bool = false,
 
@@ -416,6 +417,7 @@ pub const AUTOTUNE_HELP_LINES: []const u8 =
 
 fn isKnownOption(s: []const u8) bool {
     const sp = splitFlagEq(s);
+    if (std.mem.eql(u8, sp.flag, "--preset")) return true;
     const known = [_][]const u8{
         "-h",                       "--help",                      "--model",
         "--revision",               "--cache-dir",                 "--hf-token",
@@ -884,8 +886,8 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         };
     } else if (std.mem.eql(u8, sp.flag, "--mtp-steps")) {
         const ms_s = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
-        c.mtp_steps = spec.parseMtpStepsMode(ms_s) catch {
-            try out.print("Error: unknown --mtp-steps '{s}' (expected auto, 1, 2, or 3)\n", .{ms_s});
+        c.mtp_steps = if (c.command == .serve and std.mem.eql(u8, ms_s, "5")) .k5 else spec.parseMtpStepsMode(ms_s) catch {
+            try out.print("Error: unknown --mtp-steps '{s}' (expected auto, 1, 2, 3 or 5 with the V620 preset)\n", .{ms_s});
             return error.InvalidArgs;
         };
         c.mtp_steps_explicit = true;
@@ -1117,6 +1119,7 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
         return error.InvalidArgs;
     };
 
+    var preset_overrides: util_mod.env.fitq2_preset.Overrides = .{ .sdma = c.sdma_explicit };
     var cli_model_seen = false;
     while (arg_it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
@@ -1167,6 +1170,20 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
                 }
             },
             .serve => {
+                const sp = splitFlagEq(arg);
+                if (std.mem.eql(u8, sp.flag, "--preset")) {
+                    const value = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+                    if (c.fitq2_preset != .off) {
+                        try out.print("Specify --preset only once.\n", .{});
+                        return error.InvalidArgs;
+                    }
+                    c.fitq2_preset = util_mod.env.fitq2_preset.parse(value) orelse {
+                        try out.print("Unknown serve preset '{s}'. See hix2 serve --help.\n", .{value});
+                        return error.InvalidArgs;
+                    };
+                    continue;
+                }
+                preset_overrides.remember(sp.flag);
                 if (try parseCommonOption(c, arg, arg_it, &cli_model_seen, out)) continue;
                 if (try parseServeOption(c, arg, arg_it, out)) continue;
                 if (std.mem.startsWith(u8, arg, "-")) {
@@ -1458,7 +1475,14 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
     }
 
     switch (c.command) {
-        .help, .serve => {},
+        .help => {},
+        .serve => {
+            if (c.mtp_steps == .k5 and c.fitq2_preset == .off) {
+                try out.print("Depth 5 requires --preset ds41-fitq2-v620-tp4.\n", .{});
+                return error.InvalidArgs;
+            }
+            try preset_overrides.apply(c, out);
+        },
         .@"tune-experts" => {
             if (c.model_spec == null or c.model_spec.?.len == 0) {
                 try out.print("Error: 'hix2 tune-experts' requires --model <dir> (use hix2 tune-experts --help)\n", .{});
@@ -1635,6 +1659,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\Memory & Capacity (all optimization paths auto-selected):
             \\  --max-seq-len <n>                 Max KV context (default: model max auto-fit to VRAM)
             \\  --max-active-seqs <1..64>         Max concurrent scheduler slots (default: 8)
+            \\  --preset ds41-fitq2-v620-tp4[-c1|-c2|-c4]    Experimental approximate prefill, --mtp-model required, depth 5 by default
             \\  --prefill-chunk <32..4096>        Override prefill chunk size for DeepSeek V4.1, Hy4.1, and Qwen4 MoE
             \\  --prefill-span <0..16>            Layer-batched prefill span sub-chunks for offloaded DeepSeek V4.1 FITQ2 (0=auto, 1=off)
             \\  --approx-prefill                  [LOSSY, opt-in] Skip upper layers on early DeepSeek V4.1 prompt prefix (disables prefix cache checkpoints)
@@ -3370,6 +3395,82 @@ test "help text lists all commands, speculators, test suites, and bench suites" 
     try printUsage(.bench, &w);
     for ([_][]const u8{ "hi4", "hi4-v2", "metal-media" }) |tok| {
         try std.testing.expect(std.mem.indexOf(u8, buf[0..w.end], tok) != null);
+    }
+}
+
+test "V620 preset applies only to serve and preserves explicit options in either order" {
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const argv = [_][]const u8{ "serve", "model", "--max-active-seqs", "2", "--no-sdma", "--preset", "ds41-fitq2-v620-tp4", "--mtp-model", "draft", "--prefill-chunk", "2048" };
+    var it = SliceArgIter{ .items = &argv };
+    var c = CliConfig{ .backend_kind = .kfd_aql };
+    try applyArgs(&c, &it, &w);
+    try std.testing.expectEqual(@as(u32, 4), c.tp_world_opt.?);
+    try std.testing.expectEqualStrings("0,1,2,3", c.gpus_csv.?);
+    const devices = try resolveGpuList(&c, std.testing.allocator, &w);
+    defer std.testing.allocator.free(devices);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3 }, devices);
+    try std.testing.expectEqual(@as(u32, 4), c.tp_world);
+    try std.testing.expect(!c.sdma_enabled and c.max_active_seqs == 2 and c.prefill_chunk_opt.? == 2048);
+    try std.testing.expect(c.speculator_mode == .dspark and c.mtp_steps == .k5);
+    try std.testing.expect(c.max_seq_len_opt.? == 262144 and c.moe_offload_pct.? == 79);
+    const preset = util_mod.env.fitq2_preset;
+    try std.testing.expectEqualStrings("1", preset.fallback(c.fitq2_preset, "HIX2_DS41_FITQ2_GROUPED_VERIFY").?);
+    try std.testing.expect(preset.fallback(.off, "HIX2_DS41_FITQ2_GROUPED_VERIFY") == null);
+    try std.testing.expect(preset.active == .off);
+}
+
+test "V620 preset rejects unknown, repeated and conflicting options" {
+    const key = "--preset=ds41-fitq2-v620-tp4";
+    const cases = [_][]const []const u8{
+        &.{ "serve", "model", "--preset", "unknown" },
+        &.{ "serve", "model", "--mtp-steps=5" },
+        &.{ "serve", "model", key },
+        &.{ "serve", "model", key, key, "--mtp-model", "draft" },
+        &.{ "serve", "model", key, "--tp", "2", "--mtp-model", "draft" },
+        &.{ "serve", "model", "--backend", "cpu", key, "--mtp-model", "draft" },
+    };
+    for (cases) |argv| {
+        var buf: [512]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        var c = CliConfig{};
+        var it = SliceArgIter{ .items = argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &w));
+    }
+}
+
+test "V620 preset keeps ordinary serve unchanged and works with --profile" {
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const args = [_][]const u8{ "serve", "model" };
+    var plain = SliceArgIter{ .items = &args };
+    var c = CliConfig{};
+    try applyArgs(&c, &plain, &w);
+    try std.testing.expect(c.fitq2_preset == .off and c.tp_world_opt == null);
+    const opts = [_][]const u8{ "serve", "model", "--preset=ds41-fitq2-v620-tp4", "--mtp-model=draft", "--profile", "full", "--gpus=4,5,6,7", "--mtp-steps=2" };
+    var it = SliceArgIter{ .items = &opts };
+    var cfg = CliConfig{ .backend_kind = .kfd_aql };
+    try applyArgs(&cfg, &it, &w);
+    try std.testing.expect(cfg.fitq2_preset != .off and cfg.prof_mode != .off and cfg.mtp_steps == .k2);
+    try std.testing.expectEqualStrings("4,5,6,7", cfg.gpus_csv.?);
+    try std.testing.expect(cfg.sdma_enabled and cfg.max_active_seqs == 4 and cfg.prefill_chunk_opt.? == 4096);
+    try std.testing.expect(cfg.gpu_mem_util == 0.98 and cfg.host_embed_opt.?);
+}
+
+test "V620 preset accepts D5 and explicit D3 in either order" {
+    const opt = "--preset=ds41-fitq2-v620-tp4";
+    const sets = [_][]const []const u8{
+        &.{ "serve", "model", "--mtp-steps=3", opt, "--mtp-model=draft" },
+        &.{ "serve", "model", opt, "--mtp-model=draft", "--mtp-steps=3" },
+        &.{ "serve", "model", "--mtp-steps=5", opt, "--mtp-model=draft" },
+    };
+    for (sets, 0..) |args, idx| {
+        var buf: [512]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        var it = SliceArgIter{ .items = args };
+        var c = CliConfig{ .backend_kind = .kfd_aql };
+        try applyArgs(&c, &it, &w);
+        try std.testing.expectEqual(if (idx == 2) spec.MtpStepsMode.k5 else spec.MtpStepsMode.k3, c.mtp_steps);
     }
 }
 

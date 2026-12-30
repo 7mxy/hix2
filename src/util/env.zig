@@ -28,6 +28,12 @@ pub const EnvVarDoc = struct {
 };
 
 pub const Names = struct {
+    pub const ds41_prompt_tail: [:0]const u8 = "HIX2_DS41_PROMPT_TAIL";
+    pub const ds41_fitq2_dense_verify: [:0]const u8 = "HIX2_DS41_FITQ2_DENSE_VERIFY";
+    pub const ds41_trim_draft_score: [:0]const u8 = "HIX2_DS41_TRIM_DRAFT_SCORE";
+    pub const ds41_fitq2_stage_two_lanes: [:0]const u8 = "HIX2_DS41_FITQ2_STAGE_TWO_LANES";
+    pub const ds41_fitq2_decode_profile_from: [:0]const u8 = "HIX2_DS41_FITQ2_DECODE_PROFILE_FROM";
+    pub const ds41_fitq2_transfer_profile: [:0]const u8 = "HIX2_DS41_FITQ2_TRANSFER_PROFILE";
     // CLI & server startup (`src/cli/args.zig`)
     pub const model: [:0]const u8 = "HIX2_MODEL";
     pub const host: [:0]const u8 = "HIX2_HOST";
@@ -203,7 +209,7 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.ds41_fitq2_hot_loan, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "1", .description = "Retain routed cold FITQ2 experts per layer in borrowed prefill VRAM between decode steps" },
     .{ .name = Names.dsv41_mega, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "Persistent Wave32 decode megakernel on DeepSeek-V4.1 RDNA (A/B toggle)" },
     .{ .name = Names.dsv41_prefill_profile, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Print per-phase chunk latency breakdown (incl. AR1/AR2) for prefill chunks m>=16 (opt-in)" },
-    .{ .name = Names.ds41_fitq2_prefill_tile, .subsystem = .model_deepseek41, .values = "32x64|64x128", .default_value = "32x64", .description = "DeepSeek FITQ2 dense prefill tile on gfx1030 TP4 for compatible projections of at least 128 tokens" },
+    .{ .name = Names.ds41_fitq2_prefill_tile, .subsystem = .model_deepseek41, .values = "32x64|64x128|16x128|64x64|base", .default_value = "64x128 on gfx1030 TP4, else 32x64", .description = "DeepSeek FITQ2 dense prefill tile on gfx1030 TP4 for compatible projections of at least 128 tokens (explicit 32x64/base/16x128/64x64 overrides supported)" },
     .{ .name = Names.w4a4_prefill, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Opt-in W4A4 prefill GEMM (v_dot8_i32_i4 on gfx1030, v_wmma_iu4 on gfx1100; default OFF)" },
     .{ .name = Names.dsv41_shared_shard, .subsystem = .model_deepseek41, .values = "auto|exact|padded", .default_value = "auto", .description = "DeepSeek-V4.1 shared_expert sharding mode: exact (pow2 zero-repack) or padded (rot_in-aligned across up to TP ranks)" },
     .{ .name = Names.dsv41_router_i8, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "Load-time Q8 router.gate_w + sdot4 int8 router GEMM on DeepSeek-V4.1 RDNA (A/B toggle)" },
@@ -224,14 +230,15 @@ pub fn getNonEmptyFromMap(em: anytype, key: []const u8) ?[]const u8 {
     return if (v.len > 0) v else null;
 }
 
+pub const fitq2_preset = @import("fitq2_preset.zig");
 pub fn getSlice(key: [*:0]const u8) ?[]const u8 {
-    const raw = std.c.getenv(key) orelse return null;
+    const raw = std.c.getenv(key) orelse return fitq2_preset.fallback(fitq2_preset.active, key);
     const s = std.mem.sliceTo(raw, 0);
     return if (s.len > 0) s else null;
 }
 
 pub fn getRawSlice(key: [*:0]const u8) ?[]const u8 {
-    const raw = std.c.getenv(key) orelse return null;
+    const raw = std.c.getenv(key) orelse return fitq2_preset.fallback(fitq2_preset.active, key);
     return std.mem.sliceTo(raw, 0);
 }
 

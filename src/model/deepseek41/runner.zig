@@ -5,6 +5,7 @@
 //! paged offload), and BF16/F16 dense LM head + argmax across Metal and RDNA GPUs.
 
 const std = @import("std");
+const FitqTrace = @import("fitq2_trace.zig");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
@@ -52,7 +53,28 @@ pub const RunnerConfig = struct {
     kv_mode: kv_pager.KvCacheMode = .fp16,
     enforce_zero_eager_decode: bool = false,
     min_verify_logits_cap: u32 = 1,
+    fitq2_index_scratch: bool = false,
 };
+
+// The i8 scorer consumes persistent quantized keys and f32 scales. Only
+// projection, normalization, RoPE and quantization need the new f16 rows.
+// Use the same opt-in for the serving floor and per-rank allocation.
+pub fn fitq2IndexScratch(mc: *const model_config.ModelConfig, tp: usize, fitq2: bool, kfd: bool, ring: u32, kv_i8: bool) bool {
+    return tp == 4 and fitq2 and kfd and ring == 0 and !kv_i8 and
+        mc.indexer_head_dim == 128 and mc.indexer_n_heads == 32 and
+        util.env.getDsv41I8IdxMode() != .off and
+        util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_INDEX_SCRATCH") orelse "0");
+}
+
+fn indexProjectionRows(rcfg: RunnerConfig, cap: usize) usize {
+    return if (rcfg.fitq2_index_scratch) @min(cap, @as(usize, rcfg.max_chunk) + 8) else cap;
+}
+
+fn indexProjectionOffset(scratch_rows: u32, row: u32, count: u32, cap: u32, dim: u32) !u64 {
+    if (scratch_rows == 0) return @as(u64, row) * dim * 2;
+    if (row > cap or count > cap - row or count > scratch_rows) return error.InvalidArgs;
+    return 0;
+}
 
 pub fn resolveIndexerSubChunk(
     spec: arch_spec.ArchSpec,
@@ -100,6 +122,7 @@ pub const mat_kv_min_ctx: u32 = 4096;
 pub const mat_kv_max_ctx: u32 = 65_536;
 pub const mhc_gates_shard_min_m: u32 = 64;
 pub const mhc_gates_cols: usize = 24;
+pub const max_engram_span_bufs: usize = 8;
 
 /// Issue #307 gate: materialize selected compressed latents once per verify step when
 /// multiple KV-sharing consumer layers read the same source selection on TP=4.
@@ -240,6 +263,57 @@ pub fn shouldShardMhcGates(
     return !is_metal and world > 1 and has_tp_group and !is_graph_capture and m_tokens >= mhc_gates_shard_min_m and has_shard_buf;
 }
 
+// Above the last KV owner, any retained output requires the preceding
+// 127 rows of the previous layer. Keep 128 per layer and two windows
+// beyond that to cover the final SWA state and DSpark taps. Dropping
+// multiples of 128 preserves the original row and vector alignment.
+fn taperDrop(total: u32, li: usize) u32 {
+    if (li < 21 or li >= 40) return 0;
+    return (total -| (@as(u32, @intCast(40 - li)) + 2) * 128) / 128 * 128;
+}
+
+const TaperShard = struct {
+    skip: u32,
+    local_start: u32,
+    count: u32,
+
+    // Keep the original all-gather partition. Candidate IDs are local to
+    // the rank that scored these rows on layer 20, before any trimming.
+    fn cut(original: IdxTokenShard, drop: u32) TaperShard {
+        const skip = @min(original.m_loc, drop -| original.m_start);
+        return .{ .skip = skip, .local_start = (original.m_start + skip) -| drop, .count = original.m_loc - skip };
+    }
+};
+
+test "prompt-tail tapered upper layers keep complete windows and original candidate owners" {
+    for (2688..4097) |len| {
+        const total: u32 = @intCast(len);
+        var previous: u32 = 0;
+        for (20..40) |li| {
+            const drop = taperDrop(total, li);
+            try std.testing.expect(drop >= previous and drop % 128 == 0);
+            if (li > 21) try std.testing.expect(drop >= previous + 127);
+            if (li == 20) {
+                try std.testing.expectEqual(0, drop);
+            } else {
+                try std.testing.expect(total - drop >= (40 - li) * 127 + 256);
+            }
+            var offset: u32 = 0;
+            for (0..4) |ri| {
+                const orig = computeIdxTokenShard(total, 4, ri);
+                const cut = TaperShard.cut(orig, drop);
+                if (cut.count == 0) continue;
+                try std.testing.expectEqual(offset, cut.local_start);
+                try std.testing.expectEqual(drop + offset, orig.m_start + cut.skip);
+                try std.testing.expectEqual(orig.m_loc, cut.skip + cut.count);
+                offset += cut.count;
+            }
+            try std.testing.expectEqual(total - drop, offset);
+            previous = drop;
+        }
+    }
+}
+
 pub fn computeIdxTokenShard(m_tokens: u32, world: usize, rank: usize) IdxTokenShard {
     const w: u32 = @intCast(@max(world, 1));
     const r: u32 = @intCast(rank);
@@ -247,6 +321,97 @@ pub fn computeIdxTokenShard(m_tokens: u32, world: usize, rank: usize) IdxTokenSh
     const m_start: u32 = r * m_chunk;
     const m_loc: u32 = if (m_start < m_tokens) @min(m_chunk, m_tokens - m_start) else 0;
     return .{ .m_chunk = m_chunk, .m_start = m_start, .m_loc = m_loc };
+}
+
+// With full replicated KV, each rank can index a distinct range of
+// query rows. Leave the layer producing candidate masks replicated so
+// every subsequent rank can read its own slice of those masks.
+fn jointIndexEligible(enabled: bool, world: usize, rows: u32, compressed: u32, is_source: bool) bool {
+    return enabled and world == 4 and !is_source and rows >= 8 and rows <= 24 and compressed > 512;
+}
+
+// Split the long single-request score and selection only. Compressed
+// positions, not the raw context, determine how much work a query has.
+fn soloIndexEligible(enabled: bool, world: usize, rows: u32, compressed: u32, end: u32, is_source: bool) bool {
+    return enabled and world == 4 and !is_source and rows >= 2 and rows < 8 and
+        compressed >= 65536 and end <= 262144;
+}
+
+test "FITQ2 batch and solo index guards preserve short, candidate and TP8 fallback" {
+    const t = std.testing;
+    try t.expect(!soloIndexEligible(false, 4, 6, 65536, 131072, false));
+    try t.expect(!soloIndexEligible(true, 4, 6, 65536, 131072, true));
+    try t.expect(!soloIndexEligible(true, 4, 6, 65535, 131071, false));
+    try t.expect(!soloIndexEligible(true, 4, 6, 131073, 262145, false));
+    for ([_]usize{ 1, 2, 8 }) |w| try t.expect(!soloIndexEligible(true, w, 6, 65536, 131072, false));
+    for (0..25) |n| {
+        const rows: u32 = @intCast(n);
+        try t.expectEqual(n >= 2 and n < 8, soloIndexEligible(true, 4, rows, 65536, 131072, false));
+        if (n < 2 or n >= 8) continue;
+        var seen: u32 = 0;
+        for (0..4) |r| {
+            const part = computeIdxTokenShard(rows, 4, r);
+            if (part.m_loc == 0) continue;
+            try t.expectEqual(seen, part.m_start);
+            seen += part.m_loc;
+        }
+        try t.expectEqual(rows, seen);
+    }
+}
+
+// A query shard may start in the middle of a speculative sequence.
+// The candidate mask has a batch-wide pitch even for a short sequence.
+// Bound the score scratch by this padded pitch for every row we group.
+fn jointIndexSpan(rows: []const BatchSlotRef, first: usize, end: usize, pitch: u32, scores: usize) u32 {
+    if (pitch == 0) return 1;
+    const limit = @min(end - first, scores / pitch, 6);
+    const head = rows[first];
+    var n: u32 = 1;
+    while (n < limit) : (n += 1) {
+        const row = rows[first + n];
+        if (row.verify_rows != 0 or row.kv != head.kv or row.start_pos != head.start_pos + n) break;
+    }
+    return n;
+}
+
+test "FITQ2 batch index grouping respects shard boundaries, positions and score pitch" {
+    var kv: [2]KvState = undefined;
+    var rows: [12]BatchSlotRef = undefined;
+    for (0..12) |i| rows[i] = .{
+        .kv = &kv[i / 6],
+        .start_pos = @intCast(204816 + i),
+        .verify_rows = if (i % 6 == 0) 6 else 0,
+    };
+    for (0..12) |i| {
+        for (i + 1..13) |end| {
+            for (1..7) |cap| {
+                const expected: u32 = @intCast(@min(6 - i % 6, end - i, cap));
+                try std.testing.expectEqual(expected, jointIndexSpan(&rows, i, end, 51212, cap * 51212 + 51211));
+            }
+        }
+    }
+    rows[6].verify_rows = 0;
+    try std.testing.expectEqual(@as(u32, 1), jointIndexSpan(&rows, 5, 12, 10, 60));
+    rows[2].start_pos += 1;
+    try std.testing.expectEqual(@as(u32, 2), jointIndexSpan(&rows, 0, 12, 10, 60));
+}
+
+test "FITQ2 batch query sharding covers partial speculative segments and preserves TP8" {
+    try std.testing.expect(!jointIndexEligible(true, 8, 24, 4096, false));
+    try std.testing.expect(!jointIndexEligible(false, 4, 24, 4096, false));
+    try std.testing.expect(!jointIndexEligible(true, 4, 24, 4096, true));
+    try std.testing.expect(!jointIndexEligible(true, 4, 24, 512, false));
+    for (8..25) |n| {
+        try std.testing.expect(jointIndexEligible(true, 4, @intCast(n), 513, false));
+        var seen: usize = 0;
+        for (0..4) |rank| {
+            const part = computeIdxTokenShard(@intCast(n), 4, rank);
+            if (part.m_loc != 0) try std.testing.expectEqual(seen, @as(usize, part.m_start));
+            try std.testing.expect(part.m_loc <= part.m_chunk and part.m_chunk <= 6);
+            seen += part.m_loc;
+        }
+        try std.testing.expectEqual(n, seen);
+    }
 }
 
 pub fn computeSelAllocRows(max_m: usize, world: usize) usize {
@@ -398,7 +563,8 @@ pub const RankKvState = struct {
     main_kv_vas: [16]u64, // [owner][cap, kv_dim] f16, INT8 g32 (576 B/row), or VRAM ring base
     main_kv_i8_vas: [16]u64 = @splat(0),
     main_kv_sc_vas: [16]u64 = @splat(0),
-    index_k_vas: [16]u64, // [owner][cap, idx_dim] f16
+    index_k_vas: [16]u64, // f16 projection, full history unless scratch rows are set
+    index_scratch_rows: u32 = 0,
     index_k_i8_vas: [16]u64 = @splat(0), // [owner][cap, idx_dim] i8 (when HIX2_DSV41_I8_IDX != off)
     index_k_sc_vas: [16]u64 = @splat(0), // [owner][cap] f32 (RDNA2) or f16 (Metal)
     partial_kv_vas: [16]u64, // [owner][2, kv_dim] f16
@@ -506,7 +672,7 @@ pub const KvState = struct {
             if (use_rkv) {
                 comp_bytes += RKV_SINK_ROWS * kv_dim * 2 + 256; // S4 exact FP16 rows 0..3
             }
-            comp_bytes += cap * idx_dim * 2 + 4 * kv_dim * 2 + 1024;
+            comp_bytes += indexProjectionRows(rcfg, cap) * idx_dim * 2 + 4 * kv_dim * 2 + 1024;
             if (backend_kind != .metal) {
                 comp_bytes += cap * (idx_dim + 4) + 512; // index_k_i8 + index_k_sc
             }
@@ -597,6 +763,7 @@ pub const KvState = struct {
             .kv_resident_tokens = rcfg.kv_resident_tokens,
             .kv_i8 = use_kv_i8,
             .kv_mode = eff_kv_mode,
+            .fitq2_index_scratch = rcfg.fitq2_index_scratch,
         }, spec0, if (is_mtl) .metal else if (is_cpu) .cpu else .kfd_aql);
         const crs: u32 = if (use_metal_extra and mc.candidate_topk_blocks > 0 and mc.candidate_topk_blocks <= 2048 and mc.candidate_block_size > 0)
             mc.candidate_topk_blocks * mc.candidate_block_size
@@ -690,7 +857,7 @@ pub const KvState = struct {
                 if (use_rkv) {
                     main_sink_vas[oi] = (try arena.alloc(RKV_SINK_ROWS * kv_dim * 2, 256)).va;
                 }
-                idx_vas[oi] = (try arena.alloc(cap * idx_dim * 2, 256)).va;
+                idx_vas[oi] = (try arena.alloc(indexProjectionRows(rcfg, cap) * idx_dim * 2, 256)).va;
                 if (!is_mtl) {
                     idx_i8_vas[oi] = (try arena.alloc(cap * idx_dim, 256)).va;
                     idx_sc_vas[oi] = (try arena.alloc(cap * 4, 256)).va;
@@ -717,6 +884,7 @@ pub const KvState = struct {
                 .main_kv_i8_vas = main_i8_vas,
                 .main_kv_sc_vas = main_sc_vas,
                 .index_k_vas = idx_vas,
+                .index_scratch_rows = if (rcfg.fitq2_index_scratch) rcfg.max_chunk + 8 else 0,
                 .index_k_i8_vas = idx_i8_vas,
                 .index_k_sc_vas = idx_sc_vas,
                 .partial_kv_vas = pkv_vas,
@@ -869,14 +1037,15 @@ const RankDecodeGraph = struct {
 };
 
 pub const EngramPrefetchHint = struct {
+    slot_window: ?u64 = null,
     tokens: []const u32,
     start_pos: u32,
     ngram_opt: ?*engram_mod.NgramHashState,
 };
 
 pub const BatchSlotRef = struct {
-    // Physical rows are contiguous per sequence for joint verify. The segment head
-    // holds `verify_rows >= 2` and trailing rows hold `0`; standard batch decode uses `1`.
+    // Physical rows are contiguous per sequence. The first row holds the
+    // segment length and subsequent rows hold zero. D0 uses singletons.
     verify_rows: u32 = 1,
     kv: *KvState,
     start_pos: u32,
@@ -904,6 +1073,7 @@ pub fn validateJointBatch(slots: []const BatchSlotRef) !void {
 }
 
 const PrefetchEngramState = struct {
+    scheduled: bool = false,
     active: bool = false,
     kv_window_va: u64 = 0,
     start_pos: u32 = 0,
@@ -1458,6 +1628,7 @@ pub const RankState = struct {
     engram_fitq2: ?struct { kernels: fitq_loader_common.Fitq2Kernels, scratch: fitq2_projection.Scratch } = null,
     fitq2_expert_forward: ?fitq2_experts.Forward = null,
     fitq2_decode_stage: ?fitq2_experts.DecodeStage = null,
+    fitq2_bytes: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     fitq2_stage_overlap: ?fitq2_experts.DecodeStageOverlap = null,
     /// FITQ2 dense projections (`Ds41Mat.fitq2`): kernels plus activation scratch for the widest K.
     dense_fitq2: ?struct {
@@ -1468,8 +1639,9 @@ pub const RankState = struct {
     } = null,
     dspark_concat_taps_k: ?hal.KernelDesc = null,
     engram_arena: ?VramArena = null,
-    engram_raw_q_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 })),
-    engram_raw_sc_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 })),
+    engram_buf_count: u8 = 2,
+    engram_raw_q_s: [max_engram_span_bufs][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 })),
+    engram_raw_sc_s: [max_engram_span_bufs][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 })),
     engram_emb_va: u64 = 0,
     engram_emb_size: usize = 0,
     engram_kv_va: u64 = 0,
@@ -2116,6 +2288,17 @@ pub const Runner = struct {
     fitq2_prefill_tile: fitq2_projection.PrefillTile = .base,
     prof_phases: bool = false,
     prof_prefill: bool = false,
+    fitq2_pf_detail: bool = false,
+    pair_schedule: ?*PairSchedule = null,
+    pf_options: packed struct {
+        overlap: bool = false,
+        fences: bool = false,
+        early: bool = false,
+        expanded: bool = false,
+        parallel: bool = false,
+        wide: bool = false,
+        dual: bool = false,
+    } = .{},
     span_shared_predecoded: bool = false,
     prof_sys_freq: u64 = 100_000_000,
     prof_ts_sigs: []hal.Signal = &.{},
@@ -2125,7 +2308,59 @@ pub const Runner = struct {
     last_step_path: StepPath = .eager,
     last_engram_host_ms: f64 = 0.0,
     last_d2h_sync_ms: f64 = 0.0,
+    prof_decode_from: u32 = 0,
+    prof_decode_remaining: u8 = 0,
+    prof_other_rank_sigs: []hal.Signal = &.{},
+    prof_prefill_all_ranks_sampled: bool = false,
     w4a4_prefill: bool = false,
+    fitq2_wide_groups: bool = false,
+    fitq2_taper: bool = false,
+    fitq2_prefix_kv_only: bool = false,
+    tail_pass: ?TailPass = null,
+    fitq2_dense_verify: bool = false,
+    fitq2_stage_min_uses: u8 = 1,
+    fitq2_mask_copy: bool = false,
+    fitq2_pair_issue: bool = false,
+    fitq2_copy_blocks: u8 = 16,
+    fitq2_pipelined_copy: bool = false,
+    fitq2_gate_first: bool = false,
+    fitq2_verify_pipe: bool = false,
+    fitq2_resident_first: bool = false,
+    fitq2_frequency: bool = false,
+    fitq2_adaptive_loan: bool = false,
+    fitq2_preserve_hot: bool = false,
+    fitq2_preserved: [4]u64 = @splat(0),
+    fitq2_host_reduce: bool = false,
+    fitq2_tile_verify: bool = false,
+    fitq2_plain8: bool = false,
+    fitq2_reuse8: bool = false,
+    fitq2_row_select: bool = false,
+    fitq2_joint16: bool = false,
+    fitq_trace: ?*FitqTrace = null,
+    fitq2_joint_profile: bool = false,
+    fitq2_joint_shardq: bool = false,
+    fitq2_solo_index: bool = false,
+    fitq2_narrow_index: bool = false,
+    fitq2_gate_norm: bool = false,
+    fitq2_limit_gate: bool = false,
+    fitq2_group_index_supported: bool = false,
+    fitq2_joint_mla: bool = false,
+    joint_mla_logged: bool = false,
+    joint_mla_calls: u64 = 0,
+    fitq2_rope_batch: bool = false,
+    joint_mla_check: bool = false,
+    joint_mla_checked: [3][4]u32 = @splat(@splat(0)),
+    fitq2_group_index: bool = false,
+    fitq2_grid24: bool = false,
+    fitq2_head24: bool = false,
+    fitq2_check_index: bool = false,
+    fitq2_index_checks: u32 = 0,
+    fitq2_group_logged: [2]bool = .{ false, false },
+    fitq2_shardq_widest: u32 = 0,
+    fitq2_byte_cache: bool = false,
+    fitq2_compact_groups: bool = false,
+    fitq2_expert48: bool = false,
+    fitq2_defer_engram: bool = false,
     dlc_bypass_mode: hi2_cache_hint.DlcBypassMode = .auto,
     m1_kernel_override: u8 = 0,
     i8_idx_mode: util.env.AutoToggle = .auto,
@@ -2135,6 +2370,7 @@ pub const Runner = struct {
     router_i8_mode: util.env.AutoToggle = .auto,
     mhc_tile_mode: util.env.AutoToggle = .auto,
     ranks: []RankState,
+    fitq2_decode_tp_group: ?tp_group_mod.TpGroup = null,
     tp_group: ?tp_group_mod.TpGroup = null,
     tp_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
     host_rids: []i32 = &.{},
@@ -2514,11 +2750,11 @@ pub const Runner = struct {
         const max_moe_blocks: usize = @max(@as(usize, 512), (max_pairs + 512 * 32 + 3) / 4 + 64);
         const max_moe_chunks: usize = @max(ne, 512) + max_pairs / 64 + 64;
         tot += max_moe_blocks * 4 * 2 + 512 * 8 + (max_pairs + 512 * 32) * 4 + max_moe_chunks * 4 + @max(ne, 512) * 4 + 1024; // moe bucket/slot_map/chunk scratch
-        tot += (max_pairs + ne * 32 + 64) * 4 + (max_pairs + ne + 64) * (4 + @sizeOf(abi.Hix2MoeCtaInfo)) + 128 * @sizeOf(abi.Hix2MoeUniqueGroup) + 2048; // RDNA MoE sort scratch
+        tot += (max_pairs + ne * 32 + 64) * 4 + (max_pairs + ne + 64) * (4 + @sizeOf(abi.Hix2MoeCtaInfo)) + (if (rcfg.min_verify_logits_cap == 24) @as(usize, 144) else 128) * @sizeOf(abi.Hix2MoeUniqueGroup) + 2048; // RDNA MoE sort scratch
         tot += gate_buf_bytes + up_buf_bytes + 512; // gate_buf, up_buf
         tot += m * tk * h * 2 + 256; // routed_out
         tot += h * 2 + 256; // hidden_last
-        const verify_cap: usize = mtp_mod.MAX_DRAFT_BLOCK + 1;
+        const verify_cap: usize = @max(mtp_mod.MAX_DRAFT_BLOCK + 1, @as(usize, rcfg.min_verify_logits_cap));
         const head_vocab_loc: usize = if (plan.head_sharded) mc.vocab_size / @max(tp_world, 1) else if (tp_rank == 0) mc.vocab_size else 0;
         tot += verify_cap * h * 2 + 256; // hidden_last verify extension (all ranks for mega HIX2_DSV41_MEGA=1)
         if (head_vocab_loc > 0) {
@@ -2545,6 +2781,11 @@ pub const Runner = struct {
             }
         }
         if (quant_mode == .fitq2) {
+            if (tp_world == 4 and !is_metal and fitq2BytesEnabled()) {
+                const per_layer = n_heads_loc * mc.head_dim * mc.q_lora_rank +
+                    o_tot_loc * (o_grp_in_sz + h) + (o_groups_loc + 2) * 512;
+                tot += per_layer * mc.num_hidden_layers;
+            }
             tot += fitq2_experts.Forward.scratchBytes(m, @intCast(tk), @intCast(h), mc.intermediate_size);
             tot += denseFitq2ScratchBytes(m, @intCast(@max(max_k, o_grp_in)));
             if (!is_metal) tot += 12 * 1024 * 1024 + 256; // dense FITQ2 two-pass decoded int8 weight buffer
@@ -2645,6 +2886,7 @@ pub const Runner = struct {
         var inited_ranks: usize = 0;
         errdefer {
             for (ranks[0..inited_ranks]) |*rk| {
+                rk.fitq2_bytes.deinit(allocator);
                 if (rk.fitq2_stage_overlap) |stage| stage.deinit(allocator, device, rk.dev_idx);
                 if (rk.host_uniq_eids.len > 0) allocator.free(rk.host_uniq_eids);
                 if (rk.host_wave_wts.len > 0) allocator.free(rk.host_wave_wts);
@@ -2750,7 +2992,13 @@ pub const Runner = struct {
             else
                 null;
             const fitq2_stage_overlap = if (fitq2_decode_enabled and fitq2_experts.overlapStageEnabled())
-                try fitq2_experts.DecodeStageOverlap.init(allocator, device, dev_i, w_r.layers.len)
+                try fitq2_experts.DecodeStageOverlap.initForRunner(allocator, device, dev_i, w_r.layers.len, try fitq2_experts.DecodeCopyPolicy.choose(
+                    w_ranks.len,
+                    backend_kind,
+                    device.gfxTarget(dev_i) == hal.parseGfxTarget("gfx1030"),
+                    util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_MASK_COPY") orelse "0"),
+                    util.env.getSlice("HIX2_DS41_FITQ2_COPY_CUS") orelse "0",
+                ))
             else
                 null;
             errdefer if (fitq2_stage_overlap) |stage| stage.deinit(allocator, device, dev_i);
@@ -2763,6 +3011,26 @@ pub const Runner = struct {
                 .twopass_bytes = fitq2_tp_bytes,
             } else null;
 
+            var fitq2_bytes: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+            errdefer fitq2_bytes.deinit(allocator);
+            if (w_ranks.len == 4 and !is_metal and w_r.quant_mode == .fitq2 and dense_fitq2 != null and fitq2BytesEnabled()) {
+                const expand = struct {
+                    fn cache(map: *std.AutoHashMapUnmanaged(u64, u64), alloc: std.mem.Allocator, a: *VramArena, dev: hal.DeviceHAL, queue: hal.QueueHandle, sig: *hal.Signal, kernels: *const fitq_loader_common.Fitq2Kernels, mat: weights_mod.Ds41Mat) !void {
+                        if (mat != .fitq2) return;
+                        const va = try mat.fitq2.expand(dev, queue, sig, a, kernels);
+                        if (va != 0) try map.put(alloc, mat.fitq2.desc_va, va);
+                    }
+                }.cache;
+                const ready_sig = if (owns_sig) &sig_val else sig0_opt.?;
+                for (w_r.layers) |*layer| {
+                    for ([_]weights_mod.Ds41Mat{ layer.wq_b, layer.wo_b }) |mat|
+                        try expand(&fitq2_bytes, allocator, &arena, device, q, ready_sig, &dense_fitq2.?.kernels, mat);
+                    for (layer.wo_a_groups) |mat|
+                        try expand(&fitq2_bytes, allocator, &arena, device, q, ready_sig, &dense_fitq2.?.kernels, mat);
+                }
+                std.debug.print("[fitq2-bytes] rank={d} projections={d}\n", .{ ri, fitq2_bytes.count() });
+                if (fitq2_bytes.count() == 0) return error.MissingFitq2Kernels;
+            }
             const ids_s = try arena.alloc(m * 4, 256);
             const span_cap_u32: u32 = if (!is_metal and rcfg.prefill_span >= 2) rcfg.prefill_span else 0;
             const span_cap_n: usize = span_cap_u32;
@@ -2881,7 +3149,7 @@ pub const Runner = struct {
             const moe_n_pad_va = (try arena.alloc(64, 64)).va;
             const moe_cta_info_va = (try arena.alloc((max_pairs + ne_l + 64) * @sizeOf(abi.Hix2MoeCtaInfo), 256)).va;
             const moe_n_cta_va = (try arena.alloc(64, 64)).va;
-            const moe_groups_va = (try arena.alloc(128 * @sizeOf(abi.Hix2MoeUniqueGroup), 256)).va;
+            const moe_groups_va = (try arena.alloc((if (rcfg.min_verify_logits_cap == 24) @as(usize, 144) else 128) * @sizeOf(abi.Hix2MoeUniqueGroup), 256)).va;
             const moe_num_uniq_va = (try arena.alloc(64, 64)).va;
             const gate_buf_va = (try arena.alloc(gate_buf_bytes, 256)).va;
             const up_buf_va = (try arena.alloc(up_buf_bytes, 256)).va;
@@ -2902,8 +3170,9 @@ pub const Runner = struct {
 
             var engram_arena: ?VramArena = null;
             errdefer if (engram_arena) |*ea| ea.deinit(device);
-            var engram_raw_q_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 }));
-            var engram_raw_sc_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 }));
+            const engram_buf_count: usize = if (!is_metal and span_cap_n > 2) @min(span_cap_n, max_engram_span_bufs) else 2;
+            var engram_raw_q_s: [max_engram_span_bufs][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 }));
+            var engram_raw_sc_s: [max_engram_span_bufs][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 }));
             var engram_emb_va: u64 = 0;
             var engram_emb_size: usize = 0;
             var engram_kv_va: u64 = 0;
@@ -2918,13 +3187,13 @@ pub const Runner = struct {
                     const n_cols = er.layout.layers[es].n_hash_cols;
                     max_cols = @max(max_cols, n_cols);
                     if (tbl.packed_rows == null) max_wkv_k = @max(max_wkv_k, n_cols * tbl.projectionRowWidth());
-                    stage_bytes += (m * n_cols * tbl.projectionRowBytes() + m * n_cols * tbl.n_scales + 1024) * 2;
+                    stage_bytes += (m * n_cols * tbl.projectionRowBytes() + m * n_cols * tbl.n_scales + 1024) * engram_buf_count;
                 }
                 max_engram_cols = @max(max_engram_cols, max_cols);
                 const stage_kind: hal.MemKind = if (is_metal) .host_gpu_cached else .host_pinned;
                 var ea = try VramArena.init(device, dev_i, stage_bytes, stage_kind);
                 errdefer ea.deinit(device);
-                for (0..2) |bi| {
+                for (0..engram_buf_count) |bi| {
                     for (0..er.layout.n_layers) |es| {
                         const tbl = er.nvme.tables[es].?;
                         const n_cols = er.layout.layers[es].n_hash_cols;
@@ -2983,8 +3252,10 @@ pub const Runner = struct {
                 .fitq2_decode_stage = fitq2_decode_stage,
                 .fitq2_stage_overlap = fitq2_stage_overlap,
                 .dense_fitq2 = dense_fitq2,
+                .fitq2_bytes = fitq2_bytes,
                 .dspark_concat_taps_k = rk_dspark_concat_taps_k,
                 .engram_arena = engram_arena,
+                .engram_buf_count = @intCast(engram_buf_count),
                 .engram_raw_q_s = engram_raw_q_s,
                 .engram_raw_sc_s = engram_raw_sc_s,
                 .engram_emb_va = engram_emb_va,
@@ -3105,6 +3376,24 @@ pub const Runner = struct {
             tp_group = try tp_group_mod.TpGroup.init(allocator, io, device, hsaco_dir, topo, mem_kind, dev_indices, tp_bytes);
         }
         errdefer if (tp_group) |*tp| tp.deinit();
+        var fitq2_decode_tp_group: ?tp_group_mod.TpGroup = null;
+        if (ranks[0].w.quant_mode == .fitq2 and util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_DECODE_MAILBOX") orelse "0")) {
+            const current = tp_group orelse return error.UnsupportedTopology;
+            if (is_metal or current.world != 4 or current.host_mailbox or current.has_asymmetric_shards or
+                current.hier_group_size != 0 or current.hier_mode == .on) return error.UnsupportedTopology;
+            fitq2_decode_tp_group = try tp_group_mod.TpGroup.initWithOpts(
+                allocator,
+                io,
+                device,
+                hsaco_dir,
+                topo_opt orelse return error.MissingTopologyInfo,
+                mem_kind,
+                dev_indices,
+                @max(8, @as(usize, rcfg.min_verify_logits_cap)) * h * 2 + 4096,
+                .{ .p2p_mode = .off, .coded_mode = .off, .hier_mode = .off, .hier_prefill_mode = .raw, .prio_queue = false },
+            );
+        }
+        errdefer if (fitq2_decode_tp_group) |*tp| tp.deinit();
 
         const max_p = m * tk;
         const host_rids = try allocator.alloc(i32, max_p);
@@ -3135,6 +3424,10 @@ pub const Runner = struct {
         } else 0;
 
         const prof_prefill = util.env.getDsv41PrefillProfile() or (cli_prof_mode == .phase or cli_prof_mode == .full);
+        const prof_decode_from: ?u32 = if (w_ranks[0].quant_mode == .fitq2 and !is_metal and device.vtable.readSignalTs != null)
+            if (util.env.getSlice("HIX2_DS41_FITQ2_DECODE_PROFILE_FROM")) |raw| std.fmt.parseInt(u32, raw, 10) catch null else null
+        else
+            null;
         // AmdSignal.start_ts/end_ts ticks at the 100 MHz GPU wall clock on RDNA2/3 KFD
         // (verified on gfx1030 via AMDGPU_INFO_TIMESTAMP and gpu_clock_counter), NOT
         // AMDKFD_IOC_GET_CLOCK_COUNTERS.system_clock_freq (1 GHz CLOCK_MONOTONIC).
@@ -3142,13 +3435,21 @@ pub const Runner = struct {
         var prof_ts_sigs: []hal.Signal = &.{};
         var prof_ts_sigs_init: usize = 0;
         var prof_ts_buckets: []u8 = &.{};
+        var prof_other_rank_sigs: []hal.Signal = &.{};
+        var prof_other_rank_sigs_init: usize = 0;
         errdefer {
+            for (prof_other_rank_sigs[0..prof_other_rank_sigs_init], 0..) |s, i| {
+                device.freeSignal(dev_indices[1 + i / prof_ts_sigs.len], s);
+            }
+            if (prof_other_rank_sigs.len > 0) allocator.free(prof_other_rank_sigs);
             for (prof_ts_sigs[0..prof_ts_sigs_init]) |s| device.freeSignal(dev_indices[0], s);
             if (prof_ts_sigs.len > 0) allocator.free(prof_ts_sigs);
             if (prof_ts_buckets.len > 0) allocator.free(prof_ts_buckets);
         }
-        if ((prof_phases or prof_prefill) and !is_metal and device.vtable.readSignalTs != null) {
-            const n_ts: usize = @as(usize, mc.num_hidden_layers) * PROF_BUCKET_COUNT + 24;
+        if ((prof_phases or prof_prefill or prof_decode_from != null) and !is_metal and device.vtable.readSignalTs != null) {
+            const need_wait_marks = ranks.len == 4 and mc.num_hidden_layers == 40 and prof_decode_from != null and
+                util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_PF_TRACE") orelse "0");
+            const n_ts: usize = if (need_wait_marks) FitqTrace.prefill_with_waits else @as(usize, mc.num_hidden_layers) * PROF_BUCKET_COUNT + 24;
             device.setQueueProfiling(ranks[0].q, true);
             prof_ts_sigs = try allocator.alloc(hal.Signal, n_ts);
             for (prof_ts_sigs) |*s| {
@@ -3156,6 +3457,16 @@ pub const Runner = struct {
                 prof_ts_sigs_init += 1;
             }
             prof_ts_buckets = try allocator.alloc(u8, n_ts);
+            if (prof_decode_from != null and ranks.len > 1) {
+                prof_other_rank_sigs = try allocator.alloc(hal.Signal, n_ts * (ranks.len - 1));
+                for (1..ranks.len) |ri| {
+                    device.setQueueProfiling(ranks[ri].q, true);
+                    for (prof_other_rank_sigs[(ri - 1) * n_ts ..][0..n_ts]) |*s| {
+                        s.* = try device.allocSignal(dev_indices[ri]);
+                        prof_other_rank_sigs_init += 1;
+                    }
+                }
+            }
         }
         var prof_session: ?*prof_mod.ProfSession = null;
         errdefer if (prof_session) |ps| ps.deinit(true);
@@ -3189,7 +3500,20 @@ pub const Runner = struct {
             .prof_session = prof_session,
             .mega_prof_buf = mega_prof_buf,
             .mega_profile_va = 0,
+            .prof_decode_from = prof_decode_from orelse 0,
+            .prof_decode_remaining = if (prof_decode_from != null) 16 else 0,
+            .prof_other_rank_sigs = prof_other_rank_sigs,
             .w4a4_prefill = w4a4_prefill,
+            .fitq2_wide_groups = util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_WIDE_GROUPS") orelse "0"),
+            .fitq2_verify_pipe = backend_kind == .kfd_aql and ranks.len == 4 and
+                util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_VERIFY_PIPE") orelse "0"),
+            .joint_mla_check = util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_CHECK_JOINT_MLA") orelse "0"),
+            .fitq2_rope_batch = backend_kind == .kfd_aql and ranks.len == 4 and
+                util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_ROPE_BATCH") orelse "0"),
+            .fitq2_joint_mla = backend_kind == .kfd_aql and ranks.len == 4 and
+                util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_JOINT_MLA") orelse "0"),
+            .fitq2_group_index_supported = ranks.len == 4 and !is_metal and device.gfxTarget(dev_indices[0]) == hal.parseGfxTarget("gfx1030"),
+            .fitq2_dense_verify = !is_metal and util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_dense_verify) orelse "0"),
             .dlc_bypass_mode = dlc_bypass_mode,
             .m1_kernel_override = m1_ov,
             .i8_idx_mode = util.env.getDsv41I8IdxMode(),
@@ -3199,6 +3523,7 @@ pub const Runner = struct {
             .router_i8_mode = util.env.getDsv41RouterI8Mode(),
             .mhc_tile_mode = util.env.getDsv41MhcTileMode(),
             .ranks = ranks,
+            .fitq2_decode_tp_group = fitq2_decode_tp_group,
             .tp_group = tp_group,
             .tp_queues = tp_queues,
             .host_rids = host_rids,
@@ -3251,13 +3576,17 @@ pub const Runner = struct {
         if (self.prof_ts_sigs.len > 0) {
             const dev0 = self.ranks[0].dev_idx;
             for (self.prof_ts_sigs) |s| self.device.freeSignal(dev0, s);
+            for (self.prof_other_rank_sigs, 0..) |s, i| self.device.freeSignal(self.ranks[1 + i / self.prof_ts_sigs.len].dev_idx, s);
+            if (self.prof_other_rank_sigs.len > 0) self.allocator.free(self.prof_other_rank_sigs);
             self.allocator.free(self.prof_ts_sigs);
             self.allocator.free(self.prof_ts_buckets);
         }
+        if (self.fitq2_decode_tp_group) |*tp| tp.deinit();
         if (self.tp_group) |*tp| tp.deinit();
         self.allocator.free(self.host_wts);
         self.allocator.free(self.host_rids);
         for (self.ranks) |*rk| {
+            rk.fitq2_bytes.deinit(self.allocator);
             if (rk.fitq2_stage_overlap) |stage| stage.deinit(self.allocator, self.device, rk.dev_idx);
             if (rk.host_uniq_eids.len > 0) self.allocator.free(rk.host_uniq_eids);
             if (rk.host_wave_wts.len > 0) self.allocator.free(rk.host_wave_wts);
@@ -3304,6 +3633,16 @@ pub const Runner = struct {
         worker: ?std.Thread = null,
 
         er: *engram_mod.EngramRuntimeData = undefined,
+        // Two prompts have independent output banks but share a mutable
+        // cache and IO pool per table. Consume a table only after its
+        // predecessor has published the corresponding bank on all ranks.
+        predecessor: ?*const AsyncEngramState = null,
+        report_expansion: bool = false,
+        cache_expansion: bool = false,
+        parallel_expansion: bool = false,
+        wide_expansion: bool = false,
+        dual_expansion: bool = false,
+        position: u32 = 0,
         ea_host: [*]u8 = undefined,
         raw_q_s: [engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 }),
         raw_sc_s: [engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(.{ .va = 0, .offset = 0, .size = 0 }),
@@ -3315,7 +3654,7 @@ pub const Runner = struct {
         slot_stride: usize = 0,
         m_tokens: usize = 0,
         ready: [engram_mod.MAX_ENGRAM_LAYERS]std.atomic.Value(bool) = @splat(std.atomic.Value(bool).init(false)),
-        err: ?anyerror = null,
+        errors: [engram_mod.MAX_ENGRAM_LAYERS]?anyerror = @splat(null),
 
         fn workerMain(st: *@This()) void {
             while (true) {
@@ -3338,40 +3677,69 @@ pub const Runner = struct {
         }
 
         fn run(st: *@This()) void {
+            // Each table owns disjoint packed rows, scratch space and rank
+            // slices. Join before the next chunk can reuse any of them.
+            if (st.dual_expansion and st.er.layout.n_layers == 2) {
+                if (std.Thread.spawn(.{}, runSlot, .{ st, 1 })) |peer| {
+                    st.runSlot(0);
+                    peer.join();
+                    std.debug.print("[fitq2-engram-dual] pos={d}\n", .{st.position});
+                    return;
+                } else |_| {}
+            }
             for (0..st.er.layout.n_layers) |es| {
-                const tbl = st.er.nvme.tables[es] orelse {
-                    st.err = error.MissingEngramWeights;
-                    st.markRemainingReady(es);
+                st.runSlot(es);
+                if (st.errors[es]) |e| {
+                    for (es + 1..st.er.layout.n_layers) |remaining| st.failSlot(remaining, e);
                     return;
-                };
-                const n_cols = st.er.layout.layers[es].n_hash_cols;
-                const row_ids = st.row_ids_base[es * st.slot_stride .. es * st.slot_stride + st.m_tokens * n_cols];
-                const q_buf = st.ea_host + st.raw_q_s[es].offset;
-                const sc_buf = st.ea_host + st.raw_sc_s[es].offset;
-                const q_bytes = st.m_tokens * n_cols * tbl.projectionRowBytes();
-                const sc_bytes = st.m_tokens * n_cols * tbl.n_scales;
-                st.er.nvme.gatherProjectionRows(es, row_ids, q_buf[0..q_bytes], sc_buf[0..sc_bytes]) catch |e| {
-                    st.err = e;
-                    st.markRemainingReady(es);
-                    return;
-                };
-                for (1..st.n_ranks) |ri| {
-                    if (st.rank_ea_hosts[ri]) |dst_host| {
-                        @memcpy((dst_host + st.rank_raw_q_s[ri][es].offset)[0..q_bytes], q_buf[0..q_bytes]);
-                        @memcpy((dst_host + st.rank_raw_sc_s[ri][es].offset)[0..sc_bytes], sc_buf[0..sc_bytes]);
-                    }
                 }
-                st.ready[es].store(true, .release);
             }
         }
 
-        fn markRemainingReady(st: *@This(), from_es: usize) void {
-            for (from_es..st.er.layout.n_layers) |es| st.ready[es].store(true, .release);
+        fn runSlot(st: *@This(), es: usize) void {
+            if (st.predecessor) |prev| {
+                prev.waitSlot(es) catch |err| {
+                    st.failSlot(es, err);
+                    return;
+                };
+            }
+            const tbl = st.er.nvme.tables[es] orelse {
+                st.failSlot(es, error.MissingEngramWeights);
+                return;
+            };
+            const n_cols = st.er.layout.layers[es].n_hash_cols;
+            const row_ids = st.row_ids_base[es * st.slot_stride .. es * st.slot_stride + st.m_tokens * n_cols];
+            const q_buf = st.ea_host + st.raw_q_s[es].offset;
+            const sc_buf = st.ea_host + st.raw_sc_s[es].offset;
+            const q_bytes = st.m_tokens * n_cols * tbl.projectionRowBytes();
+            const sc_bytes = st.m_tokens * n_cols * tbl.n_scales;
+            var stats: engram_mod.EngramNvmeStore.ProjectionStats = .{ .io = st.io, .parallel = st.parallel_expansion, .requested_workers = if (st.wide_expansion) (if (st.dual_expansion) 24 else 48) else 0, .cache = st.cache_expansion, .reset = st.position == 0 };
+            st.er.nvme.project(es, row_ids, q_buf[0..q_bytes], sc_buf[0..sc_bytes], if (st.report_expansion) &stats else null) catch |e| {
+                st.failSlot(es, e);
+                return;
+            };
+            for (1..st.n_ranks) |ri| {
+                if (st.rank_ea_hosts[ri]) |dst_host| {
+                    @memcpy((dst_host + st.rank_raw_q_s[ri][es].offset)[0..q_bytes], q_buf[0..q_bytes]);
+                    @memcpy((dst_host + st.rank_raw_sc_s[ri][es].offset)[0..sc_bytes], sc_buf[0..sc_bytes]);
+                }
+            }
+            st.ready[es].store(true, .release);
+            if (stats.parallel_rows != 0) std.debug.print("[fitq2-engram-pool] pos={d} table={d} rows={d} workers={d}\n", .{ st.position, es, stats.parallel_rows, stats.workers });
+            if (st.report_expansion) std.debug.print("[fitq2-engram-cpu] pos={d} table={d} cache={} rows={d} hits={d} gather_us={d} expand_us={d}\n", .{ st.position, es, stats.cache, row_ids.len, stats.hits, stats.gather_us, stats.expand_us });
+        }
+
+        fn failSlot(st: *@This(), es: usize, err: anyerror) void {
+            st.errors[es] = err;
+            st.ready[es].store(true, .release);
         }
 
         fn waitSlot(st: *const @This(), es: usize) !void {
+            const measure = st.report_expansion and !st.ready[es].load(.acquire);
+            const before = if (measure) std.Io.Timestamp.now(st.io, .awake) else undefined;
             while (!st.ready[es].load(.acquire)) std.Thread.yield() catch {};
-            if (st.err) |e| return e;
+            if (measure) std.debug.print("[fitq2-engram-blocked] pos={d} table={d} us={d}\n", .{ st.position, es, @divTrunc(before.durationTo(std.Io.Timestamp.now(st.io, .awake)).nanoseconds, 1000) });
+            if (st.errors[es]) |e| return e;
         }
 
         fn waitIdle(st: *@This()) void {
@@ -3397,7 +3765,7 @@ pub const Runner = struct {
         }
     };
 
-    fn cancelPrefetchEngram(self: *Runner) void {
+    pub fn cancelPrefetchEngram(self: *Runner) void {
         if (self.prefetch_eng.active) {
             self.engram_async_slots[self.prefetch_eng.buf_idx].join();
             self.prefetch_eng.active = false;
@@ -3494,6 +3862,13 @@ pub const Runner = struct {
             out_state.worker = try std.Thread.spawn(.{}, AsyncEngramState.workerMain, .{out_state});
         }
         out_state.er = er;
+        out_state.position = start_pos;
+        out_state.report_expansion = self.ranks.len == 4 and m_tokens >= 256 and rk0.w.quant_mode == .fitq2 and
+            util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_PF_BYTES") orelse "0");
+        out_state.cache_expansion = self.pf_options.expanded;
+        out_state.parallel_expansion = self.pf_options.parallel;
+        out_state.wide_expansion = self.pf_options.wide and self.pf_options.parallel and out_state.report_expansion;
+        out_state.dual_expansion = self.pf_options.dual and self.pf_options.parallel and out_state.report_expansion;
         out_state.ea_host = ea_host;
         out_state.raw_q_s = rk0.engram_raw_q_s[buf_idx];
         out_state.raw_sc_s = rk0.engram_raw_sc_s[buf_idx];
@@ -3504,7 +3879,7 @@ pub const Runner = struct {
         out_state.row_ids_base = self.engram_row_ids_host[row_base_off..].ptr;
         out_state.slot_stride = slot_stride;
         out_state.m_tokens = m_tokens;
-        out_state.err = null;
+        out_state.errors = @splat(null);
         for (&out_state.ready) |*r| r.store(false, .monotonic);
 
         out_state.mu.lockUncancelable(out_state.io);
@@ -3528,7 +3903,8 @@ pub const Runner = struct {
         if (try self.startEngramAsync(hint.tokens, hint.start_pos, hint.ngram_opt, null, buf_idx, &self.engram_async_slots[buf_idx])) {
             self.prefetch_eng = .{
                 .active = true,
-                .kv_window_va = kv.window_va,
+                .kv_window_va = hint.slot_window orelse kv.window_va,
+                .scheduled = hint.slot_window != null,
                 .start_pos = hint.start_pos,
                 .m_tokens = hint.tokens.len,
                 .first_tok = hint.tokens[0],
@@ -3588,7 +3964,7 @@ pub const Runner = struct {
     fn prepareEngramSlot(
         self: *Runner,
         slot: usize,
-        buf_idx: u1,
+        buf_idx: u3,
         tokens: []const u32,
         start_pos: u32,
         ngram_opt: ?*engram_mod.NgramHashState,
@@ -3753,6 +4129,43 @@ pub const Runner = struct {
         }
     }
 
+    const GateNormArgs = extern struct {
+        gates: abi.Hix2Ds41MhcGatesSplitArgs,
+        norm: abi.Hix2Ds41RmsNormArgs,
+        comptime {
+            if (@sizeOf(@This()) != 136 or @offsetOf(@This(), "norm") != 80) @compileError("invalid gate_norm layout");
+        }
+    };
+
+    fn readGateNorm(self: *Runner, rk: *const RankState, args: GateNormArgs, dst: []u8) !void {
+        try self.syncAll();
+        const buf = rk.scratch_arena.buf;
+        const cut = @as(usize, args.gates.m_tokens) * 24 * 4;
+        const g = args.gates.out_gates_va;
+        const n = args.norm.out_va;
+        if (g < buf.va or n < buf.va or g - buf.va + cut > buf.size or n - buf.va + dst.len - cut > buf.size) return error.InvalidArgs;
+        try self.device.copyD2H(dst[0..cut], buf, @intCast(g - buf.va));
+        try self.device.copyD2H(dst[cut..], buf, @intCast(n - buf.va));
+    }
+
+    fn submitGateNorm(self: *Runner, rk: *const RankState, args: GateNormArgs, check: bool) !void {
+        const m = args.gates.m_tokens;
+        const size = @as(usize, m) * (24 * 4 + args.norm.hidden * 2);
+        const scratch = if (check) try self.allocator.alloc(u8, 2 * size) else null;
+        defer if (scratch) |mem| self.allocator.free(mem);
+        if (scratch) |mem| {
+            try self.sub(rk, rk.k.mhc_gates_p2, .{ m, 1, 1 }, .{ 32, 1, 1 }, args.gates);
+            try self.sub(rk, rk.k.rmsnorm, .{ m, 1, 1 }, .{ 256, 1, 1 }, args.norm);
+            try self.readGateNorm(rk, args, mem[0..size]);
+        }
+        try self.sub(rk, rk.k.gate_norm.?, .{ m, 2, 1 }, .{ 256, 1, 1 }, args);
+        if (scratch) |mem| {
+            try self.readGateNorm(rk, args, mem[size..]);
+            if (!std.mem.eql(u8, mem[0..size], mem[size..])) return error.GateNormMismatch;
+            std.debug.print("[gate-norm-exact] rows={d} rank={d} bytes={d}\n", .{ m, rk.dev_idx, size });
+        }
+    }
+
     fn sub(self: *const Runner, rk: *const RankState, kd: hal.KernelDesc, grid: [3]u32, block: [3]u32, args: anytype) !void {
         try self.device.submitKernelEx(rk.q, kd, grid, block, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
     }
@@ -3782,7 +4195,7 @@ pub const Runner = struct {
         rk: *const RankState,
         el: weights_mod.EngramLayerWeights,
         m_tokens: u32,
-        engram_buf_idx: u1,
+        engram_buf_idx: u3,
     ) !void {
         const er = &rk.w.engram.?;
         const n_cols: u32 = @intCast(er.layout.layers[el.slot].n_hash_cols);
@@ -3854,7 +4267,7 @@ pub const Runner = struct {
         self: *Runner,
         li: usize,
         m_tokens: u32,
-        engram_buf_idx: u1,
+        engram_buf_idx: u3,
     ) !bool {
         if (self.is_metal) return false;
         const tp = if (self.tp_group) |*t| t else return false;
@@ -3953,7 +4366,7 @@ pub const Runner = struct {
         const cus = @max(@as(u32, 1), live_cus);
         const m_tiles = (m_tokens + 31) / 32;
         const max_chunks = @max(@as(u32, 1), @min(@as(u32, 64), hidden));
-        const target_ctas = cus * 2;
+        const target_ctas = cus * 8;
         var chunks: u32 = 8;
         while (chunks < max_chunks and m_tiles * chunks < target_ctas) : (chunks *= 2) {}
         return @min(chunks, max_chunks);
@@ -4279,7 +4692,11 @@ pub const Runner = struct {
         if (w <= 1) return;
         var vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
         for (0..w) |ri| vas[ri] = getVa(&self.ranks[ri]);
-        try self.tp_group.?.allReduceF16Async(vas[0..w], vas[0..w], n_elems, self.tp_queues[0..w]);
+        const tp = if (self.fitq2_host_reduce) blk: {
+            if (self.fitq2_decode_tp_group) |*alternate| break :blk alternate;
+            return error.UnsupportedTopology;
+        } else &self.tp_group.?;
+        try tp.allReduceF16Async(vas[0..w], vas[0..w], n_elems, self.tp_queues[0..w]);
     }
 
     fn tryAllReduceMhcCombineF16(
@@ -4406,21 +4823,6 @@ pub const Runner = struct {
 
     /// FITQ2 projection through the shared `fitq2_projection.Projection.submit` path
     /// (preserves dynamic LDS for aligned `rot_in > 1024` rotations and selected prefill tile).
-    fn submitFitq2Dense(
-        self: *const Runner,
-        rk: *const RankState,
-        fm: fitq2_projection.Projection,
-        kernels: *const fitq_loader_common.Fitq2Kernels,
-        scratch: fitq2_projection.Scratch,
-        x_va: u64,
-        x_stride: u32,
-        out_va: u64,
-        out_stride: u32,
-        tokens: u32,
-    ) !void {
-        return self.submitFitq2DenseOpts(rk, fm, kernels, scratch, x_va, x_stride, out_va, out_stride, tokens, .{});
-    }
-
     fn configureFitq2Proj(self: *const Runner, rk: *const RankState, fm: fitq2_projection.Projection) fitq2_projection.Projection {
         var proj = fm;
         proj.prefill = self.fitq2_prefill;
@@ -4569,6 +4971,242 @@ pub const Runner = struct {
     ) !void {
         const proj = self.configureFitq2Proj(rk, fm);
         return proj.submitWithOpts(self.device, rk.q, kernels, scratch, x_va, x_stride, out_va, out_stride, tokens, .{ .flush_doorbell = false }, sopts);
+    }
+
+    fn submitFitq2Dense(
+        self: *const Runner,
+        rk: *const RankState,
+        fm: fitq2_projection.Projection,
+        kernels: *const fitq_loader_common.Fitq2Kernels,
+        scratch: fitq2_projection.Scratch,
+        x_va: u64,
+        x_stride: u32,
+        out_va: u64,
+        out_stride: u32,
+        tokens: u32,
+    ) !void {
+        if (util.env.fitq2_preset.active == .off) {
+            return self.submitFitq2DenseOpts(rk, fm, kernels, scratch, x_va, x_stride, out_va, out_stride, tokens, .{});
+        }
+        return self.submitFitq2Phase(rk, fm, kernels, scratch, x_va, x_stride, out_va, out_stride, tokens, false, .full, true);
+    }
+
+    // Isolated KFD fixture. Only device zero is active. Exercise both the
+    // shared-input and different-sign cases with the serving dispatch code.
+    pub fn checkProjectionPair(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.QueueHandle, sig: *hal.Signal, arena: *arena_mod.VramArena, kernels: *const fitq_loader_common.Fitq2Kernels, f: fitq2_projection.Projection, x: u64, tokens: u32) !u32 {
+        if (tokens < 4 or tokens > 24 or f.desc.rot_in <= 1 or f.desc.rot_out <= 1) return 0;
+        const k = f.desc.k_cols;
+        const n = f.desc.r_total;
+        if (fitq2_projection.verifyTile(kernels.forCode(f.desc.code), tokens, k, n, true) == null) return 0;
+        var ranks: [4]RankState = undefined;
+        const rk = &ranks[0];
+        rk.dev_idx = 0;
+        rk.q = q;
+        // The scale and sum planes hold only four bytes per 128 columns.
+        // One extra row can be too small for the aligned start of plane B.
+        const row_bytes = k / 128 * 4;
+        const padding_rows = (127 + row_bytes - 1) / row_bytes;
+        const scratch = try fitq2_projection.Scratch.alloc(arena, 2 * tokens + padding_rows, k);
+        if (fitq2_projection.pairScratch(scratch, tokens, k) == null) return error.PairFixtureTooSmall;
+        rk.dense_fitq2 = .{ .kernels = kernels.*, .scratch = scratch };
+        var rn: Runner = undefined;
+        rn.device = device;
+        rn.ranks = &ranks;
+        rn.is_metal = false;
+        rn.fitq2_pair_issue = true;
+        rn.fitq2_tile_verify = true;
+        rn.fitq2_plain8 = true;
+        rn.fitq2_joint16 = tokens > 8;
+        rn.fitq2_grid24 = tokens > 8;
+        rn.fitq2_row_select = false;
+        rn.fitq2_dense_verify = false;
+        rn.fitq2_byte_cache = false;
+        rn.fitq2_reuse8 = false;
+        const bytes = @as(usize, tokens) * n * 2;
+        const y = try arena.alloc(bytes * 2, 256);
+        const ref = try allocator.alloc(u8, bytes * 2);
+        defer allocator.free(ref);
+        const got = try allocator.alloc(u8, bytes * 2);
+        defer allocator.free(got);
+        const signs = try allocator.alloc(u8, k / 8);
+        defer allocator.free(signs);
+        @memset(signs, 0x5a);
+        const alt = try arena.allocUpload(device, signs, 128);
+        for ([_]bool{ false, true }) |shared| {
+            var g = f;
+            if (!shared) g.desc.sign_in_va = alt.va;
+            try rn.submitFitq2Dense(rk, f, kernels, scratch, x, k, y.va, n, tokens, false);
+            try rn.submitFitq2Dense(rk, g, kernels, scratch, x, k, y.va + bytes, n, tokens, false);
+            try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+            try device.waitSignal(q, sig, 10_000_000_000);
+            try arena.copyOut(device, ref, y);
+            if (!shared and std.mem.eql(u8, ref[0..bytes], ref[bytes..])) return error.PairReferenceDidNotChange;
+            for (0..3) |_| {
+                @memset(got, 0xff);
+                try arena.copyIn(device, y, got);
+                if (!try rn.tryPairIssue(rk, .{ .fitq2 = f }, .{ .fitq2 = g }, x, y.va, y.va + bytes, tokens)) return error.PairDispatchUnavailable;
+                try device.submitBarrierEx(q, &.{}, sig, .{ .release = .system });
+                try device.waitSignal(q, sig, 10_000_000_000);
+                try arena.copyOut(device, got, y);
+                if (!std.mem.eql(u8, ref, got)) {
+                    std.debug.print("[pair-mismatch] k={d} n={d} tokens={d} shared={} left={} right={}\n", .{ k, n, tokens, shared, std.mem.eql(u8, ref[0..bytes], got[0..bytes]), std.mem.eql(u8, ref[bytes..], got[bytes..]) });
+                    return error.VerificationFailed;
+                }
+            }
+        }
+        return 6;
+    }
+
+    const DensePhase = enum { full, quantize, multiply, rotate };
+
+    // Bound each unordered run to the second of two independent dispatches.
+    // The first packet in each phase orders the previous pair. All consumers
+    // use the normal barrier, including when the second rotation is absent.
+    fn tryPairIssue(self: *const Runner, rk: *const RankState, left: weights_mod.Ds41Mat, right: weights_mod.Ds41Mat, x: u64, out_a: u64, out_b: u64, tokens: u32) !bool {
+        if (!self.fitq2_pair_issue or self.ranks.len != 4 or self.is_metal or
+            tokens < 4 or tokens > 24 or left != .fitq2 or right != .fitq2 or
+            self.fitq2_byte_cache or self.fitq2_row_select or self.fitq2_reuse8 or
+            self.device.gfxTarget(rk.dev_idx) != hal.parseGfxTarget("gfx1030")) return false;
+        // Keep wider pairs on the one-grid path only. The ordinary
+        // multi-tile loop issues several packets per projection.
+        if (tokens > 8 and (!self.fitq2_joint16 or !self.fitq2_grid24)) return false;
+        const st = if (rk.dense_fitq2) |*state| state else return false;
+        const a = left.fitq2;
+        const b = right.fitq2;
+        const k = a.desc.k_cols;
+        if (k != b.desc.k_cols or a.desc.rot_out <= 1 or b.desc.rot_out <= 1) return false;
+        const sa = st.scratch;
+        const sb = fitq2_projection.pairScratch(sa, tokens, k) orelse return false;
+        const bytes_a = @as(u64, tokens) * a.desc.r_total * 2;
+        const bytes_b = @as(u64, tokens) * b.desc.r_total * 2;
+        if (out_a < out_b + bytes_b and out_b < out_a + bytes_a) return false;
+        for ([_]fitq2_projection.Projection{ a, b }) |f| {
+            const tile = if (f.desc.code == abi.HIX2_FITQ_CODE_V2_PLAIN8) self.fitq2_plain8 else self.fitq2_tile_verify;
+            const matmul = st.kernels.forCode(f.desc.code);
+            if (fitq2_projection.verifyTile(matmul, tokens, k, f.desc.r_total, tile) == null) return false;
+            if (tokens > 8 and matmul.verify_grid24 == null) return false;
+        }
+        const shared = a.desc.rot_in == b.desc.rot_in and a.desc.sign_in_va == b.desc.sign_in_va;
+        for ([_]DensePhase{ .quantize, .multiply, .rotate }) |phase| {
+            try self.submitFitq2Phase(rk, a, &st.kernels, sa, x, k, out_a, a.desc.r_total, tokens, false, phase, true);
+            try self.submitFitq2Phase(rk, b, &st.kernels, if (shared) sa else sb, x, k, out_b, b.desc.r_total, tokens, shared, phase, false);
+        }
+        return true;
+    }
+
+    fn submitFitq2Phase(
+        self: *const Runner,
+        rk: *const RankState,
+        fm: fitq2_projection.Projection,
+        kernels: *const fitq_loader_common.Fitq2Kernels,
+        scratch: fitq2_projection.Scratch,
+        x_va: u64,
+        x_stride: u32,
+        out_va: u64,
+        out_stride: u32,
+        tokens: u32,
+        reuse_quantized_input: bool,
+        phase: DensePhase,
+        ordered: bool,
+    ) !void {
+        if (tokens == 0) return;
+        if (!kernels.loaded) return error.MissingFitq2Kernels;
+        const k = fm.desc.k_cols;
+        const n = fm.desc.r_total;
+        if (k == 0 or n == 0 or x_stride < k or out_stride < n) return error.InvalidFitq2ProjectionShape;
+        if (fm.desc.rot_in > 1024) return error.UnsupportedFitq2Rotation; // would need 16 KiB LDS
+        const blocks = @as(usize, tokens) * ((@as(usize, k) + 127) / 128);
+        if (scratch.activation.size < @as(usize, tokens) * k or
+            scratch.scales.size < blocks * @sizeOf(f32) or scratch.sums.size < blocks * @sizeOf(i32))
+        {
+            return error.InsufficientFitq2ProjectionScratch;
+        }
+        if ((phase == .full or phase == .quantize) and !reuse_quantized_input) {
+            const qargs = abi.Hix2FitqQuantA8Blk128Args{
+                .x_va = x_va,
+                .sign_in_va = fm.desc.sign_in_va,
+                .out_i8_va = scratch.activation.va,
+                .out_sc_va = scratch.scales.va,
+                .out_sum_va = scratch.sums.va,
+                .n_rows = tokens,
+                .k_cols = k,
+                .rot_in = fm.desc.rot_in,
+                .x_stride = x_stride,
+                .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
+                ._pad = 0,
+            };
+            try self.device.submitKernelEx(rk.q, kernels.quant_a8_blk128, .{ tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qargs), null, .{ .barrier = ordered });
+        }
+        if (phase == .quantize) return;
+        if (phase != .rotate) {
+            const matmul = kernels.forCode(fm.desc.code);
+            const tile_enabled = if (fm.desc.code == abi.HIX2_FITQ_CODE_V2_PLAIN8)
+                self.fitq2_plain8 and self.ranks.len == 4
+            else
+                self.fitq2_tile_verify;
+            const tile = fitq2_projection.verifyTile(matmul, tokens, k, n, tile_enabled and (tokens == 4 or self.ranks.len == 4) and (tokens <= 8 or self.fitq2_joint16));
+            const multi = fitq2_projection.multiRowGemv(matmul, tokens, self.fitq2_dense_verify);
+            const dispatch = if (self.fitq2_row_select and tile != null)
+                fitq2_projection.RowDispatch.select(true, self.ranks.len, !self.is_metal and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030"), self.fitq2_byte_cache, fm.desc.code, tokens, k, n)
+            else
+                fitq2_projection.RowDispatch.unchanged;
+            if (!dispatch.useWide(matmul) and (tokens <= 4 or multi != null or tile != null)) {
+                const byte_va = if (tile != null and self.ranks.len == 4 and self.fitq2_byte_cache) rk.fitq2_bytes.get(fm.desc_va) else null;
+                const args = abi.Hix2FitqGemvA8Args{
+                    .x_i8_va = scratch.activation.va,
+                    .x_sc_va = scratch.scales.va,
+                    .x_sum_va = scratch.sums.va,
+                    .desc_va = byte_va orelse fm.desc_va,
+                    .router_ids_va = 0,
+                    .out_va = out_va,
+                    .m_tokens = tokens,
+                    .out_stride = out_stride,
+                    .expert_mod = 1,
+                    .x_src_div = 1,
+                    .out_f32 = 0,
+                    .use_slc = 0,
+                };
+                if (tile) |op| {
+                    const reuse = fitq2_projection.reuseEnabled(self.fitq2_reuse8 or dispatch == .reuse8, self.ranks.len, byte_va != null);
+                    const grid = fitq2_projection.useGrid24(self.fitq2_grid24, self.ranks.len, tokens, byte_va != null, reuse);
+                    try fitq2_projection.submitTiles(self.device, rk.q, if (byte_va != null) matmul.verify_bytes.? else op, args, n, k, byte_va != null, if (reuse) matmul.verify_reuse8 else null, fm.desc.code == abi.HIX2_FITQ_CODE_V2_PLAIN8, if (grid) matmul.verify_grid24 else null, .{ .barrier = ordered });
+                } else try self.sub(rk, multi orelse matmul.gemv_a8, .{ (n + 63) / 64, if (multi != null) 1 else tokens, 1 }, .{ 64, 1, 1 }, args);
+            } else {
+                const cfg = if (dispatch.useWide(matmul)) fitq2_projection.RowDispatch.launchWide(matmul, n) else self.fitq2_prefill_tile.launch(matmul, tokens, k, n);
+                try self.sub(rk, cfg.kernel, cfg.grid, cfg.block, abi.Hix2FitqGemmA8Args{
+                    .x_i8_va = scratch.activation.va,
+                    .x_sc_va = scratch.scales.va,
+                    .x_sum_va = scratch.sums.va,
+                    .sorted_ids_va = 0,
+                    .cta_info_va = 0,
+                    .num_ctas_va = 0,
+                    .descs_va = fm.desc_va,
+                    .out_va = out_va,
+                    .pairs = tokens,
+                    .x_src_div = 1,
+                    .out_stride = out_stride,
+                    .expert_mod = 1,
+                    .out_f32 = 0,
+                    .split_k = 0,
+                });
+            }
+        }
+        if (phase == .multiply) return;
+        if (fm.desc.rot_out > 1) {
+            const rargs = abi.Hix2FitqUnrotOutArgs{
+                .y_va = out_va,
+                .out_signs_va = fm.desc.out_signs_va,
+                .descs_va = 0,
+                .eids_va = 0,
+                .n_rows = tokens,
+                .n_cols = n,
+                .rot_out = fm.desc.rot_out,
+                .out_stride = out_stride,
+                .expert_mod = 0,
+                .is_f32 = 0,
+            };
+            try self.device.submitKernelEx(rk.q, kernels.unrot_out, .{ (n + 511) / 512, tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rargs), null, .{ .barrier = ordered });
+        }
     }
 
     fn submitMat(
@@ -5496,7 +6134,7 @@ pub const Runner = struct {
         switch (lay.experts) {
             .fitq2 => |static_bank| {
                 var bank = overlap_bank orelse if (fitq2_staged) static_bank.staged() else static_bank;
-                if (overlap_bank == null and m_tokens <= 21 and pairs <= fitq2_experts.DecodeStage.max_pairs) {
+                if (overlap_bank == null and (m_tokens <= 8 or self.fitq2_joint16 or (util.env.fitq2_preset.active == .off and m_tokens <= 21 and pairs <= fitq2_experts.DecodeStage.max_pairs)) and (m_tokens == 1 or self.fitq2_stage_min_uses != 0)) {
                     if (rk.fitq2_decode_stage) |stage| {
                         const pager = rk.w.fitq2_pager.?;
                         if (pager.idlePrefillBank()) |loan| {
@@ -5509,10 +6147,20 @@ pub const Runner = struct {
                 }
                 const forward = if (rk.fitq2_expert_forward) |*state| state else return error.MissingFitq2Kernels;
                 const dispatch: fitq2_experts.Dispatch = mode: {
-                    if (m_tokens <= 8) {
-                        const sort = rk.k.qwen4_moe_group_small_m orelse break :mode .routed;
-                        if (m_tokens < 2 or pairs > 128) break :mode .routed;
+                    if (m_tokens <= 8 or self.fitq2_joint16) {
+                        if (m_tokens < 2 or pairs > 144 or (pairs > 128 and tk != 6)) break :mode .routed;
+                        const sort = if (pairs > 128) blk: {
+                            const stage = rk.fitq2_decode_stage orelse break :mode .routed;
+                            break :blk stage.group24_kernel orelse break :mode .routed;
+                        } else rk.k.qwen4_moe_group_small_m orelse break :mode .routed;
                         const groups: fitq2_experts.VerifyGroups = .{
+                            .compact = self.fitq2_compact_groups and (m_tokens <= 4 or self.ranks.len == 4),
+                            .grid_y = fitq2_experts.VerifyGroups.gridHeight(
+                                self.fitq2_expert48 and self.fitq2_compact_groups,
+                                self.ranks.len,
+                                self.fitq2_expert48 and !self.is_metal and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030"),
+                                m_tokens,
+                            ),
                             .groups_va = rk.moe_groups_va,
                             .num_uniq_va = rk.moe_num_uniq_va,
                             .tokens = m_tokens,
@@ -6330,8 +6978,17 @@ pub const Runner = struct {
         }
 
         if (new_rows > 0) {
+            if (rkv.index_scratch_rows != 0 and (can_record_patch or !rk.use_i8_idx or
+                rkv.index_k_i8_vas[owner] == 0 or rkv.index_k_sc_vas[owner] == 0 or
+                rk.k.indexer_quant_i8 == null)) return error.InvalidArgs;
+            const idx_dst_va = rkv.index_k_vas[owner] + try indexProjectionOffset(
+                rkv.index_scratch_rows,
+                row_start,
+                new_rows,
+                rkv.owner_caps[owner],
+                idx_dim,
+            );
             const main_dst_va = main_stage_base;
-            const idx_dst_va = rkv.index_k_vas[owner] + @as(u64, row_start) * idx_dim * 2;
             try self.sub(rk, rk.k.rmsnorm, .{ new_rows, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
                 .x_va = main_dst_va,
                 .w_va = comp.norm_va,
@@ -6503,6 +7160,7 @@ pub const Runner = struct {
         q_idx_base: u64,
         out_sel_base: u64,
         cand_mask_stride: u32,
+        narrow_index: bool,
         use_i8_idx_now: bool,
         can_record_patch: bool,
         patches_out: ?*std.ArrayList(DecodePatch),
@@ -6522,14 +7180,18 @@ pub const Runner = struct {
 
         const use_radix_topk = (!self.is_metal and rk.k.indexer_topk_radix != null);
         const use_compact_cand = use_radix_topk and (use_cand != 0) and (rk.cand_idx_cap > 0);
+        if (rkv.index_scratch_rows != 0 and (!use_i8_idx_now or can_record_patch)) return error.InvalidArgs;
         const use_compact_score = use_i8_idx_now and use_compact_cand and (rk.k.indexer_score_i8_compact != null);
-        const score_stride_now: u32 = if (use_compact_score) rk.cand_idx_cap else max_c_rows;
+        // The radix selector addresses its output mask using score_stride.
+        // Keep the true causal length separate from the padded row pitch.
+        const dense_stride = if (self.fitq2_group_index and m_loc > 1) cand_mask_stride else max_c_rows;
+        const score_stride_now: u32 = if (use_compact_score) rk.cand_idx_cap else dense_stride;
         const sub_cap: u32 = if (use_compact_score)
             deriveDynamicIdxSubChunk(rk.scores_cap_floats, rk.cand_idx_cap, m_loc, 1)
         else if (can_record_patch)
             rk.idx_sub_chunk
         else
-            deriveDynamicIdxSubChunk(rk.scores_cap_floats, max_c_rows, m_loc, 64);
+            deriveDynamicIdxSubChunk(rk.scores_cap_floats, dense_stride, m_loc, 64);
 
         var idx_m0: u32 = 0;
         while (idx_m0 < m_loc) : (idx_m0 += sub_cap) {
@@ -6538,8 +7200,14 @@ pub const Runner = struct {
             const sub_q_va = q_idx_base + @as(u64, idx_m0) * idx_heads * idx_dim * 2;
             const sub_w_va = rk.w_idx_va + @as(u64, global_m0) * idx_heads * 2;
             const sub_cand_va = rk.cand_mask_va + @as(u64, global_m0) * cand_mask_stride;
-            const sub_cand_idx_va: u64 = if (rk.cand_idx_cap > 0) rk.cand_idx_va + @as(u64, global_m0) * rk.cand_idx_cap * 4 else 0;
-            const sub_cand_cnt_va: u64 = if (rk.cand_idx_cap > 0) rk.cand_cnt_va + @as(u64, global_m0) * 4 else 0;
+            const cand_row = if (self.tail_pass) |step| blk: {
+                if (li < 20 or step.prefix) break :blk global_m0;
+                if ((use_cand != 0 and !use_compact_score) or cand_mask_stride > 73728 or max_c_rows > 73728)
+                    return error.InvalidArgs;
+                break :blk try tailCandidateRow(step, rk.rank, global_m0, sub_m);
+            } else global_m0;
+            const sub_cand_idx_va: u64 = if (rk.cand_idx_cap > 0) rk.cand_idx_va + @as(u64, cand_row) * rk.cand_idx_cap * 4 else 0;
+            const sub_cand_cnt_va: u64 = if (rk.cand_idx_cap > 0) rk.cand_cnt_va + @as(u64, cand_row) * 4 else 0;
             const sub_sel_va = out_sel_base + @as(u64, idx_m0) * idx_topk * 4;
             const sub_start_pos = slice_start_pos + idx_m0;
 
@@ -6632,7 +7300,7 @@ pub const Runner = struct {
                         .out_scores_va = rk.scores_va,
                         .m_tokens = sub_m,
                         .kv_len = max_c_rows,
-                        .max_kv_stride = max_c_rows,
+                        .max_kv_stride = dense_stride,
                         .n_heads = idx_heads,
                         .head_dim = idx_dim,
                         .use_cand_mask = use_cand,
@@ -6645,7 +7313,11 @@ pub const Runner = struct {
                         rk.w.quant_mode == .fitq2 and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030") and
                         sub_m == m_loc and max_c_rows >= 16384 and
                         useNarrowIndex(self.ranks.len, sub_m, idx_heads, idx_dim, idx_topk, use_cand != 0, can_record_patch);
-                    if (narrow) {
+                    if (narrow_index) {
+                        if (can_record_patch or use_cand != 0 or dense_stride != max_c_rows or sub_m != m_loc or idx_heads != 32 or idx_dim != 128) return error.InvalidArgs;
+                        const kernel = rk.k.indexer_score_i8_narrow orelse return error.InvalidArgs;
+                        try self.sub(rk, kernel, .{ (max_c_rows + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, idx_i8_args);
+                    } else if (narrow and dense_stride == max_c_rows and util.env.fitq2_preset.active == .off) {
                         try self.sub(rk, rk.k.indexer_score_i8_narrow.?, .{ (max_c_rows + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, idx_i8_args);
                     } else if (rk.k.indexer_score_i8_bm64 != null) {
                         try self.sub(rk, rk.k.indexer_score_i8_bm64.?, .{ (max_c_rows + 127) / 128, (sub_m + 63) / 64, 1 }, .{ 256, 1, 1 }, idx_i8_args);
@@ -6817,6 +7489,216 @@ pub const Runner = struct {
             .q_m = p_m,
             .q_pos_start = ov_start,
         });
+    }
+
+    // Reuse the allocated split-K workspace. A row consumes split_k
+    // consecutive partials per head. Score and reduce exactly as for C1.
+    const JointMlaRange = struct {
+        used: u64 = 0,
+
+        fn take(self: *@This(), capacity: u64, width: u32, split: u32) ?u64 {
+            if (width < 2 or width > 6 or split <= 1) return null;
+            const need = @as(u64, width) * split;
+            if (need > capacity -| self.used) return null;
+            const first = self.used;
+            self.used += need;
+            return first;
+        }
+    };
+
+    test "deepseek41 FITQ2 joint MLA partial offsets and exact capacity" {
+        var range: JointMlaRange = .{};
+        for ([_]u32{ 2, 3, 4, 6 }, 0..) |width, i| {
+            const split = selectMlaSplitK(72, 16, width, 512, 36);
+            try std.testing.expectEqual(@as(u64, i * 72), range.take(288, width, split).?);
+        }
+        try std.testing.expect(range.take(288, 2, 2) == null);
+        try std.testing.expectEqual(@as(u64, 288), range.used);
+        for ([_]u32{ 0, 1, 7, 24 }) |width| try std.testing.expect(range.take(4096, width, 2) == null);
+        try std.testing.expect(range.take(4096, 2, 1) == null);
+    }
+
+    fn issueMla(self: *Runner, rk: *RankState, kernel: hal.KernelDesc, grid: [3]u32, threads: u32, args: anytype, ordered: bool) !void {
+        try self.device.submitKernelEx(rk.q, kernel, grid, .{ threads, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .barrier = ordered, .flush_doorbell = false });
+    }
+
+    fn mlaSnapshot(self: *Runner, rk: *RankState, ri: usize, bs: []const BatchSlotRef, wins: []const abi.Hix2Ds41KvWindowStoreArgs, mem: []u8, output_len: usize, restore: bool) !void {
+        const out = rk.scratch_arena.buf;
+        if (rk.o_va < out.va or rk.o_va - out.va + output_len > out.size) return error.InvalidArgs;
+        const offset = rk.o_va - out.va;
+        if (restore) try self.device.copyH2D(out, offset, mem[0..output_len]) else try self.device.copyD2H(mem[0..output_len], out, offset);
+        var cursor = output_len;
+        var i: usize = 0;
+        for (bs) |ref| {
+            if (ref.verify_rows == 0) continue;
+            const w = wins[i];
+            const buf = ref.kv.ranks[ri].arena.buf;
+            const size = @as(usize, w.window_cap) * w.hidden * 2;
+            if (w.window_va < buf.va or w.window_va - buf.va + size > buf.size or cursor + size > mem.len) return error.InvalidArgs;
+            const slice = mem[cursor..][0..size];
+            const start = w.window_va - buf.va;
+            if (restore) try self.device.copyH2D(buf, start, slice) else try self.device.copyD2H(slice, buf, start);
+            cursor += size;
+            i += 1;
+        }
+        if (i != wins.len or cursor != mem.len) return error.InvalidArgs;
+    }
+
+    fn tryJointMla(self: *Runner, rk: *RankState, ri: usize, li: usize, bs: []const BatchSlotRef) !bool {
+        if (!self.fitq2_joint_mla or self.ranks.len != 4 or rk.w.quant_mode != .fitq2 or
+            self.is_metal or self.device.gfxTarget(rk.dev_idx) != hal.parseGfxTarget("gfx1030") or
+            bs.len < 4 or bs.len > 24 or bs[0].verify_rows < 2) return false;
+        const i8_main = bs[0].kv.ranks[ri].main_kv_is_i8;
+        if (i8_main and (rk.k.kv_quant_i8_g32 == null or rk.k.sparse_mla_mqa8_splitk_i8 == null))
+            return error.MissingFitq2Kernels;
+        const mqa_k = if (i8_main) rk.k.sparse_mla_mqa8_splitk_i8.? else rk.k.sparse_mla_mqa8_splitk orelse return false;
+        const reduce = rk.k.sparse_mla_splitk_reduce orelse return false;
+        const mc = &self.ranks[0].w.mc;
+        const head_dim = mc.head_dim;
+        const idx_topk = mc.indexer_budget;
+        const n_heads_loc = rk.w.tp_plan.n_heads_local;
+        if (head_dim != 512 or n_heads_loc != 16 or idx_topk != 512) return false;
+        const mla_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+        const lay = &rk.w.layers[li];
+        const ratio = lay.compress_ratio;
+        const compressed: u32 = if (ratio != 0) 1 else 0;
+        const rope_theta: f32 = if (ratio != 0) mc.compress_rope_theta else mc.rope_theta;
+        const orig_pos: u32 = if (ratio != 0) mc.rope_compress_orig_max_pos else 0;
+        const kv_owner_opt = lay.kv_source_slot;
+        const capacity = @as(u64, rk.mla_max_split_k) * @max(@as(usize, 8), mtp_mod.MAX_DRAFT_BLOCK + 1);
+        var range: JointMlaRange = .{};
+        var args: [4]abi.Hix2Ds41SparseMlaMqaArgs = undefined;
+        var wins: [4]abi.Hix2Ds41KvWindowStoreArgs = undefined;
+        var ropes: [4]abi.Hix2Ds41RopeArgs = undefined;
+        var count: usize = 0;
+        var offset_row: usize = 0;
+        // validateJointBatch already guarantees contiguous rows, distinct KV
+        // states and slot bounds. Do not enqueue anything until all slots fit.
+        for (bs, 0..) |ref, si| {
+            if (ref.verify_rows == 0) continue;
+            if (count == args.len or si != offset_row) return false;
+            const slot_m = ref.verify_rows;
+            const slot_pos = ref.start_pos;
+            const slot_kv = ref.kv;
+            const rkv = &slot_kv.ranks[ri];
+            if (rkv.kv_stream != null or rkv.main_kv_is_i8 != i8_main or slot_m > slot_kv.window_cap) return false;
+            const eff_split_k = selectMlaSplitK(rk.live_cus, n_heads_loc, slot_m, idx_topk, rk.mla_max_split_k);
+            const offset = (range.take(capacity, slot_m, eff_split_k) orelse return false) * n_heads_loc;
+            const slot_q_va = rk.q_va + si * n_heads_loc * head_dim * 2;
+            const slot_kv_va = rk.kv_va + si * head_dim * 2;
+            const slot_o_va = rk.o_va + si * n_heads_loc * head_dim * 2;
+            const win_layer_va = rkv.window_va + li * slot_kv.window_cap * head_dim * 2;
+            const sel_base_va: u64 = if (lay.index_source_slot) |io_slot| rk.selected_slots[io_slot] + si * idx_topk * 4 else 0;
+            args[count] = abi.Hix2Ds41SparseMlaMqaArgs{
+                .q_va = slot_q_va,
+                .window_va = win_layer_va,
+                .recent_kv_va = slot_kv_va,
+                .main_kv_va = if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0,
+                .selected_va = sel_base_va,
+                .sink_va = lay.attn_sink_va,
+                .out_va = slot_o_va,
+                .partial_o_va = rk.mla_part_o_va + offset * head_dim * 4,
+                .partial_lse_va = rk.mla_part_lse_va + offset * 8,
+                .m_tokens = slot_m,
+                .start_pos = slot_pos,
+                .n_heads = n_heads_loc,
+                .head_dim = head_dim,
+                .window_cap = slot_kv.window_cap,
+                .ratio = ratio,
+                .selected_k = idx_topk,
+                .selected_stride = idx_topk,
+                .prefill_kv_len = slot_m,
+                .split_k = eff_split_k,
+                .scale = mla_scale,
+                .pad0 = if (i8_main) abi.HIX2_DS41_MLA_FLAG_MAIN_KV_I8 else 0,
+            };
+            wins[count] = abi.Hix2Ds41KvWindowStoreArgs{
+                .kv_va = slot_kv_va,
+                .window_va = win_layer_va,
+                .m_tokens = slot_m,
+                .start_pos = slot_pos,
+                .hidden = head_dim,
+                .window_cap = slot_kv.window_cap,
+            };
+            ropes[count] = abi.Hix2Ds41RopeArgs{
+                .x_va = slot_o_va,
+                .m_tokens = slot_m,
+                .n_heads = n_heads_loc,
+                .head_dim = head_dim,
+                .rope_dim = mc.qk_rope_head_dim,
+                .start_pos = slot_pos,
+                .pos_stride = 1,
+                .inverse = 1,
+                .compressed = compressed,
+                .orig_max_pos = orig_pos,
+                .theta = rope_theta,
+                .factor = mc.rope_compress_factor,
+                .beta_fast = mc.rope_compress_beta_fast,
+                .beta_slow = mc.rope_compress_beta_slow,
+                .pad0 = 0,
+            };
+            offset_row += slot_m;
+            count += 1;
+        }
+        if (count < 2 or offset_row != bs.len) return false;
+        // Check the first 40 layers per concurrency and rank when requested.
+        // Compare the original attention, window stores and inverse RoPE
+        // against the new schedule using exactly the same inputs.
+        const check = self.joint_mla_check and self.joint_mla_checked[count - 2][ri] < 40;
+        const output_len = bs.len * n_heads_loc * head_dim * 2;
+        var total = output_len;
+        for (wins[0..count]) |w| total += @as(usize, w.window_cap) * head_dim * 2;
+        const storage = if (check) try self.allocator.alloc(u8, total * 2) else null;
+        defer if (storage) |mem| self.allocator.free(mem);
+        if (storage) |mem| {
+            // Complete outstanding all-rank gathers before any rank-local waits.
+            if (ri == 0) try self.syncAll() else try self.syncRank(rk);
+            const baseline = mem[0..total];
+            const temp = mem[total..];
+            try self.mlaSnapshot(rk, ri, bs, wins[0..count], temp, output_len, false);
+            var no_graph: ?aql_graph.AqlGraph = null;
+            var which: usize = 0;
+            for (bs, 0..) |ref, si| {
+                if (ref.verify_rows == 0) continue;
+                const a = args[which];
+                try self.submitSparseMlaSlot(rk, ref.kv, ri, li, ref.verify_rows, ref.start_pos, a.q_va, a.recent_kv_va, a.out_va, si * idx_topk * 4, null, null, &no_graph);
+                which += 1;
+            }
+            try self.syncRank(rk);
+            try self.mlaSnapshot(rk, ri, bs, wins[0..count], baseline, output_len, false);
+            // Restore the windows and complement the reference bytes so
+            // a missing store cannot pass by reusing the reference output.
+            for (temp[0..output_len], baseline[0..output_len]) |*dst, b| dst.* = ~b;
+            try self.mlaSnapshot(rk, ri, bs, wins[0..count], temp, output_len, true);
+        }
+        // First packet of each phase waits for the entire preceding phase.
+        // Within each phase the four slots have disjoint write ranges.
+        for (args[0..count], 0..) |a, i| try self.issueMla(rk, mqa_k, .{ (n_heads_loc + 7) / 8, a.m_tokens, a.split_k }, 256, a, i == 0);
+        for (args[0..count], 0..) |a, i| try self.issueMla(rk, reduce, .{ n_heads_loc, a.m_tokens, 1 }, 256, a, i == 0);
+        for (wins[0..count]) |w| try self.issueMla(rk, rk.k.kv_window_store, .{ w.m_tokens, (head_dim + 255) / 256, 1 }, 256, w, false);
+        for (ropes[0..count], 0..) |r, i| try self.issueMla(rk, rk.k.rope_partial, .{ n_heads_loc, r.m_tokens, 1 }, 32, r, i == 0);
+        if (storage) |mem| {
+            try self.syncRank(rk);
+            try self.mlaSnapshot(rk, ri, bs, wins[0..count], mem[total..], output_len, false);
+            if (!std.mem.eql(u8, mem[0..total], mem[total..])) {
+                std.debug.print("[fitq2-joint-mla-mismatch] rank={d} layer={d} rows={d}\n", .{ ri, li, bs.len });
+                return error.InvalidArgs;
+            }
+            self.joint_mla_checked[count - 2][ri] += 1;
+            std.debug.print("[fitq2-joint-mla-exact] rank={d} layer={d} slots={d} rows={d} outputs={d} windows={d}\n", .{ ri, li, count, bs.len, output_len, total - output_len });
+        }
+        self.joint_mla_calls +%= 1;
+        if (ri == 0 and !self.joint_mla_logged) {
+            std.debug.print("[fitq2-joint-mla] slots={d} rows={d} partials={d}/{d}\n", .{ count, bs.len, range.used, capacity });
+            self.joint_mla_logged = true;
+        }
+        return true;
+    }
+
+    fn lastWindow(cap: u32, dim: u32, pos: u32, rows: u32, src: u64, dst: u64) abi.Hix2Ds41KvWindowStoreArgs {
+        const n = @min(rows, cap);
+        const skip = rows - n;
+        return .{ .kv_va = src + @as(u64, skip) * dim * 2, .window_va = dst, .m_tokens = n, .start_pos = pos + skip, .hidden = dim, .window_cap = cap };
     }
 
     fn submitSparseMlaSlot(
@@ -7328,17 +8210,9 @@ pub const Runner = struct {
             );
         }
 
-        const win_rows = @min(slot_m, slot_kv.window_cap);
-        const win_skip = slot_m - win_rows;
         if (!did_ring_win_store) {
-            try self.sub(rk, rk.k.kv_window_store, .{ win_rows, (head_dim + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41KvWindowStoreArgs{
-                .kv_va = slot_kv_va + @as(u64, win_skip) * head_dim * 2,
-                .window_va = win_layer_va,
-                .m_tokens = win_rows,
-                .start_pos = slot_pos + win_skip,
-                .hidden = head_dim,
-                .window_cap = slot_kv.window_cap,
-            });
+            const store = lastWindow(slot_kv.window_cap, head_dim, slot_pos, slot_m, slot_kv_va, win_layer_va);
+            try self.sub(rk, rk.k.kv_window_store, .{ store.m_tokens, (head_dim + 255) / 256, 1 }, .{ 256, 1, 1 }, store);
             if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .win_store_pos });
         }
 
@@ -7459,6 +8333,39 @@ pub const Runner = struct {
         }
         ctx.active = ctx.glp_active or ctx.act_prog_active;
         return ctx;
+    }
+
+    // The gfx1030 kernel loops over eight-row chunks with pad0=1.
+    // Restrict this to the joint, sharded FITQ2 path. Keep the existing
+    // small-batch policy independent of the opt-in experiment.
+    fn markPhase(self: *Runner, slot: usize, bucket: u8, all_ranks: bool) !void {
+        try self.device.submitBarrierEx(self.ranks[0].q, &.{}, &self.prof_ts_sigs[slot], .{ .flush_doorbell = false });
+        if (all_ranks) {
+            for (1..self.ranks.len) |ri| {
+                const sig = &self.prof_other_rank_sigs[(ri - 1) * self.prof_ts_sigs.len + slot];
+                try self.device.submitBarrierEx(self.ranks[ri].q, &.{}, sig, .{ .flush_doorbell = false });
+            }
+        }
+        self.prof_ts_buckets[slot] = bucket;
+    }
+
+    fn wideHead(enabled: bool, tp: usize, sharded: bool, joint: bool, rows: u32) bool {
+        return enabled and tp == 4 and sharded and joint and rows > 8 and rows <= 24;
+    }
+
+    test "deepseek41 FITQ2 head groups stop at the TP4 joint boundary" {
+        for (0..27) |r| {
+            const m: u32 = @intCast(r);
+            try std.testing.expectEqual(m > 8 and m <= 24, wideHead(true, 4, true, true, m));
+            for ([_]usize{ 1, 2, 8 }) |tp| try std.testing.expect(!wideHead(true, tp, true, true, m));
+            try std.testing.expect(!wideHead(false, 4, true, true, m));
+            try std.testing.expect(!wideHead(true, 4, false, true, m));
+            try std.testing.expect(!wideHead(true, 4, true, false, m));
+        }
+    }
+
+    pub fn sampleDecode(self: *const Runner, token_count: usize, start_pos: u32) bool {
+        return token_count > 0 and token_count <= 8 and self.prof_decode_remaining > 0 and start_pos >= self.prof_decode_from;
     }
 
     fn prepareSteerSlices(self: *Runner, tok_alphas: []const f32) !SteerStepCtx {
@@ -7625,27 +8532,482 @@ pub const Runner = struct {
         phase_b,
     };
 
+    // A single lane runs at a time on the compute queues. Keep the active
+    // expert bank until the last lane has submitted the layer's GEMMs.
+    const TailPass = struct { layer: usize, lane: usize, last: bool, rows: u32, prefix: bool = false, kv_only: bool = false };
+    pub const TailInput = struct {
+        kv: *KvState,
+        ngram: *engram_mod.NgramHashState,
+        tokens: []const u32,
+        pos: u32,
+        greedy: u32 = 0,
+    };
+    const TailStore = struct {
+        res: u64,
+        prev: u64,
+        selected: [16]u64,
+
+        fn snapshot(rk: *const RankState) TailStore {
+            return .{ .res = rk.res_va, .prev = rk.prev_gates_va, .selected = rk.selected_slots };
+        }
+        fn bind(store: TailStore, rk: *RankState) void {
+            rk.res_va = store.res;
+            rk.prev_gates_va = store.prev;
+            rk.selected_slots = store.selected;
+        }
+        fn bytes(rows: usize) usize {
+            return rows * 5120 * 4 * 4 + computeSelAllocRows(rows, 4) * (mhc_gates_cols * 4 + 512 * 4) + 3 * 256;
+        }
+        fn allocate(a: *VramArena, rows: usize) !TailStore {
+            const pad = computeSelAllocRows(rows, 4);
+            return .{
+                .res = (try a.alloc(rows * 5120 * 4 * 4, 256)).va,
+                .prev = (try a.alloc(pad * mhc_gates_cols * 4, 256)).va,
+                // Each new index source supersedes the previous selection.
+                // Only allow a monotonic chain of owners, checked below.
+                .selected = @splat((try a.alloc(pad * 512 * 4, 256)).va),
+            };
+        }
+    };
+
+    // Every rank owns at most 1024 query rows. Keep the layer 20
+    // partition when tapering later queries and give each lane its own
+    // quarter of the compact candidate-list allocation.
+    fn tailCandidateRow(part: TailPass, rank: usize, first: u32, n: u32) !u32 {
+        const shard = computeIdxTokenShard(part.rows, 4, rank);
+        if (part.lane >= 4 or rank >= 4 or shard.m_loc > 1024 or first < shard.m_start or
+            first + n > shard.m_start + shard.m_loc) return error.InvalidArgs;
+        return @as(u32, @intCast(part.lane)) * 1024 + first - shard.m_start;
+    }
+
+    fn tailBudget(inputs: []const TailInput, max_seq_len: usize) ?usize {
+        if (inputs.len < 2 or inputs.len > 4) return null;
+        var bytes: usize = 0;
+        for (inputs, 0..) |item, lane| {
+            const rows = item.tokens.len;
+            if (rows < 2688 or rows > 4096 or item.pos == 0 or
+                @as(usize, item.pos) + rows > @min(max_seq_len, 73728) or
+                @as(usize, item.pos) + rows < 4096) return null;
+            for (inputs[0..lane]) |prev| {
+                if (prev.kv == item.kv or prev.ngram == item.ngram) return null;
+            }
+            if (lane > (if (max_seq_len == 262144) @as(usize, 2) else 0)) bytes += TailStore.bytes(rows);
+        }
+        const cap: usize = if (max_seq_len == 73728) 1024 else if (max_seq_len == 262144) 336 else return null;
+        return if (bytes <= cap * 1024 * 1024) bytes else null;
+    }
+
+    // Keep exactly the 256 DSpark seed rows used by the tapered path.
+    // Rank tap buffers already have capacity for the 4096-row prefill.
+    pub fn forwardSharedTails(self: *Runner, inputs: []TailInput) !bool {
+        const bytes = tailBudget(inputs, self.rcfg.max_seq_len) orelse return false;
+        if (self.ranks.len != 4 or self.is_metal or self.tp_group == null or self.rcfg.max_chunk != 4096 or
+            self.prof_phases or self.prof_prefill or self.tail_pass != null or !self.fitq2_taper) return false;
+        const mc = &self.ranks[0].w.mc;
+        if (mc.num_hidden_layers != 40 or mc.hidden_size != 5120 or mc.hc_count != 4 or
+            mc.sliding_window_size != 128 or mc.indexer_budget != 512 or mc.candidate_source_layer_id != 20 or
+            mc.indexer_head_dim != 128 or mc.indexer_n_heads != 32 or mc.dspark_target_layer_ids_len != 3 or
+            mc.dspark_target_layer_ids[0] != 37 or mc.dspark_target_layer_ids[1] != 38 or mc.dspark_target_layer_ids[2] != 39) return false;
+        for (self.ranks, 0..) |*rk, ri| {
+            if (rk.rank != ri or self.device.gfxTarget(rk.dev_idx) != hal.parseGfxTarget("gfx1030") or
+                rk.w.quant_mode != .fitq2 or rk.w.fitq2_pager == null or !rk.w.fitq2_pager.?.canUsePrefillDualStage() or
+                rk.cand_idx_cap != 16384 or !rk.use_i8_idx or rk.k.indexer_score_i8_compact == null or
+                rk.k.indexer_topk_radix == null or rk.idx_sel_shard_va == 0 or self.rank_dspark_taps_va[ri] == 0) return false;
+            var owner: ?usize = null;
+            for (rk.w.layers, 0..) |lay, li| {
+                if (li >= 15 and lay.engram != null) return false;
+                if (lay.is_index_source) owner = lay.index_source_slot;
+                if (lay.index_source_slot) |idx| {
+                    if (owner == null or owner.? != idx) return false;
+                }
+                // The dense mask is scratch. Persistent compact candidates
+                // and their counts are separate for each sequence.
+                if (li > 20 and lay.is_index_source) {
+                    const k = lay.kv_source_slot orelse return false;
+                    for (inputs) |item| if (item.kv.ranks[ri].index_k_i8_vas[k] == 0) return false;
+                }
+            }
+        }
+        // At 262K capacity we have a 1024 MiB dense candidate mask.
+        // The 73,728-position guard limits writes to its first 288 MiB.
+        // Reserve 320 MiB, then borrow the remainder for lanes one and two.
+        const borrow = self.rcfg.max_seq_len == 262144;
+        if (borrow and maxCompressedLen(mc, self.rcfg.max_seq_len) < 262144) return false;
+        var stores: [4][4]TailStore = undefined;
+        var arena: [4]VramArena = undefined;
+        var allocated: usize = 0;
+        defer for (arena[0..allocated]) |*a| a.deinit(self.device);
+        for (self.ranks, 0..) |*rk, ri| {
+            stores[0][ri] = TailStore.snapshot(rk);
+            if (bytes > 0) {
+                arena[ri] = VramArena.init(self.device, rk.dev_idx, bytes, .device_cached) catch return false;
+                allocated += 1;
+            }
+            var spare = rk.scratch_arena;
+            if (borrow) {
+                spare.buf.va = rk.cand_mask_va + 320 * 1024 * 1024;
+                spare.buf.size = 704 * 1024 * 1024;
+                spare.offset = 0;
+            }
+            for (inputs[1..], 1..) |item, lane| {
+                const pool = if (borrow and lane <= 2) &spare else &arena[ri];
+                stores[lane][ri] = try TailStore.allocate(pool, item.tokens.len);
+            }
+        }
+        defer {
+            self.tail_pass = null;
+            for (self.ranks, 0..) |*rk, ri| stores[0][ri].bind(rk);
+        }
+        errdefer {
+            self.syncAll() catch {};
+            for (self.ranks) |*rk| rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q) catch {};
+        }
+        // The last Engram table is on layer 14. Process it before sharing
+        // the remaining 25 stages, preserving the per-request ngram state.
+        for (inputs, 0..) |item, lane| {
+            for (self.ranks, 0..) |*rk, ri| stores[lane][ri].bind(rk);
+            _ = try self.forwardPrefixOrStep(item.kv, item.tokens, item.pos, item.ngram, false, null, null, false, 15);
+        }
+        for (self.ranks) |*rk| try rk.w.fitq2_pager.?.beginPrefillColdStage(15);
+        for (15..40) |li| {
+            if (li < 39) for (self.ranks) |*rk| {
+                try rk.w.fitq2_pager.?.beginPrefillColdStage(li + 1);
+            };
+            for (inputs, 0..) |*item, lane| {
+                for (self.ranks, 0..) |*rk, ri| stores[lane][ri].bind(rk);
+                self.tail_pass = .{ .layer = li, .lane = lane, .rows = @intCast(item.tokens.len), .last = lane + 1 == inputs.len };
+                try self.runForwardImpl(item.kv, item.tokens, item.pos, null, true, false, false, 0, null, false, null, null, true, false, null, .{}, false);
+                if (li == 39) {
+                    try self.syncAll();
+                    const rk0 = &self.ranks[0];
+                    try rk0.scratch_arena.copyOut(self.device, std.mem.asBytes(&item.greedy), .{
+                        .va = rk0.next_tok_s.va,
+                        .offset = rk0.next_tok_s.offset,
+                        .size = 4,
+                    });
+                }
+            }
+        }
+        for (self.ranks) |*rk| try rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q);
+        std.debug.print("[fitq2-shared-tail] requests={d} layers=25 extra_bytes={d}\n", .{ inputs.len, bytes });
+        return true;
+    }
+
+    const PairSchedule = struct {
+        overlap: bool,
+        trace: bool,
+        joins: [2]i64 = @splat(0),
+        syncs: [3]i64 = @splat(0),
+        ready: [2]i64 = @splat(0),
+
+        fn elapsed(r: *Runner, start: std.Io.Timestamp) i64 {
+            return @intCast(@divTrunc(start.durationTo(std.Io.Timestamp.now(r.io, .awake)).nanoseconds, 1000));
+        }
+
+        // Bracket layer submissions without waiting on any marker. The
+        // ordinary final synchronization dominates all these packets.
+        fn emit(p: *const PairSchedule, r: *Runner) void {
+            std.debug.print("[fitq2-pair-host] overlap={} joins={d},{d} syncs={d},{d},{d} ready={d},{d}\n", .{
+                p.overlap, p.joins[0], p.joins[1], p.syncs[0], p.syncs[1], p.syncs[2], p.ready[0], p.ready[1],
+            });
+            for (0..4) |ri| {
+                var times: [45]u64 = undefined;
+                for (&times, 0..) |*ts, i| {
+                    const sig = if (ri == 0) &r.prof_ts_sigs[i] else &r.prof_other_rank_sigs[(ri - 1) * r.prof_ts_sigs.len + i];
+                    ts.* = r.device.readSignalTs(sig).end_ts;
+                }
+                std.debug.print("[fitq2-pair-gpu] rank={d} hz={d} ticks={any}\n", .{ ri, r.prof_sys_freq, times });
+            }
+        }
+    };
+
+    // Process layer zero separately to keep embedding uploads and each
+    // sequence's Engram state intact. Stages 1..20 reuse both weight banks
+    // across two independent requests. No later layers use these rows.
+    pub fn pairedPrefixes(self: *Runner, items: [2]TailInput, overlap: bool, trace: bool) !bool {
+        if (self.ranks.len != 4 or self.is_metal or self.rcfg.allow_no_engram or
+            self.rcfg.max_seq_len != 262144 or self.rcfg.max_chunk != 4096 or
+            self.prof_phases or self.prof_prefill or self.tail_pass != null or self.fitq2_taper or
+            self.tp_group == null or self.prefetch_eng.active or self.ranks[0].w.engram == null or
+            self.ranks[0].w.has_offloaded_moe or items[0].kv == items[1].kv or items[0].ngram == items[1].ngram)
+            return false;
+        for (items) |item| {
+            if (item.tokens.len != 4096 or item.pos == 0 or item.pos > 73728 - 4096) return false;
+        }
+        const mc = &self.ranks[0].w.mc;
+        if (mc.num_hidden_layers != 40 or mc.hidden_size != 5120 or mc.hc_count != 4 or
+            mc.indexer_budget != 512 or mc.candidate_source_layer_id != 20 or
+            maxCompressedLen(mc, self.rcfg.max_seq_len) < 262144) return false;
+        var stores: [2][4]TailStore = undefined;
+        for (self.ranks, 0..) |*rk, ri| {
+            if (rk.rank != ri or self.device.gfxTarget(rk.dev_idx) != hal.parseGfxTarget("gfx1030") or
+                rk.w.quant_mode != .fitq2 or rk.engram_arena == null or rk.w.fitq2_pager == null or
+                !rk.w.fitq2_pager.?.canUsePrefillDualStage()) return false;
+            var owner: ?usize = null;
+            for (rk.w.layers[0..21]) |lay| {
+                if (lay.is_index_source) owner = lay.index_source_slot;
+                if (lay.index_source_slot) |idx| if (owner != idx) return false;
+            }
+            stores[0][ri] = TailStore.snapshot(rk);
+            // No dense candidate mask consumer precedes or includes layer
+            // 20. Retain the same 320 MiB margin as the shared suffix.
+            var spare = rk.scratch_arena;
+            spare.buf.va = rk.cand_mask_va + 320 * 1024 * 1024;
+            spare.buf.size = 704 * 1024 * 1024;
+            spare.offset = 0;
+            stores[1][ri] = try TailStore.allocate(&spare, 4096);
+        }
+        defer {
+            self.tail_pass = null;
+            for (self.ranks, 0..) |*rk, ri| stores[0][ri].bind(rk);
+        }
+        errdefer {
+            self.cancelPrefetchEngram();
+            self.syncAll() catch {};
+            for (self.ranks) |*rk| rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q) catch {};
+        }
+        if (trace and (self.prof_ts_sigs.len < 45 or self.prof_ts_buckets.len < 45 or
+            self.prof_other_rank_sigs.len < 3 * self.prof_ts_sigs.len)) return error.InvalidTraceConfig;
+        var schedule = PairSchedule{ .overlap = overlap, .trace = trace };
+        self.pair_schedule = &schedule;
+        defer self.pair_schedule = null;
+        if (overlap) {
+            self.engram_async_slots[1].waitIdle();
+            self.engram_async_slots[1].predecessor = &self.engram_async_slots[0];
+        }
+        defer if (overlap) {
+            // Also runs on a submission error. Neither buffer can be
+            // reused while the second worker still observes the first.
+            self.engram_async_slots[0].join();
+            self.engram_async_slots[1].join();
+            self.engram_async_slots[1].predecessor = null;
+        };
+        if (trace) try self.markPhase(0, 0, true);
+        for (items, 0..) |item, lane| {
+            for (self.ranks, 0..) |*rk, ri| stores[lane][ri].bind(rk);
+            try self.startPrefetchEngram(item.kv, .{
+                .tokens = item.tokens,
+                .start_pos = item.pos,
+                .ngram_opt = item.ngram,
+                .slot_window = null,
+            }, @intCast(lane));
+            if (!self.prefetch_eng.matches(item.kv.window_va, item.pos, item.tokens)) return error.InvalidPrefixPair;
+            _ = try self.forwardPrefixOrStep(item.kv, item.tokens, item.pos, item.ngram, false, null, null, false, 1);
+            if (trace) try self.markPhase(1 + lane, 0, true);
+        }
+        for (self.ranks) |*rk| try rk.w.fitq2_pager.?.beginPrefillColdStage(1);
+        const kv_only = self.canEndAtKeys(items[0].kv) and self.canEndAtKeys(items[1].kv);
+        for (1..21) |li| {
+            if (li < 20 and !(kv_only and li == 19)) for (self.ranks) |*rk| try rk.w.fitq2_pager.?.beginPrefillColdStage(li + 1);
+            for (items, 0..) |item, lane| {
+                for (self.ranks, 0..) |*rk, ri| stores[lane][ri].bind(rk);
+                self.tail_pass = .{ .layer = li, .lane = lane, .last = lane == 1, .rows = 4096, .prefix = true, .kv_only = kv_only };
+                try self.runForwardImpl(item.kv, item.tokens, item.pos, null, false, false, false, @intCast(lane), &self.engram_async_slots[lane], false, null, 21, true, false, null, .{}, false);
+                if (trace) try self.markPhase(1 + li * 2 + lane, 0, true);
+            }
+        }
+        const sync_begin = if (trace) std.Io.Timestamp.now(self.io, .awake) else undefined;
+        try self.syncAll();
+        if (trace) schedule.syncs[2] = PairSchedule.elapsed(self, sync_begin);
+        for (self.ranks) |*rk| try rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q);
+        if (trace) schedule.emit(self);
+        if (overlap) std.debug.print("[fitq2-pair-overlap] rows=8192\n", .{});
+        std.debug.print("[fitq2-prefix-pair] pos0={d} pos1={d} rows=4096 layers=20\n", .{ items[0].pos, items[1].pos });
+        return true;
+    }
+
+    // Suspend before layer 20 creates the sparse candidate set. The last
+    // Engram is in the first half and all DSpark taps are in the second.
+    // Decode between halves may reuse every ordinary per-rank scratch buffer.
+    pub const MixedTail = struct {
+        pos: u32,
+        rows: u32,
+        window: u64,
+        arenas: [4]VramArena = undefined,
+        stores: [4]TailStore = undefined,
+        count: usize = 0,
+
+        pub fn release(state: *MixedTail, device: hal.DeviceHAL) void {
+            for (state.arenas[0..state.count]) |*arena| arena.deinit(device);
+            state.count = 0;
+        }
+
+        fn swap(state: *MixedTail, ranks: []RankState) void {
+            for (ranks, 0..) |*rk, ri| {
+                const old = TailStore.snapshot(rk);
+                state.stores[ri].bind(rk);
+                state.stores[ri] = old;
+            }
+        }
+
+        fn matches(state: *const MixedTail, pos: u32, rows: usize, window: u64) bool {
+            return state.count == 4 and state.pos == pos and state.rows == rows and state.window == window;
+        }
+    };
+
+    pub fn suspendMixed(self: *Runner, item: TailInput) !?MixedTail {
+        if (self.ranks.len != 4 or self.is_metal or self.tp_group == null or self.rcfg.max_chunk != 4096 or
+            self.rcfg.max_seq_len != 262144 or self.prof_phases or self.prof_prefill or self.tail_pass != null or
+            self.fitq2_taper or item.tokens.len != 896 or item.pos == 0 or
+            @as(usize, item.pos) + item.tokens.len > self.rcfg.max_seq_len) return null;
+        const mc = &self.ranks[0].w.mc;
+        if (mc.num_hidden_layers != 40 or mc.hidden_size != 5120 or mc.hc_count != 4 or
+            mc.sliding_window_size != 128 or mc.indexer_budget != 512 or mc.candidate_source_layer_id != 20 or
+            mc.dspark_target_layer_ids_len != 3 or mc.dspark_target_layer_ids[0] != 37 or
+            mc.dspark_target_layer_ids[1] != 38 or mc.dspark_target_layer_ids[2] != 39) return null;
+        for (self.ranks, 0..) |*rk, ri| {
+            if (rk.rank != ri or self.device.gfxTarget(rk.dev_idx) != hal.parseGfxTarget("gfx1030") or
+                rk.w.quant_mode != .fitq2 or rk.w.fitq2_pager == null or !rk.w.fitq2_pager.?.canUsePrefillDualStage() or
+                self.rank_dspark_taps_va[ri] == 0) return null;
+            var owner: ?usize = null;
+            for (rk.w.layers, 0..) |lay, li| {
+                if (li >= 20 and lay.engram != null) return null;
+                if (lay.is_index_source) owner = lay.index_source_slot;
+                if (lay.index_source_slot) |idx| if (owner != idx) return null;
+            }
+        }
+        var state: MixedTail = .{ .rows = @intCast(item.tokens.len), .pos = item.pos, .window = item.kv.window_va };
+        var transfer = false;
+        defer if (!transfer) state.release(self.device);
+        for (self.ranks, 0..) |*rk, ri| {
+            state.arenas[ri] = VramArena.init(self.device, rk.dev_idx, TailStore.bytes(state.rows), .device_cached) catch return null;
+            state.count += 1;
+            state.stores[ri] = try TailStore.allocate(&state.arenas[ri], state.rows);
+        }
+        state.swap(self.ranks);
+        {
+            defer state.swap(self.ranks);
+            // No clearing of late KV windows. This is a partial forward of
+            // the same chunk. Engram and token history advance just once.
+            _ = try self.forwardPrefixOrStep(item.kv, item.tokens, item.pos, item.ngram, false, null, null, false, 20);
+        }
+        transfer = true;
+        return state;
+    }
+
+    pub fn resumeMixed(self: *Runner, saved: *MixedTail, item: TailInput) !u32 {
+        if (!saved.matches(item.pos, item.tokens.len, item.kv.window_va) or
+            self.ranks.len != 4 or self.tail_pass != null or self.fitq2_taper) return error.InvalidMixedTail;
+        saved.swap(self.ranks);
+        defer saved.swap(self.ranks);
+        errdefer {
+            self.syncAll() catch {};
+            for (self.ranks) |*rk| rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q) catch {};
+        }
+        try self.runForwardImpl(item.kv, item.tokens, item.pos, null, true, false, false, 0, null, false, null, null, true, true, null, .{}, false);
+        try self.syncAll();
+        for (self.ranks) |*rk| try rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q);
+        const rk0 = &self.ranks[0];
+        var greedy: u32 = 0;
+        try rk0.scratch_arena.copyOut(self.device, std.mem.asBytes(&greedy), .{ .va = rk0.next_tok_s.va, .offset = rk0.next_tok_s.offset, .size = 4 });
+        return greedy;
+    }
+
+    fn canEndAtKeys(self: *const Runner, kv: *const KvState) bool {
+        if (!self.fitq2_prefix_kv_only or self.ranks.len != 4 or self.is_metal or
+            self.prof_phases or self.prof_prefill or self.fitq_trace != null or self.fitq2_taper or
+            kv.window_cap != 128 or kv.main_kv_is_i8 or kv.kv_ring_active or kv.n_ranks != 4) return false;
+        const mc = &self.ranks[0].w.mc;
+        if (mc.num_hidden_layers != 40 or mc.candidate_source_layer_id != 20 or mc.head_dim != 512 or
+            mc.sliding_window_size != 128 or mc.hidden_size != 5120) return false;
+        for (self.ranks) |*rk| {
+            if (self.device.gfxTarget(rk.dev_idx) != hal.parseGfxTarget("gfx1030") or
+                rk.w.quant_mode != .fitq2 or !rk.w.layers[20].is_kv_source or
+                !rk.w.layers[20].is_index_source or rk.w.layers[20].compress_ratio == 0) return false;
+            for (rk.w.layers[21..]) |layer| if (layer.is_kv_source or layer.engram != null) return false;
+        }
+        return true;
+    }
+
+    const PrefillCopies = struct {
+        const Entry = struct { signal: hal.Signal, bytes: u64, sdma: bool };
+        entries: [4][40]Entry = undefined,
+
+        fn begin(self: *PrefillCopies, rn: *Runner, li: usize) !void {
+            if (rn.ranks.len != 4 or li >= 40) return error.InvalidTraceConfig;
+            for (rn.ranks, 0..) |*rk, ri| {
+                const pager = rk.w.fitq2_pager.?;
+                const core = &pager.core;
+                if (li == 0) if (core.q_copy) |q| rn.device.setQueueProfiling(q, true);
+                const before = core.dual_stage_bytes_h2d;
+                const sdma = core.dual_stage_sdma_transfers;
+                try pager.beginPrefillColdStage(li);
+                if (core.dual_stage_bytes_h2d <= before) return error.InvalidTraceConfig;
+                self.entries[ri][li] = .{
+                    .signal = core.dual_stage_ready_sig[li & 1] orelse return error.InvalidTraceConfig,
+                    .bytes = core.dual_stage_bytes_h2d - before,
+                    .sdma = core.dual_stage_sdma_transfers != sdma,
+                };
+            }
+        }
+
+        // The pager owns all ready signals until drain. Read them only after
+        // the final per-rank compute barrier has observed every staged bank.
+        // 0..361 hold phase boundaries. These two queue-local markers
+        // bracket the compute dependency, including packet overhead, even
+        // when SDMA completion signals have no profiling timestamps.
+        fn waitMark(rn: *Runner, ri: usize, li: usize, after: bool) *hal.Signal {
+            const index = FitqTrace.prefill_marks + li * 2 + @as(usize, @intFromBool(after));
+            return if (ri == 0) &rn.prof_ts_sigs[index] else &rn.prof_other_rank_sigs[(ri - 1) * rn.prof_ts_sigs.len + index];
+        }
+
+        fn emit(self: *const PrefillCopies, rn: *Runner, ri: usize, pos: u32, layers: usize) void {
+            for (self.entries[ri][0..layers], 0..) |*entry, li| {
+                const ts = rn.device.readSignalTs(&entry.signal);
+                const lo = if (rn.pf_options.fences) rn.device.readSignalTs(waitMark(rn, ri, li, false)).end_ts else 0;
+                const hi = if (rn.pf_options.fences) rn.device.readSignalTs(waitMark(rn, ri, li, true)).end_ts else 0;
+                std.debug.print("[fitq2-pf-copy] rank={d} pos={d} layer={d} bytes={d} sdma={} start={d} end={d} wait_lo={d} wait_hi={d}\n", .{ ri, pos, li, entry.bytes, entry.sdma, ts.start_ts, ts.end_ts, lo, hi });
+            }
+        }
+    };
+
+    // Owned by forwardPrefixOrStep. A successful submission transfers the
+    // next worker to prefetch_eng. Keep the current one until joined.
+    const NextEngram = struct {
+        hint: EngramPrefetchHint,
+        current: *bool,
+        started: bool = false,
+        layer: usize = 0,
+        start: std.Io.Timestamp = undefined,
+
+        fn launch(n: *NextEngram, rn: *Runner, kv: *KvState, buf: u3, layer: usize) !void {
+            if (n.started or rn.prefetch_eng.active or buf > 1) return error.InvalidPrefetchState;
+            const b: u1 = @intCast(buf);
+            if (n.current.*) {
+                rn.engram_async_slots[b].join();
+                n.current.* = false;
+            }
+            n.start = std.Io.Timestamp.now(rn.io, .awake);
+            n.layer = layer;
+            try rn.startPrefetchEngram(kv, n.hint, b ^ 1);
+            n.started = true;
+        }
+    };
+
     fn runForwardImpl(
         self: *Runner,
         kv: *KvState,
         tokens: []const u32,
-        start_pos: u32,
+        initial_pos: u32,
         parity_graph: ?*DecodeParityGraph,
         capture_dspark_taps: bool,
         want_all_logits: bool,
         save_verify_comp: bool,
-        engram_buf_idx: u1,
+        engram_buf_idx: u3,
         engram_async: ?*const AsyncEngramState,
         allow_engram_prelaunch: bool,
         batch_slots_opt: ?[]const BatchSlotRef,
+        prefix_layers: ?usize,
         fitq2_stage: bool,
+        resume_mixed: bool,
+        pending: ?*NextEngram,
         steer_ctx: SteerStepCtx,
         capture_resid: bool,
     ) !void {
         return self.runForwardCore(
             kv,
             tokens,
-            start_pos,
+            initial_pos,
             parity_graph,
             capture_dspark_taps,
             want_all_logits,
@@ -7654,7 +9016,10 @@ pub const Runner = struct {
             engram_async,
             allow_engram_prelaunch,
             batch_slots_opt,
+            prefix_layers,
             fitq2_stage,
+            resume_mixed,
+            pending,
             steer_ctx,
             capture_resid,
             .full,
@@ -7669,16 +9034,19 @@ pub const Runner = struct {
         self: *Runner,
         kv: *KvState,
         tokens: []const u32,
-        start_pos: u32,
+        initial_pos: u32,
         parity_graph: ?*DecodeParityGraph,
         capture_dspark_taps: bool,
         want_all_logits: bool,
         save_verify_comp: bool,
-        engram_buf_idx: u1,
+        engram_buf_idx: u3,
         engram_async: ?*const AsyncEngramState,
         allow_engram_prelaunch: bool,
         batch_slots_opt: ?[]const BatchSlotRef,
+        prefix_layers: ?usize,
         fitq2_stage: bool,
+        resume_mixed: bool,
+        pending: ?*NextEngram,
         steer_ctx: SteerStepCtx,
         capture_resid: bool,
         span_mode: SpanStepMode,
@@ -7690,7 +9058,14 @@ pub const Runner = struct {
         var cur_seg: u8 = 0;
         var seg_splits: [2]usize = .{ 0, 0 };
         const mc = &self.ranks[0].w.mc;
-        const m_tokens: u32 = @intCast(tokens.len);
+        const total_rows: u32 = @intCast(tokens.len);
+        var m_tokens = total_rows;
+        var start_pos = initial_pos;
+        var dropped: u32 = 0;
+        const taper = span_mode == .full and self.fitq2_taper and parity_graph == null and prefix_layers == null and batch_slots_opt == null and
+            !want_all_logits and !save_verify_comp and capture_dspark_taps and self.ranks.len == 4 and !self.is_metal and
+            total_rows >= 2688 and total_rows <= 4096 and mc.num_hidden_layers == 40 and mc.sliding_window_size == 128;
+
         const h = mc.hidden_size;
         const hc: u32 = @max(mc.hc_count, 4);
         const head_dim = mc.head_dim;
@@ -7706,37 +9081,62 @@ pub const Runner = struct {
 
         const res_f32: u32 = 1;
         const res_elem_bytes: u64 = 4;
-        if (span_mode == .full) {
-            for (self.ranks) |*rk| {
-                try self.sub(rk, rk.k.embed_gather, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EmbedArgs{
-                    .ids_va = rk.ids_s.va,
-                    .embed_va = rk.w.embed_va,
-                    .out_va = rk.res_va,
-                    .m_tokens = m_tokens,
-                    .hidden = h,
-                    .stream_count = hc,
-                    .embed_is_bf16 = @intFromBool(rk.w.embed_is_bf16),
-                    .out_is_f32 = res_f32,
-                    .pad0 = 0,
-                });
-            }
-        }
+        const tail_step = self.tail_pass;
+        if (span_mode == .full and tail_step == null and !resume_mixed) for (self.ranks) |*rk| {
+            try self.sub(rk, rk.k.embed_gather, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41EmbedArgs{
+                .ids_va = rk.ids_s.va,
+                .embed_va = rk.w.embed_va,
+                .out_va = rk.res_va,
+                .m_tokens = m_tokens,
+                .hidden = h,
+                .stream_count = hc,
+                .embed_is_bf16 = @intFromBool(rk.w.embed_is_bf16),
+                .out_is_f32 = res_f32,
+                .pad0 = 0,
+            });
+        };
 
-        var has_prev = (layer_start > 0);
-        var cand_sharded_for_chunk = false;
-        const do_prof = (span_mode == .full) and ((self.prof_phases and (parity_graph == null) and (m_tokens <= 8 or m_tokens >= 256)) or
+        var has_prev = layer_start != 0 or tail_step != null or resume_mixed;
+        var cand_sharded_for_chunk = if (tail_step) |part| part.layer > 20 else false;
+        const joint_profile = self.fitq2_joint_profile and batch_slots_opt != null and m_tokens <= 24 and self.prof_ts_sigs.len != 0 and self.prof_decode_remaining > 0;
+        const single_profile = self.fitq_trace != null and batch_slots_opt == null and
+            m_tokens > 0 and m_tokens <= 8 and self.prof_decode_remaining > 0;
+        const decode_profile = parity_graph == null and (joint_profile or single_profile or self.sampleDecode(m_tokens, start_pos));
+        if (self.fitq_trace != null and (!decode_profile or (!joint_profile and !single_profile) or self.ranks.len != 4 or mc.num_hidden_layers != 40)) return error.InvalidTraceConfig;
+        if (decode_profile) self.prof_decode_remaining -= 1;
+        const all_ranks_prefill = span_mode == .full and self.prof_other_rank_sigs.len > 0 and self.prof_prefill and
+            parity_graph == null and ((self.fitq2_pf_detail and m_tokens >= 16) or
+            (!self.prof_prefill_all_ranks_sampled and start_pos == 0 and m_tokens == self.rcfg.max_chunk));
+        if (all_ranks_prefill) self.prof_prefill_all_ranks_sampled = true;
+        const all_ranks = all_ranks_prefill or (decode_profile and self.prof_other_rank_sigs.len > 0);
+        const do_prof = span_mode == .full and ((decode_profile and self.fitq_trace == null) or (self.prof_phases and (parity_graph == null) and (m_tokens <= 8 or m_tokens >= 256)) or
             (self.prof_prefill and (parity_graph == null) and m_tokens >= 16));
         const use_gpu_ts = do_prof and (!self.is_metal and self.device.vtable.readSignalTs != null and self.prof_ts_sigs.len > 1);
         var ts_len: usize = 0;
         var p_acc: [PROF_BUCKET_COUNT]f64 = @splat(0.0);
+        var local_marks: [4]usize = @splat(0);
         const profTick = struct {
-            fn tick(r: *const Runner, acc: *[PROF_BUCKET_COUNT]f64, idx: usize, t_prev: *std.Io.Timestamp, gpu_ts: bool, n_ts: *usize) !void {
+            // QKV and MLA are submitted inside the rank loop. A barrier
+            // submitted to every queue at rank zero precedes peer work.
+            fn local(r: *Runner, ri: usize, bucket: u8, marks: *[4]usize, n_ts: *usize) !void {
+                if (ri == 0) {
+                    if (n_ts.* >= r.prof_ts_sigs.len) return error.InvalidTraceConfig;
+                    marks[bucket] = n_ts.*;
+                    try r.markPhase(n_ts.*, bucket, false);
+                    n_ts.* += 1;
+                } else {
+                    const slot = marks[bucket];
+                    if (slot == 0 or slot >= n_ts.* or r.prof_ts_buckets[slot] != bucket) return error.InvalidTraceConfig;
+                    const sig = &r.prof_other_rank_sigs[(ri - 1) * r.prof_ts_sigs.len + slot];
+                    try r.device.submitBarrierEx(r.ranks[ri].q, &.{}, sig, .{ .flush_doorbell = false });
+                }
+            }
+
+            fn tick(r: *const Runner, acc: *[PROF_BUCKET_COUNT]f64, idx: usize, t_prev: *std.Io.Timestamp, gpu_ts: bool, all: bool, n_ts: *usize) !void {
                 if (gpu_ts) {
                     if (n_ts.* < r.prof_ts_sigs.len) {
-                        const self_mut = @constCast(r);
                         const slot = n_ts.*;
-                        try r.device.submitBarrierEx(r.ranks[0].q, &.{}, &self_mut.prof_ts_sigs[slot], .{ .flush_doorbell = false });
-                        self_mut.prof_ts_buckets[slot] = @intCast(idx);
+                        try @constCast(r).markPhase(slot, @intCast(idx), all);
                         n_ts.* = slot + 1;
                     }
                     return;
@@ -7792,14 +9192,66 @@ pub const Runner = struct {
                 }
             }
         }
-        if (manage_cold_stage and fitq2_stage) {
-            for (self.ranks) |*rk| try rk.w.fitq2_pager.?.beginPrefillColdStage(0);
+        const layer_first: usize = if (tail_step) |part| part.layer else if (resume_mixed) 20 else layer_start;
+        const layer_count = if (tail_step != null) layer_first + 1 else prefix_layers orelse layer_end;
+        // The shortened prompt path has no consumer for the last owner's
+        // attention or FFN output. Keep the causal KV state and its window.
+        // A paired pass decides once for both lanes before staging either.
+        const end_at_keys = if (tail_step) |part| part.kv_only and part.layer == 20 else prefix_layers == 21 and fitq2_stage and !do_prof and !resume_mixed and
+            !capture_dspark_taps and !save_verify_comp and !want_all_logits and
+            parity_graph == null and batch_slots_opt == null and self.canEndAtKeys(kv);
+        const staged_layers = if (end_at_keys) layer_count - 1 else layer_count;
+        defer if (dropped != 0) {
+            for (self.ranks) |*rk| rk.res_va -= @as(u64, dropped) * hc * h * res_elem_bytes;
+        };
+        if (taper and tail_step == null) std.debug.print("[fitq2-taper] rows={d} last={d}\n", .{ total_rows, total_rows - taperDrop(total_rows, 39) });
+        const capture_copies = self.fitq2_pf_detail and all_ranks_prefill and use_gpu_ts and fitq2_stage and
+            tail_step == null and layer_first == 0 and layer_count <= 40;
+        const mark_waits = capture_copies and self.pf_options.fences;
+        if (mark_waits and (self.prof_ts_sigs.len < 442 or self.prof_other_rank_sigs.len < self.prof_ts_sigs.len * 3))
+            return error.InvalidTraceConfig;
+        var staged_profile: PrefillCopies = undefined;
+        if (manage_cold_stage and fitq2_stage and tail_step == null) {
+            if (capture_copies) {
+                try staged_profile.begin(self, layer_first);
+            } else for (self.ranks) |*rk| try rk.w.fitq2_pager.?.beginPrefillColdStage(layer_first);
         }
-        for (layer_start..layer_end) |li| {
-            const l_u32: u32 = @intCast(li);
-            if (manage_cold_stage and fitq2_stage and li + 1 < layer_end) {
-                for (self.ranks) |*rk| try rk.w.fitq2_pager.?.beginPrefillColdStage(li + 1);
+        for (layer_first..layer_count) |li| {
+            const recording = if (self.fitq_trace) |t| blk: {
+                const span = FitqTrace.range(t.turn);
+                break :blk li >= span[0] and li < span[1];
+            } else false;
+            if (recording) self.fitq_trace.?.bind(self.device, self.ranks, true);
+            defer if (recording) self.fitq_trace.?.bind(self.device, self.ranks, false);
+            // Do not stall GPU submission for an unfinished host gather.
+            // Row IDs and projection buffers for the two workers are disjoint.
+            if (pending) |n| {
+                if (self.pf_options.early and !n.started and li >= 2) {
+                    const worker = &self.engram_async_slots[engram_buf_idx];
+                    const count = worker.er.layout.n_layers;
+                    if (count > 0 and worker.ready[count - 1].load(.acquire) and worker.errors[count - 1] == null)
+                        try n.launch(self, kv, engram_buf_idx, li);
+                }
             }
+            const l_u32: u32 = @intCast(li);
+            if (taper and li >= 21) {
+                const drop = taperDrop(total_rows, li);
+                const advance: u64 = drop - dropped;
+                for (self.ranks, 0..) |*rk, ri| {
+                    rk.res_va += advance * hc * h * res_elem_bytes;
+                    cur_gates_vas[ri] += advance * mhc_gates_cols * 4;
+                    cur_prev_gates_vas[ri] += advance * mhc_gates_cols * 4;
+                }
+                dropped = drop;
+                m_tokens = total_rows - drop;
+                start_pos = initial_pos + drop;
+            }
+            if (manage_cold_stage and fitq2_stage and tail_step == null and li + 1 < staged_layers) {
+                if (capture_copies) {
+                    try staged_profile.begin(self, li + 1);
+                } else for (self.ranks) |*rk| try rk.w.fitq2_pager.?.beginPrefillColdStage(li + 1);
+            }
+            var cold_routes: [abi.HIX2_TP_MAX_WORLD]?u64 = @splat(null);
             var staged_banks: [abi.HIX2_TP_MAX_WORLD]?fitq2_experts.Bank = @splat(null);
             const pairs = m_tokens * tk;
             if (span_mode != .phase_b) {
@@ -7817,7 +9269,7 @@ pub const Runner = struct {
                         const cand_li = cand_opt orelse break :prelaunch;
                         const el0_p = self.ranks[0].w.layers[cand_li].engram.?;
                         if (engram_async) |ea_st| {
-                            if (ea_st.err != null or !ea_st.ready[el0_p.slot].load(.acquire)) break :prelaunch;
+                            if (!ea_st.ready[el0_p.slot].load(.acquire) or ea_st.errors[el0_p.slot] != null) break :prelaunch;
                         }
                         if (!try self.launchEngramSdot4IslandAllRanks(cand_li, m_tokens, engram_buf_idx)) {
                             for (self.ranks) |*rk| {
@@ -7851,8 +9303,14 @@ pub const Runner = struct {
                                 }
                             } else if (engram_async) |ea_st| {
                                 if (ri == 0) {
-                                    self.device.flushQueue(rk.q);
-                                    try ea_st.waitSlot(el.slot);
+                                    for (self.ranks) |*pending_rank| self.device.flushQueue(pending_rank.q);
+                                    if (self.pair_schedule) |p| {
+                                        if (p.trace) {
+                                            const begin = std.Io.Timestamp.now(self.io, .awake);
+                                            defer p.ready[engram_buf_idx] += PairSchedule.elapsed(self, begin);
+                                            try ea_st.waitSlot(el.slot);
+                                        } else try ea_st.waitSlot(el.slot);
+                                    } else try ea_st.waitSlot(el.slot);
                                 }
                             }
                         }
@@ -7908,7 +9366,7 @@ pub const Runner = struct {
                     self.ranks[0].mhc_gates_shard_va != 0,
                 );
                 if (shard_mhc_attn) {
-                    if (do_prof) try profTick.tick(self, &p_acc, 0, &t_ph, use_gpu_ts, &ts_len);
+                    if (do_prof) try profTick.tick(self, &p_acc, 0, &t_ph, use_gpu_ts, all_ranks, &ts_len);
                     try self.submitShardedMhcGates(
                         li,
                         false,
@@ -7935,10 +9393,12 @@ pub const Runner = struct {
                     const cur_prev_gates_va = cur_prev_gates_vas[ri];
                     if (capture_dspark_taps and self.rank_dspark_taps_va[ri] != 0) {
                         if (ds41_cfg.dsparkTargetSlotForLayer(mc, l_u32)) |tap_idx| {
-                            try self.sub(rk, rk.dspark_concat_taps_k.?, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41DsparkTapsArgs{
-                                .res_va = rk.res_va,
-                                .out_va = self.rank_dspark_taps_va[ri],
-                                .m_tokens = m_tokens,
+                            const tap_rows: u32 = if (tail_step == null) m_tokens else 256;
+                            const tap_offset: u64 = if (tail_step) |part| part.lane * 256 else dropped;
+                            try self.sub(rk, rk.dspark_concat_taps_k.?, .{ tap_rows, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41DsparkTapsArgs{
+                                .res_va = rk.res_va + @as(u64, m_tokens - tap_rows) * hc * h * res_elem_bytes,
+                                .out_va = self.rank_dspark_taps_va[ri] + tap_offset * rk.w.mtp.?.n_taps * h * 4,
+                                .m_tokens = tap_rows,
                                 .hc_mult = hc,
                                 .hidden = h,
                                 .tap_idx = @intCast(tap_idx),
@@ -7948,7 +9408,9 @@ pub const Runner = struct {
                         }
                     }
                     const ratio = lay.compress_ratio;
-                    if (do_prof and ri == 0 and !shard_mhc_attn) try profTick.tick(self, &p_acc, 0, &t_ph, use_gpu_ts, &ts_len);
+                    if (do_prof and all_ranks_prefill and self.fitq2_pf_detail and !shard_mhc_attn) {
+                        try profTick.local(self, ri, 0, &local_marks, &ts_len);
+                    } else if (do_prof and ri == 0 and !shard_mhc_attn) try profTick.tick(self, &p_acc, 0, &t_ph, use_gpu_ts, all_ranks, &ts_len);
                     const compressed: u32 = if (ratio != 0) 1 else 0;
                     const rope_theta: f32 = if (ratio != 0) mc.compress_rope_theta else mc.rope_theta;
                     const orig_pos: u32 = if (ratio != 0) mc.rope_compress_orig_max_pos else 0;
@@ -7998,7 +9460,8 @@ pub const Runner = struct {
                         };
                         const attn_fused_norm = (attn_fused_norm_k != null and (need_norm_i8 or trellis_attn_norm_k != null) and res_f32 != 0 and (trellis_attn_norm_k != null or rk.w.mc.hi2_rot_in <= 128) and (h & 127) == 0 and h <= 5120);
                         const attn_p1_pre_mix = (!shard_mhc_attn and !attn_fused_norm and !use_p1_r25 and !(mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) and rk.k.mhc_gates_p1_pre_mix != null);
-                        const attn_gate_norm = (attn_p1_pre_mix and rk.k.gate_norm != null and h == 5120 and mc.hc_count == 4);
+                        const pair_norm = attn_p1_pre_mix and !self.is_metal and
+                            h == 5120 and (sm > 24 or util.env.fitq2_preset.active == .off or (sm >= 2 and self.fitq2_gate_norm)) and rk.k.gate_norm != null;
                         if (!shard_mhc_attn) {
                             if (mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) {
                                 try self.sub(rk, mtl.?.mhc_gates_pf_nax.?, .{ 1, (sm + 15) / 16, 1 }, .{ 128, 1, 1 }, attn_mhc_args);
@@ -8025,9 +9488,7 @@ pub const Runner = struct {
                                     .has_prev = @intFromBool(has_prev),
                                     .io_flags = if (res_f32 != 0) 3 else 0,
                                 });
-                                if (!attn_gate_norm) {
-                                    try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
-                                }
+                                if (!pair_norm) try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
                             } else {
                                 try self.submitMhcGatesP1AndP2(rk, sm, attn_mhc_args);
                             }
@@ -8080,7 +9541,7 @@ pub const Runner = struct {
                                         .io_flags = if (res_f32 != 0) 3 else 0,
                                     });
                                 }
-                                const attn_norm_args = abi.Hix2Ds41RmsNormArgs{
+                                const norm_args = abi.Hix2Ds41RmsNormArgs{
                                     .x_va = sub_layer_in_va,
                                     .w_va = lay.attn_norm_va,
                                     .out_va = sub_norm_va,
@@ -8093,11 +9554,13 @@ pub const Runner = struct {
                                     .out_is_f32 = 0,
                                     .eps = eps,
                                 };
-                                if (attn_gate_norm) {
-                                    const gn = Ds41GateNormArgs{ .gates = attn_mhc_args, .norm = attn_norm_args };
-                                    try self.sub(rk, rk.k.gate_norm.?, .{ sm, 2, 1 }, .{ 256, 1, 1 }, gn);
+                                if (pair_norm) {
+                                    try self.submitGateNorm(rk, GateNormArgs{
+                                        .gates = attn_mhc_args,
+                                        .norm = norm_args,
+                                    }, self.fitq2_check_index and (li == 2 or li == 20 or li == 39));
                                 } else {
-                                    try self.sub(rk, rk.k.rmsnorm, .{ sm, 1, 1 }, .{ 256, 1, 1 }, attn_norm_args);
+                                    try self.sub(rk, rk.k.rmsnorm, .{ sm, 1, 1 }, .{ 256, 1, 1 }, norm_args);
                                 }
                             }
                             try self.quantizeAct(rk, sub_norm_va, sm, h, sub_x_i8_va, sub_x_sc_va);
@@ -8258,10 +9721,12 @@ pub const Runner = struct {
                             try self.submitFitq2Dense(rk, item.proj, &st.kernels, st.scratch, rk.norm_out_va, item.proj.desc.k_cols, item.out_va, item.proj.desc.r_total, m_tokens);
                         }
                     } else {
-                        try self.submitMat(rk, lay.wq_a, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.qr_va);
-                        try self.submitMat(rk, lay.wkv, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.kv_va);
+                        if (!try self.tryPairIssue(rk, lay.wq_a, lay.wkv, rk.norm_out_va, rk.qr_va, rk.kv_va, m_tokens)) {
+                            try self.submitMat(rk, lay.wq_a, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.qr_va);
+                            try self.submitMat(rk, lay.wkv, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.kv_va);
+                        }
                         if (lay.is_index_source) {
-                            try self.submitMat(rk, lay.indexer.?.weights_proj, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.w_idx_va);
+                            try self.submitMat(rk, lay.indexer.?.weights_proj, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.w_idx_va + @as(u64, dropped) * idx_heads * 2);
                         }
                     }
 
@@ -8322,7 +9787,9 @@ pub const Runner = struct {
                     });
 
                     // 3. Publish compressed main_kv & index_k if kv_source (projection batched; KV publish per slot)
-                    if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 1, &t_ph, use_gpu_ts, &ts_len);
+                    if (do_prof and all_ranks_prefill and self.fitq2_pf_detail) {
+                        try profTick.local(self, ri, 1, &local_marks, &ts_len);
+                    } else if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 1, &t_ph, use_gpu_ts, all_ranks, &ts_len);
                     if (lay.is_kv_source) {
                         rk.mat_kv_valid = false;
                         const owner = lay.kv_source_slot.?;
@@ -8353,6 +9820,13 @@ pub const Runner = struct {
                         }
                     }
 
+                    // Q and KV have separate arena allocations and validated,
+                    // nonoverlapping row spans. The first packet orders all
+                    // producers. The next normal consumer waits for the group.
+                    const overlap_rope = self.fitq2_rope_batch and self.fitq2_joint_mla and
+                        batch_slots_opt != null and batch_slots_opt.?.len <= 24 and !can_record_patch and
+                        rk.w.quant_mode == .fitq2 and !lay.is_kv_source and
+                        self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030");
                     const n_kv_slots: usize = if (batch_slots_opt) |bs| bs.len else 1;
                     for (0..n_kv_slots) |si| {
                         const slot_m: u32 = if (batch_slots_opt) |bs| bs[si].verify_rows else m_tokens;
@@ -8364,7 +9838,7 @@ pub const Runner = struct {
                         const slot_q_va = rk.q_va + @as(u64, slot_tok_off) * n_heads_loc * head_dim * 2;
                         const slot_kv_va = rk.kv_va + @as(u64, slot_tok_off) * head_dim * 2;
 
-                        try self.sub(rk, rk.k.rope_partial, .{ n_heads_loc, slot_m, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+                        try self.issueMla(rk, rk.k.rope_partial, .{ n_heads_loc, slot_m, 1 }, 32, abi.Hix2Ds41RopeArgs{
                             .x_va = slot_q_va,
                             .m_tokens = slot_m,
                             .n_heads = n_heads_loc,
@@ -8380,10 +9854,10 @@ pub const Runner = struct {
                             .beta_fast = mc.rope_compress_beta_fast,
                             .beta_slow = mc.rope_compress_beta_slow,
                             .pad0 = 0,
-                        });
+                        }, !overlap_rope or si == 0);
                         if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
 
-                        try self.sub(rk, rk.k.rope_partial, .{ 1, slot_m, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+                        try self.issueMla(rk, rk.k.rope_partial, .{ 1, slot_m, 1 }, 32, abi.Hix2Ds41RopeArgs{
                             .x_va = slot_kv_va,
                             .m_tokens = slot_m,
                             .n_heads = 1,
@@ -8399,33 +9873,43 @@ pub const Runner = struct {
                             .beta_fast = mc.rope_compress_beta_fast,
                             .beta_slow = mc.rope_compress_beta_slow,
                             .pad0 = 0,
-                        });
+                        }, !overlap_rope);
                         if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
 
                         if (lay.is_kv_source) {
                             const slot_ckv_va = rk.comp_kv_tmp_va + @as(u64, slot_tok_off) * head_dim * 2;
                             const slot_cg_va = rk.comp_gate_tmp_va + @as(u64, slot_tok_off) * head_dim * 2;
-                            if (save_verify_comp and ratio > 1 and batch_slots_opt != null and slot_m > 1) {
-                                const cp_elems = slot_m * head_dim;
-                                const saved = slot_kv.verifyCompRow(ri, lay.kv_source_slot.?, 0);
-                                try self.sub(rk, rk.k.copy_rows, .{ (cp_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
-                                    .src_va = slot_ckv_va,
-                                    .dst_va = saved.kv,
-                                    .n_elems = cp_elems,
-                                    .pad0 = 0,
-                                });
-                                try self.sub(rk, rk.k.copy_rows, .{ (cp_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
-                                    .src_va = slot_cg_va,
-                                    .dst_va = saved.gate,
-                                    .n_elems = cp_elems,
-                                    .pad0 = 0,
-                                });
+                            // Every rank restores its own partial state on rejection.
+                            if (save_verify_comp and batch_slots_opt != null and ratio > 1) {
+                                const offset = @as(u64, lay.kv_source_slot.?) * slot_kv.max_verify_tokens * head_dim * 2;
+                                const length = slot_m * head_dim;
+                                for ([_]u64{ slot_ckv_va, slot_cg_va }, [_]u64{ slot_rkv.verify_comp_kv_va, slot_rkv.verify_comp_gate_va }) |source, dst| {
+                                    try self.sub(rk, rk.k.copy_rows, .{ (length + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41CopyRowsArgs{
+                                        .src_va = source,
+                                        .dst_va = dst + offset,
+                                        .n_elems = length,
+                                        .pad0 = 0,
+                                    });
+                                }
                             }
                             try self.submitKvPublishSlot(rk, slot_rkv, lay, slot_m, slot_pos, slot_ckv_va, slot_cg_va, patches_out, active_graph);
                         }
                     }
 
                     // 4. Indexer scoring & topk (run below Loop 1 so TP=W query-token sharding can gather cleanly).
+                }
+
+                if (end_at_keys and li == 20) {
+                    // submitKvPublishSlot has committed compressed KV, index keys
+                    // and any partial compressor pair. Persist the final SWA rows
+                    // exactly as submitSparseMlaSlot does on the normal FP16 path.
+                    for (self.ranks, 0..) |*rk, ri| {
+                        const window_va = kv.ranks[ri].window_va + li * kv.window_cap * head_dim * 2;
+                        const store = lastWindow(kv.window_cap, head_dim, start_pos, m_tokens, rk.kv_va, window_va);
+                        try self.sub(rk, rk.k.kv_window_store, .{ store.m_tokens, (head_dim + 255) / 256, 1 }, .{ 256, 1, 1 }, store);
+                    }
+                    std.debug.print("[fitq2-prefix-keys] pos={d} rows={d} owner=20 paired={}\n", .{ start_pos, m_tokens, tail_step != null });
+                    break;
                 }
 
                 // 4. Indexer scoring & topk: shard query tokens across TP=W ranks on long prefill chunks.
@@ -8444,70 +9928,138 @@ pub const Runner = struct {
                             maxCompressedLen(mc, max_batch_pos + 1),
                         ));
                         if (max_c_rows_batch > 0) {
-                            for (self.ranks, 0..) |*rk, ri| {
-                                const lay = &rk.w.layers[li];
-                                const ratio = lay.compress_ratio;
-                                const idxr = lay.indexer.?;
-                                const owner = lay.index_source_slot.?;
-                                const kv_owner = lay.kv_source_slot.?;
+                            const is_source = mc.candidate_source_layer_id >= 0 and li == @as(usize, @intCast(mc.candidate_source_layer_id));
+                            const shard_query = jointIndexEligible(self.fitq2_joint_shardq, self.ranks.len, m_tokens, max_c_rows_batch, is_source) and
+                                !self.is_metal and self.tp_group != null and parity_graph == null and idx_heads == 32 and idx_dim == 128 and idx_topk == 512 and
+                                self.ranks[0].idx_sel_shard_va != 0;
+                            // Diagnostic requests only. Recompute the same Q projection before
+                            // each run because RoPE modifies it in place. Compare all selected
+                            // indices after the TP gather and keep the grouped result.
+                            const check = self.fitq2_check_index and max_c_rows_batch > idx_topk and idx_topk == 512;
+                            const bytes = @as(usize, m_tokens) * idx_topk * 4;
+                            const scratch = if (check) try self.allocator.alloc(u8, 5 * bytes) else null;
+                            defer if (scratch) |mem| self.allocator.free(mem);
+                            const grouped = self.fitq2_group_index;
+                            defer self.fitq2_group_index = grouped;
+                            for (0..@as(usize, if (check) 2 else 1)) |pass| {
+                                self.fitq2_group_index = grouped and (!check or pass == 1);
+                                for (self.ranks, 0..) |*rk, ri| {
+                                    const lay = &rk.w.layers[li];
+                                    const ratio = lay.compress_ratio;
+                                    const idxr = lay.indexer.?;
+                                    const owner = lay.index_source_slot.?;
+                                    const kv_owner = lay.kv_source_slot.?;
 
-                                try self.submitMat(rk, idxr.wq_b, rk.qr_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.q_idx_va);
+                                    try self.submitMat(rk, idxr.wq_b, rk.qr_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.q_idx_va);
 
-                                for (bs, 0..) |bs_ref, si| {
-                                    const seg_m = bs_ref.verify_rows;
-                                    if (seg_m == 0) continue;
-                                    const slot_pos = bs_ref.start_pos;
-                                    const max_c_rows_b: u32 = (slot_pos + seg_m) / ratio;
-                                    if (max_c_rows_b == 0) continue;
-                                    const rkv = &bs_ref.kv.ranks[ri];
-                                    const slot_q_idx_va = rk.q_idx_va + @as(u64, si) * idx_heads * idx_dim * 2;
-                                    const slot_sel_va = rk.selected_slots[owner] + @as(u64, si) * idx_topk * 4;
+                                    // Keep Wq arithmetic and masking at the original
+                                    // global offsets. Only the selected row IDs move.
+                                    const part = computeIdxTokenShard(m_tokens, self.ranks.len, ri);
+                                    const end: usize = if (shard_query) part.m_start + part.m_loc else bs.len;
+                                    var si: usize = if (shard_query) part.m_start else 0;
+                                    var span: u32 = 1;
+                                    while (si < end) : (si += span) {
+                                        span = 1;
+                                        const bs_ref = bs[si];
+                                        const slot_pos = bs_ref.start_pos;
+                                        const max_c_rows_b: u32 = (slot_pos + 1) / ratio;
+                                        if (max_c_rows_b == 0) continue;
+                                        const rkv = &bs_ref.kv.ranks[ri];
+                                        const use_i8_idx_now = !self.is_metal and rk.use_i8_idx and idx_dim == 128 and idx_heads <= 32 and rkv.index_k_i8_vas[kv_owner] != 0 and rk.q_idx_i8_va != 0;
+                                        if (self.fitq2_group_index and use_i8_idx_now and parity_graph == null and
+                                            rk.k.indexer_topk_radix != null and max_c_rows_batch <= cand_mask_stride_batch and
+                                            max_c_rows_b > idx_topk and idx_heads == 32 and idx_dim == 128 and idx_topk == 512)
+                                        {
+                                            span = jointIndexSpan(bs, si, end, cand_mask_stride_batch, rk.scores_cap_floats);
+                                            const tag: usize = @intFromBool(is_source);
+                                            if (span > 1 and !self.fitq2_group_logged[tag]) {
+                                                self.fitq2_group_logged[tag] = true;
+                                                std.debug.print("[fitq2-group-index] source={} rows={d} rank={d} span={d} pitch={d}\n", .{ is_source, m_tokens, ri, span, cand_mask_stride_batch });
+                                            }
+                                        }
+                                        const slot_q_idx_va = rk.q_idx_va + @as(u64, si) * idx_heads * idx_dim * 2;
+                                        const slot_sel_va = if (shard_query)
+                                            rk.idx_sel_shard_va + @as(u64, si - part.m_start) * idx_topk * 4
+                                        else
+                                            rk.selected_slots[owner] + @as(u64, si) * idx_topk * 4;
 
-                                    try self.sub(rk, rk.k.rope_partial, .{ idx_heads, seg_m, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
-                                        .x_va = slot_q_idx_va,
-                                        .m_tokens = seg_m,
-                                        .n_heads = idx_heads,
-                                        .head_dim = idx_dim,
-                                        .rope_dim = mc.qk_rope_head_dim,
-                                        .start_pos = slot_pos,
-                                        .pos_stride = 1,
-                                        .inverse = 0,
-                                        .compressed = 1,
-                                        .orig_max_pos = mc.rope_compress_orig_max_pos,
-                                        .theta = mc.compress_rope_theta,
-                                        .factor = mc.rope_compress_factor,
-                                        .beta_fast = mc.rope_compress_beta_fast,
-                                        .beta_slow = mc.rope_compress_beta_slow,
-                                        .pad0 = 0,
-                                    });
-                                    const use_i8_idx_now = !self.is_metal and rk.use_i8_idx and idx_dim == 128 and idx_heads <= 32 and rkv.index_k_i8_vas[kv_owner] != 0 and rk.q_idx_i8_va != 0;
-                                    if (use_i8_idx_now) {
-                                        try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (seg_m * idx_heads + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
-                                            .src_f16_va = slot_q_idx_va,
-                                            .dst_i8_va = rk.q_idx_i8_va,
-                                            .dst_sc_va = rk.q_idx_sc_va,
-                                            .n_rows = seg_m * idx_heads,
+                                        try self.sub(rk, rk.k.rope_partial, .{ idx_heads, span, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+                                            .x_va = slot_q_idx_va,
+                                            .m_tokens = span,
+                                            .n_heads = idx_heads,
                                             .head_dim = idx_dim,
-                                            .src_stride = idx_dim,
+                                            .rope_dim = mc.qk_rope_head_dim,
+                                            .start_pos = slot_pos,
+                                            .pos_stride = 1,
+                                            .inverse = 0,
+                                            .compressed = 1,
+                                            .orig_max_pos = mc.rope_compress_orig_max_pos,
+                                            .theta = mc.compress_rope_theta,
+                                            .factor = mc.rope_compress_factor,
+                                            .beta_fast = mc.rope_compress_beta_fast,
+                                            .beta_slow = mc.rope_compress_beta_slow,
                                             .pad0 = 0,
                                         });
+                                        if (use_i8_idx_now) {
+                                            try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (span * idx_heads + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
+                                                .src_f16_va = slot_q_idx_va,
+                                                .dst_i8_va = rk.q_idx_i8_va,
+                                                .dst_sc_va = rk.q_idx_sc_va,
+                                                .n_rows = span * idx_heads,
+                                                .head_dim = idx_dim,
+                                                .src_stride = idx_dim,
+                                                .pad0 = 0,
+                                            });
+                                        }
+                                        try self.submitIndexerScoreAndTopk(
+                                            rk,
+                                            rkv,
+                                            lay,
+                                            li,
+                                            span,
+                                            slot_pos,
+                                            @intCast(si),
+                                            slot_q_idx_va,
+                                            slot_sel_va,
+                                            cand_mask_stride_batch,
+                                            false,
+                                            use_i8_idx_now,
+                                            false,
+                                            null,
+                                            &null_graph,
+                                        );
                                     }
-                                    try self.submitIndexerScoreAndTopk(
-                                        rk,
-                                        rkv,
-                                        lay,
-                                        li,
-                                        seg_m,
-                                        slot_pos,
-                                        @intCast(si),
-                                        slot_q_idx_va,
-                                        slot_sel_va,
-                                        cand_mask_stride_batch,
-                                        use_i8_idx_now,
-                                        false,
-                                        null,
-                                        &null_graph,
-                                    );
+                                }
+                                if (shard_query) {
+                                    var srcs: [4]u64 = undefined;
+                                    var dsts: [4]u64 = undefined;
+                                    for (self.ranks, 0..) |*rk, ri| {
+                                        srcs[ri] = rk.idx_sel_shard_va;
+                                        dsts[ri] = rk.selected_slots[lay0_idx.index_source_slot.?];
+                                    }
+                                    const chunk = computeIdxTokenShard(m_tokens, 4, 0).m_chunk;
+                                    try self.tp_group.?.allGatherU32Async(&srcs, &dsts, @as(usize, chunk) * idx_topk, self.tp_queues[0..4]);
+                                    if (m_tokens > self.fitq2_shardq_widest) {
+                                        self.fitq2_shardq_widest = m_tokens;
+                                        std.debug.print("[fitq2-shardq] rows={d} chunk={d} layer={d} compressed={d}\n", .{ m_tokens, chunk, li, max_c_rows_batch });
+                                    }
+                                }
+
+                                if (scratch) |mem| {
+                                    try self.syncAll();
+                                    for (self.ranks, 0..) |*rk, ri| {
+                                        const buf = rk.scratch_arena.buf;
+                                        const va = rk.selected_slots[lay0_idx.index_source_slot.?];
+                                        if (va < buf.va or va - buf.va + bytes > buf.size) return error.InvalidArgs;
+                                        const ref = mem[ri * bytes ..][0..bytes];
+                                        const test_row = mem[4 * bytes ..][0..bytes];
+                                        try self.device.copyD2H(if (pass == 0) ref else test_row, buf, @intCast(va - buf.va));
+                                        if (pass == 1 and !std.mem.eql(u8, ref, test_row)) {
+                                            std.debug.print("[fitq2-index-mismatch] layer={d} rows={d} rank={d}\n", .{ li, m_tokens, ri });
+                                            return error.InvalidArgs;
+                                        }
+                                    }
+                                    if (pass == 1) std.debug.print("[fitq2-index-exact] layer={d} rows={d} ranks=4 ids={d}\n", .{ li, m_tokens, bytes });
                                 }
                             }
                         }
@@ -8516,7 +10068,7 @@ pub const Runner = struct {
                     const max_c_rows0: u32 = if (lay0_idx.is_index_source and ratio0_idx > 0) (start_pos + m_tokens) / ratio0_idx else 0;
                     const is_cand_src0: bool = (lay0_idx.is_index_source and mc.candidate_source_layer_id >= 0 and li == @as(usize, @intCast(mc.candidate_source_layer_id)));
                     const use_cand0: bool = (lay0_idx.is_index_source and mc.candidate_source_layer_id >= 0 and li > @as(usize, @intCast(mc.candidate_source_layer_id)));
-                    const shard_idx_now = shouldShardCompIdx(
+                    const prefill_shard = shouldShardCompIdx(
                         self.is_metal,
                         self.ranks.len,
                         self.tp_group != null,
@@ -8528,102 +10080,159 @@ pub const Runner = struct {
                         self.ranks[0].idx_sel_shard_va != 0,
                     );
                     if (is_cand_src0) {
-                        cand_sharded_for_chunk = shard_idx_now;
+                        cand_sharded_for_chunk = prefill_shard;
                     }
                     if (lay0_idx.is_index_source and max_c_rows0 > 0) {
-                        for (self.ranks, 0..) |*rk, ri| {
-                            rk.mat_kv_valid = false;
-                            const patches_out: ?*std.ArrayList(DecodePatch) = if (parity_graph) |pg| &pg.ranks[ri].patches else null;
-                            const active_graph: *const ?aql_graph.AqlGraph = if (parity_graph) |pg| &pg.ranks[ri].segs[if (ri == 0) cur_seg else 0] else &null_graph;
-                            const can_record_patch = (patches_out != null);
-                            const lay = &rk.w.layers[li];
-                            const rkv = &kv.ranks[ri];
-                            const ratio = lay.compress_ratio;
-                            const idxr = lay.indexer.?;
-                            const owner = lay.index_source_slot.?;
-                            const kv_owner = lay.kv_source_slot.?;
-                            const max_c_rows: u32 = (start_pos + m_tokens) / ratio;
-                            const shard = if (shard_idx_now)
-                                computeIdxTokenShard(m_tokens, self.ranks.len, ri)
-                            else
-                                IdxTokenShard{ .m_chunk = m_tokens, .m_start = 0, .m_loc = m_tokens };
-                            if (shard.m_loc == 0) continue;
-                            const slice_start_pos: u32 = start_pos + shard.m_start;
-                            const slice_qr_va = rk.qr_va + @as(u64, shard.m_start) * q_rank * 2;
-                            const slice_x_i8_alt_va = rk.x_i8_alt_va + @as(u64, shard.m_start) * q_rank;
-                            const slice_x_sc_alt_va = rk.x_sc_alt_va + @as(u64, shard.m_start) * 4;
-                            const out_sel_base = if (shard_idx_now) rk.idx_sel_shard_va else rk.selected_slots[owner];
+                        const solo = soloIndexEligible(self.fitq2_solo_index, self.ranks.len, m_tokens, max_c_rows0, start_pos + m_tokens, is_cand_src0) and
+                            self.tp_group != null and !self.is_metal and parity_graph == null and dropped == 0 and
+                            total_rows == m_tokens and idx_heads == 32 and idx_dim == 128 and idx_topk == 512 and
+                            self.ranks[0].idx_sel_shard_va != 0;
+                        const narrow = self.fitq2_narrow_index and !solo and !prefill_shard and !use_cand0 and
+                            !self.is_metal and parity_graph == null and !self.fitq2_group_index and
+                            dropped == 0 and total_rows == m_tokens and m_tokens >= 2 and m_tokens <= 7 and
+                            idx_heads == 32 and idx_dim == 128 and idx_topk == 512 and
+                            self.ranks[0].k.indexer_score_i8_narrow != null and self.ranks[0].use_i8_idx and
+                            self.ranks[0].scores_cap_floats >= @as(usize, m_tokens) * max_c_rows0;
+                        const check = (solo or narrow) and self.fitq2_check_index;
+                        const score_bytes = @as(usize, m_tokens) * max_c_rows0 * 4;
+                        const scores = if (check and narrow) try self.allocator.alloc(u8, 5 * score_bytes) else null;
+                        defer if (scores) |mem| self.allocator.free(mem);
+                        const bytes = @as(usize, m_tokens) * idx_topk * 4;
+                        const scratch = if (check) try self.allocator.alloc(u8, 5 * bytes) else null;
+                        defer if (scratch) |mem| self.allocator.free(mem);
+                        for (0..@as(usize, if (check) 2 else 1)) |pass| {
+                            const shard_idx_now = prefill_shard or (solo and (!check or pass == 1));
+                            for (self.ranks, 0..) |*rk, ri| {
+                                const patches_out: ?*std.ArrayList(DecodePatch) = if (parity_graph) |pg| &pg.ranks[ri].patches else null;
+                                const active_graph: *const ?aql_graph.AqlGraph = if (parity_graph) |pg| &pg.ranks[ri].segs[if (ri == 0) cur_seg else 0] else &null_graph;
+                                const can_record_patch = (patches_out != null);
+                                const lay = &rk.w.layers[li];
+                                const rkv = &kv.ranks[ri];
+                                const ratio = lay.compress_ratio;
+                                const idxr = lay.indexer.?;
+                                const owner = lay.index_source_slot.?;
+                                const kv_owner = lay.kv_source_slot.?;
+                                const max_c_rows: u32 = (start_pos + m_tokens) / ratio;
+                                const original = if (shard_idx_now)
+                                    computeIdxTokenShard(total_rows, self.ranks.len, ri)
+                                else
+                                    IdxTokenShard{ .m_chunk = total_rows, .m_start = 0, .m_loc = total_rows };
+                                const part = TaperShard.cut(original, dropped);
+                                const shard = IdxTokenShard{ .m_chunk = original.m_chunk, .m_start = part.local_start, .m_loc = part.count };
+                                if (shard.m_loc == 0) continue;
+                                const slice_start_pos: u32 = start_pos + shard.m_start;
+                                const slice_qr_va = rk.qr_va + @as(u64, shard.m_start) * q_rank * 2;
+                                const slice_x_i8_alt_va = rk.x_i8_alt_va + @as(u64, shard.m_start) * q_rank;
+                                const slice_x_sc_alt_va = rk.x_sc_alt_va + @as(u64, shard.m_start) * 4;
+                                const out_sel_base = (if (shard_idx_now) rk.idx_sel_shard_va else rk.selected_slots[owner]) + @as(u64, part.skip) * idx_topk * 4;
 
-                            try self.submitMat(rk, idxr.wq_b, slice_qr_va, slice_x_i8_alt_va, slice_x_sc_alt_va, shard.m_loc, rk.q_idx_va);
-                            try self.sub(rk, rk.k.rope_partial, .{ idx_heads, shard.m_loc, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
-                                .x_va = rk.q_idx_va,
-                                .m_tokens = shard.m_loc,
-                                .n_heads = idx_heads,
-                                .head_dim = idx_dim,
-                                .rope_dim = mc.qk_rope_head_dim,
-                                .start_pos = slice_start_pos,
-                                .pos_stride = 1,
-                                .inverse = 0,
-                                .compressed = 1,
-                                .orig_max_pos = mc.rope_compress_orig_max_pos,
-                                .theta = mc.compress_rope_theta,
-                                .factor = mc.rope_compress_factor,
-                                .beta_fast = mc.rope_compress_beta_fast,
-                                .beta_slow = mc.rope_compress_beta_slow,
-                                .pad0 = 0,
-                            });
-                            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
-
-                            const use_i8_idx_now = !self.is_metal and rk.use_i8_idx and idx_dim == 128 and idx_heads <= 32 and rkv.index_k_i8_vas[kv_owner] != 0 and rk.q_idx_i8_va != 0;
-                            if (use_i8_idx_now) {
-                                try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (shard.m_loc * idx_heads + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
-                                    .src_f16_va = rk.q_idx_va,
-                                    .dst_i8_va = rk.q_idx_i8_va,
-                                    .dst_sc_va = rk.q_idx_sc_va,
-                                    .n_rows = shard.m_loc * idx_heads,
+                                // Keep the original projection width and reduction order at decode.
+                                // Only rotate and score the local contiguous rows. Quantization
+                                // writes them to local row zero, while masks keep global offsets.
+                                if (solo) {
+                                    try self.submitMat(rk, idxr.wq_b, rk.qr_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.q_idx_va);
+                                } else {
+                                    try self.submitMat(rk, idxr.wq_b, slice_qr_va, slice_x_i8_alt_va, slice_x_sc_alt_va, shard.m_loc, rk.q_idx_va);
+                                }
+                                const query = rk.q_idx_va + (if (solo) @as(u64, shard.m_start) * idx_heads * idx_dim * 2 else 0);
+                                try self.sub(rk, rk.k.rope_partial, .{ idx_heads, shard.m_loc, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+                                    .x_va = query,
+                                    .m_tokens = shard.m_loc,
+                                    .n_heads = idx_heads,
                                     .head_dim = idx_dim,
-                                    .src_stride = idx_dim,
+                                    .rope_dim = mc.qk_rope_head_dim,
+                                    .start_pos = slice_start_pos,
+                                    .pos_stride = 1,
+                                    .inverse = 0,
+                                    .compressed = 1,
+                                    .orig_max_pos = mc.rope_compress_orig_max_pos,
+                                    .theta = mc.compress_rope_theta,
+                                    .factor = mc.rope_compress_factor,
+                                    .beta_fast = mc.rope_compress_beta_fast,
+                                    .beta_slow = mc.rope_compress_beta_slow,
                                     .pad0 = 0,
                                 });
+                                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
+
+                                const use_i8_idx_now = !self.is_metal and rk.use_i8_idx and idx_dim == 128 and idx_heads <= 32 and rkv.index_k_i8_vas[kv_owner] != 0 and rk.q_idx_i8_va != 0;
+                                if (use_i8_idx_now) {
+                                    try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (shard.m_loc * idx_heads + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
+                                        .src_f16_va = query,
+                                        .dst_i8_va = rk.q_idx_i8_va,
+                                        .dst_sc_va = rk.q_idx_sc_va,
+                                        .n_rows = shard.m_loc * idx_heads,
+                                        .head_dim = idx_dim,
+                                        .src_stride = idx_dim,
+                                        .pad0 = 0,
+                                    });
+                                }
+                                if (narrow and !use_i8_idx_now) return error.InvalidArgs;
+                                try self.submitIndexerScoreAndTopk(
+                                    rk,
+                                    rkv,
+                                    lay,
+                                    li,
+                                    shard.m_loc,
+                                    slice_start_pos,
+                                    shard.m_start + dropped,
+                                    query,
+                                    out_sel_base,
+                                    max_c_rows,
+                                    narrow and (!check or pass == 1),
+                                    use_i8_idx_now,
+                                    can_record_patch,
+                                    patches_out,
+                                    active_graph,
+                                );
                             }
-                            try self.submitIndexerScoreAndTopk(
-                                rk,
-                                rkv,
-                                lay,
-                                li,
-                                shard.m_loc,
-                                slice_start_pos,
-                                shard.m_start,
-                                rk.q_idx_va,
-                                out_sel_base,
-                                max_c_rows,
-                                use_i8_idx_now,
-                                can_record_patch,
-                                patches_out,
-                                active_graph,
-                            );
-                        }
-                        if (shard_idx_now) {
-                            const w = self.ranks.len;
-                            const owner = lay0_idx.index_source_slot.?;
-                            const m_chunk = computeIdxTokenShard(m_tokens, w, 0).m_chunk;
-                            var in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
-                            var out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
-                            for (0..w) |ri| {
-                                in_vas[ri] = self.ranks[ri].idx_sel_shard_va;
-                                out_vas[ri] = self.ranks[ri].selected_slots[owner];
+                            if (shard_idx_now) {
+                                const w = self.ranks.len;
+                                const owner = lay0_idx.index_source_slot.?;
+                                const m_chunk = computeIdxTokenShard(total_rows, w, 0).m_chunk;
+                                var in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                                var out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                                for (0..w) |ri| {
+                                    in_vas[ri] = self.ranks[ri].idx_sel_shard_va;
+                                    out_vas[ri] = self.ranks[ri].selected_slots[owner];
+                                }
+                                try self.tp_group.?.allGatherU32Async(
+                                    in_vas[0..w],
+                                    out_vas[0..w],
+                                    @as(usize, m_chunk) * idx_topk,
+                                    self.tp_queues[0..w],
+                                );
                             }
-                            try self.tp_group.?.allGatherU32Async(
-                                in_vas[0..w],
-                                out_vas[0..w],
-                                @as(usize, m_chunk) * idx_topk,
-                                self.tp_queues[0..w],
-                            );
+                            if (scratch) |mem| {
+                                try self.syncAll();
+                                for (self.ranks, 0..) |*rk, ri| {
+                                    const buf = rk.scratch_arena.buf;
+                                    const va = rk.selected_slots[lay0_idx.index_source_slot.?];
+                                    if (va < buf.va or va - buf.va + bytes > buf.size) return error.InvalidArgs;
+                                    const ref = mem[ri * bytes ..][0..bytes];
+                                    const out = mem[4 * bytes ..][0..bytes];
+                                    try self.device.copyD2H(if (pass == 0) ref else out, buf, @intCast(va - buf.va));
+                                    if (pass == 1 and !std.mem.eql(u8, ref, out)) return error.IndexSelectionMismatch;
+                                    if (scores) |score_buf| {
+                                        const addr = rk.scores_va;
+                                        if (addr < buf.va or addr - buf.va + score_bytes > buf.size) return error.InvalidArgs;
+                                        const gold = score_buf[ri * score_bytes ..][0..score_bytes];
+                                        const got = score_buf[4 * score_bytes ..][0..score_bytes];
+                                        try self.device.copyD2H(if (pass == 0) gold else got, buf, @intCast(addr - buf.va));
+                                        if (pass == 1 and !std.mem.eql(u8, gold, got)) return error.IndexScoreMismatch;
+                                    }
+                                }
+                                if (pass == 1 and narrow) std.debug.print("[fitq2-narrow-exact] layer={d} rows={d} ranks=4 score_bytes={d} ids_bytes={d}\n", .{ li, m_tokens, score_bytes, bytes });
+                                if (pass == 1 and solo) std.debug.print("[fitq2-solo-index-exact] layer={d} rows={d} ranks=4 bytes={d} compressed={d}\n", .{ li, m_tokens, bytes, max_c_rows0 });
+                            }
+                            if (solo and shard_idx_now and m_tokens > self.fitq2_shardq_widest) {
+                                self.fitq2_shardq_widest = m_tokens;
+                                std.debug.print("[fitq2-solo-index] rows={d} layer={d} compressed={d}\n", .{ m_tokens, li, max_c_rows0 });
+                            }
                         }
                     }
                 }
 
-                if (do_prof) try profTick.tick(self, &p_acc, 2, &t_ph, use_gpu_ts, &ts_len);
+                if (do_prof) try profTick.tick(self, &p_acc, 2, &t_ph, use_gpu_ts, all_ranks, &ts_len);
 
                 for (self.ranks, 0..) |*rk, ri| {
                     const patches_out: ?*std.ArrayList(DecodePatch) = if (parity_graph) |pg| &pg.ranks[ri].patches else null;
@@ -8636,29 +10245,30 @@ pub const Runner = struct {
 
                     // 5. Sparse MLA + SWA window store + inverse RoPE + grouped wo_a -> wo_b
                     if (batch_slots_opt) |bs| {
-                        for (bs, 0..) |bs_ref, si| {
-                            const seg_m = bs_ref.verify_rows;
-                            if (seg_m == 0) continue;
-                            const tok_b: u64 = @intCast(si);
-                            const slot_q_va = rk.q_va + tok_b * n_heads_loc * head_dim * 2;
-                            const slot_kv_va = rk.kv_va + tok_b * head_dim * 2;
-                            const slot_o_va = rk.o_va + tok_b * n_heads_loc * head_dim * 2;
-                            const slot_sel_off = tok_b * idx_topk * 4;
-                            try self.submitSparseMlaSlot(
-                                rk,
-                                bs_ref.kv,
-                                ri,
-                                li,
-                                seg_m,
-                                bs_ref.start_pos,
-                                slot_q_va,
-                                slot_kv_va,
-                                slot_o_va,
-                                slot_sel_off,
-                                null,
-                                null,
-                                &null_graph,
-                            );
+                        if (parity_graph != null or !try self.tryJointMla(rk, ri, li, bs)) {
+                            for (bs, 0..) |bs_ref, si| {
+                                if (bs_ref.verify_rows == 0) continue;
+                                const tok_b: u64 = @intCast(si);
+                                const slot_q_va = rk.q_va + tok_b * n_heads_loc * head_dim * 2;
+                                const slot_kv_va = rk.kv_va + tok_b * head_dim * 2;
+                                const slot_o_va = rk.o_va + tok_b * n_heads_loc * head_dim * 2;
+                                const slot_sel_off = tok_b * idx_topk * 4;
+                                try self.submitSparseMlaSlot(
+                                    rk,
+                                    bs_ref.kv,
+                                    ri,
+                                    li,
+                                    bs_ref.verify_rows,
+                                    bs_ref.start_pos,
+                                    slot_q_va,
+                                    slot_kv_va,
+                                    slot_o_va,
+                                    slot_sel_off,
+                                    null,
+                                    null,
+                                    &null_graph,
+                                );
+                            }
                         }
                     } else {
                         try self.submitSparseMlaSlot(
@@ -8671,7 +10281,7 @@ pub const Runner = struct {
                             rk.q_va,
                             rk.kv_va,
                             rk.o_va,
-                            0,
+                            @as(u64, dropped) * idx_topk * 4,
                             parity_graph,
                             patches_out,
                             active_graph,
@@ -8679,7 +10289,9 @@ pub const Runner = struct {
                     }
 
                     // Grouped wo_a -> wo_b
-                    if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 3, &t_ph, use_gpu_ts, &ts_len);
+                    if (do_prof and all_ranks_prefill and self.fitq2_pf_detail) {
+                        try profTick.local(self, ri, 3, &local_marks, &ts_len);
+                    } else if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 3, &t_ph, use_gpu_ts, all_ranks, &ts_len);
                     const o_grp_in = (n_heads_loc * head_dim) / o_groups_loc;
                     var wo_a_all_hi2 = (mtl != null and lay.wo_a_descs_va != 0);
                     var wo_a_all_2p = wo_a_all_hi2 and
@@ -8994,7 +10606,7 @@ pub const Runner = struct {
                     try self.submitMat(rk, lay.wo_b, rk.grouped_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.delta_va);
                 }
 
-                if (do_prof) try profTick.tick(self, &p_acc, 4, &t_ph, use_gpu_ts, &ts_len);
+                if (do_prof) try profTick.tick(self, &p_acc, 4, &t_ph, use_gpu_ts, all_ranks, &ts_len);
                 const steer_attn_active = steer_ctx.wantsAttnHook(&self.steer, &self.act_prog, li);
                 var attn_ar_mhc_fused = false;
                 if (self.ranks.len > 1) {
@@ -9008,7 +10620,7 @@ pub const Runner = struct {
                 if (steer_attn_active) {
                     try self.submitSteerSite(parity_graph, cur_seg, steer_ctx, .attn_sub_out, li, m_tokens);
                 }
-                if (do_prof) try profTick.tick(self, &p_acc, 5, &t_ph, use_gpu_ts, &ts_len);
+                if (do_prof) try profTick.tick(self, &p_acc, 5, &t_ph, use_gpu_ts, all_ranks, &ts_len);
 
                 const shard_mhc_ffn = shouldShardMhcGates(
                     self.is_metal,
@@ -9097,7 +10709,8 @@ pub const Runner = struct {
                             .pad0 = 0,
                         };
                         const ffn_p1_pre_mix = (!shard_mhc_ffn and !ffn_fused_norm and !use_ffn_p1_r25 and !(mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) and rk.k.mhc_gates_p1_pre_mix != null);
-                        const ffn_gate_norm = (ffn_p1_pre_mix and !ffn_fuse_router_i8 and rk.k.gate_norm != null and h == 5120 and mc.hc_count == 4);
+                        const pair_norm = ffn_p1_pre_mix and !ffn_fuse_router_i8 and !self.is_metal and
+                            h == 5120 and (sm > 24 or util.env.fitq2_preset.active == .off or (sm >= 2 and self.fitq2_gate_norm)) and rk.k.gate_norm != null;
                         if (!shard_mhc_ffn) {
                             if (mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) {
                                 try self.sub(rk, mtl.?.mhc_gates_pf_nax.?, .{ 1, (sm + 15) / 16, 1 }, .{ 128, 1, 1 }, ffn_mhc_args);
@@ -9124,9 +10737,7 @@ pub const Runner = struct {
                                     .has_prev = 1,
                                     .io_flags = if (res_f32 != 0) 3 else 0,
                                 });
-                                if (!ffn_gate_norm) {
-                                    try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
-                                }
+                                if (!pair_norm) try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
                             } else {
                                 try self.submitMhcGatesP1AndP2(rk, sm, ffn_mhc_args);
                             }
@@ -9198,7 +10809,7 @@ pub const Runner = struct {
                                         .io_flags = if (res_f32 != 0) 3 else 0,
                                     });
                                 }
-                                const ffn_norm_args = abi.Hix2Ds41RmsNormArgs{
+                                const norm_args = abi.Hix2Ds41RmsNormArgs{
                                     .x_va = sub_layer_in_va,
                                     .w_va = lay.ffn_norm_va,
                                     .out_va = sub_norm_va,
@@ -9211,11 +10822,13 @@ pub const Runner = struct {
                                     .out_is_f32 = 0,
                                     .eps = eps,
                                 };
-                                if (ffn_gate_norm) {
-                                    const gn = Ds41GateNormArgs{ .gates = ffn_mhc_args, .norm = ffn_norm_args };
-                                    try self.sub(rk, rk.k.gate_norm.?, .{ sm, 2, 1 }, .{ 256, 1, 1 }, gn);
+                                if (pair_norm) {
+                                    try self.submitGateNorm(rk, GateNormArgs{
+                                        .gates = ffn_mhc_args,
+                                        .norm = norm_args,
+                                    }, self.fitq2_check_index and (li == 2 or li == 20 or li == 39));
                                 } else {
-                                    try self.sub(rk, rk.k.rmsnorm, .{ sm, 1, 1 }, .{ 256, 1, 1 }, ffn_norm_args);
+                                    try self.sub(rk, rk.k.rmsnorm, .{ sm, 1, 1 }, .{ 256, 1, 1 }, norm_args);
                                 }
                             }
                             try self.quantizeAct(rk, sub_norm_va, sm, h, sub_x_i8_va, sub_x_sc_va);
@@ -9289,10 +10902,10 @@ pub const Runner = struct {
                         try self.sub(rk, rk.k.router_p1, .{ (ne + 7) / 8, m_tokens, 1 }, .{ 256, 1, 1 }, rt_args);
                         try self.sub(rk, rk.k.router_p2, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
                     }
-                    if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 6, &t_ph, use_gpu_ts, &ts_len);
+                    if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 6, &t_ph, use_gpu_ts, all_ranks, &ts_len);
 
-                    if (!fitq2_stage and parity_graph == null and m_tokens >= 2 and m_tokens <= 21 and
-                        pairs <= fitq2_experts.DecodeStage.max_pairs and lay.experts == .fitq2)
+                    if (!fitq2_stage and parity_graph == null and self.fitq2_stage_min_uses != 0 and m_tokens >= 2 and (m_tokens <= 8 or self.fitq2_joint16 or (util.env.fitq2_preset.active == .off and m_tokens <= 21)) and
+                        (pairs <= fitq2_experts.DecodeStage.max_pairs or (self.fitq2_joint16 and pairs <= 144)) and lay.experts == .fitq2)
                     {
                         const bank = lay.experts.fitq2;
                         if (rk.fitq2_stage_overlap) |overlap| {
@@ -9303,10 +10916,49 @@ pub const Runner = struct {
                                         try self.filterExpertParallelRoutes(rk, pairs, ne, bank.ep_rank, bank.ep_world)
                                     else
                                         rk.eids_va;
-                                    const stage = rk.fitq2_decode_stage.?;
-                                    staged_banks[ri] = try overlap.begin(self.device, rk.q, li, stage, bank, loan, routes_va, pairs);
-                                    if (stage.wouldClobberLoanCache(pairs, loan.slots, bank.loan_cache_layer)) {
-                                        pager.invalidatePrefillBankLoanCache();
+                                    if (util.env.fitq2_preset.active == .off) {
+                                        const stage = rk.fitq2_decode_stage.?;
+                                        staged_banks[ri] = try overlap.begin(self.device, rk.q, li, stage, bank, loan, routes_va, pairs);
+                                        if (stage.wouldClobberLoanCache(pairs, loan.slots, bank.loan_cache_layer)) {
+                                            pager.invalidatePrefillBankLoanCache();
+                                        }
+                                    } else {
+                                        const preserve = self.fitq2_preserve_hot and self.ranks.len == 4 and
+                                            self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030") and
+                                            self.fitq2_adaptive_loan and !self.fitq2_frequency and bank.packed_loan != null and
+                                            bank.packed_loan.?.untouched(loan.slot_bytes, bank.n_experts_local);
+                                        if (preserve) self.fitq2_preserved[ri] |= @as(u64, 1) << @intCast(li);
+                                        staged_banks[ri] = try overlap.beginWithOptions(self.device, rk.q, li, rk.fitq2_decode_stage.?, bank, loan, routes_va, pairs, .{
+                                            .min_uses = self.fitq2_stage_min_uses,
+                                            .sample = decode_profile and use_gpu_ts,
+                                            .mask_copy = self.fitq2_mask_copy,
+                                            .copy_blocks = if (self.ranks.len == 4 and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030")) self.fitq2_copy_blocks else 16,
+                                            .pipelined_copy = self.fitq2_pipelined_copy,
+                                            .gate_first = self.fitq2_gate_first and self.ranks.len == 4,
+                                            .limit_gate = self.fitq2_limit_gate,
+                                            .verify_pipe = self.fitq2_verify_pipe and fitq2_experts.verifyPipeEligible(
+                                                self.ranks.len,
+                                                self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030"),
+                                                m_tokens,
+                                                self.fitq2_gate_first,
+                                                decode_profile and self.fitq_trace == null,
+                                                self.fitq2_mask_copy,
+                                            ),
+                                            .adaptive_loan = self.fitq2_adaptive_loan,
+                                            .preserve_hot = preserve,
+                                            .frequency = self.fitq2_frequency and self.fitq2_adaptive_loan and self.ranks.len == 4 and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030"),
+                                        });
+                                        // Grouped GEMV writes only its selected pair positions. Keep the
+                                        // original routes and weights for the final ordered reduction.
+                                        // Both large-prefill sort buffers are idle for verification.
+                                        if (self.fitq2_resident_first and self.ranks.len == 4 and self.fitq2_compact_groups and
+                                            !self.fitq2_gate_first and rk.k.qwen4_moe_group_small_m != null and
+                                            rk.fitq2_decode_stage.?.partition_kernel != null)
+                                        {
+                                            try rk.fitq2_decode_stage.?.partition(self.device, rk.q, bank, routes_va, rk.moe_sorted_ids_va, rk.moe_cta_info_va, pairs);
+                                            try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, plan.moe_inter_local, h, mc.swiglu_limit, rk.moe_sorted_ids_va, bank.n_experts_local, pairs, false, bank);
+                                            cold_routes[ri] = rk.moe_cta_info_va;
+                                        }
                                     }
                                 }
                             }
@@ -9459,8 +11111,20 @@ pub const Runner = struct {
                             // and share sh_w1/sh_w3 input quant + run sh_w3 concurrently on disjoint twopass slices.
                             try self.submitSharedFitq2Fused(rk, sw1.fitq2, sw3.fitq2, sw2.fitq2, h, sh_inter_loc, m_tokens, mc.swiglu_limit, self.span_shared_predecoded);
                         } else {
-                            try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
-                            try self.submitMat(rk, sw3, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.up_buf_va);
+                            if (!try self.tryPairIssue(rk, sw1, sw3, rk.norm_out_va, rk.gate_buf_va, rk.up_buf_va, m_tokens)) {
+                                try self.submitMat(rk, sw1, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.gate_buf_va);
+                                if (sw1 == .fitq2 and sw3 == .fitq2 and
+                                    sw1.fitq2.desc.sign_in_va == sw3.fitq2.desc.sign_in_va and
+                                    sw1.fitq2.desc.k_cols == sw3.fitq2.desc.k_cols and
+                                    sw1.fitq2.desc.rot_in == sw3.fitq2.desc.rot_in)
+                                {
+                                    const up = sw3.fitq2;
+                                    const st = if (rk.dense_fitq2) |*state| state else return error.MissingFitq2Kernels;
+                                    try self.submitFitq2Phase(rk, up, &st.kernels, st.scratch, rk.norm_out_va, up.desc.k_cols, rk.up_buf_va, up.desc.r_total, m_tokens, true, .full, true);
+                                } else {
+                                    try self.submitMat(rk, sw3, rk.norm_out_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.up_buf_va);
+                                }
+                            }
                             try self.sub(rk, rk.k.clamped_swiglu, .{ (m_tokens * sh_inter_loc + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ClampedSwigluArgs{
                                 .gate_va = rk.gate_buf_va,
                                 .up_va = rk.up_buf_va,
@@ -9585,7 +11249,7 @@ pub const Runner = struct {
             }
 
             // 7. Routed MoE
-            if (do_prof) try profTick.tick(self, &p_acc, 7, &t_ph, use_gpu_ts, &ts_len);
+            if (do_prof) try profTick.tick(self, &p_acc, 7, &t_ph, use_gpu_ts, all_ranks, &ts_len);
             if (ep_sample_toks > 0) {
                 if (self.expert_profile_sampler) |*ep| {
                     // Copy raw router IDs before offloaded HI2/MXFP wave staging overwrites rk0.eids_s.
@@ -10236,7 +11900,7 @@ pub const Runner = struct {
                         }
                     },
                 }
-                if (do_prof) try profTick.tick(self, &p_acc, 9, &t_ph, use_gpu_ts, &ts_len);
+                if (do_prof) try profTick.tick(self, &p_acc, 9, &t_ph, use_gpu_ts, all_ranks, &ts_len);
             } else if (!need_wave_host) {
                 for (self.ranks, 0..) |*rk, ri| {
                     const lay = &rk.w.layers[li];
@@ -10254,7 +11918,9 @@ pub const Runner = struct {
                     };
                     var rids_va = if (is_ep) rk.wave_eids_va else rk.eids_va;
                     if (staged_banks[ri] != null) {
-                        try rk.fitq2_stage_overlap.?.depend(self.device, rk.q, li);
+                        if (!staged_banks[ri].?.deferred_gate)
+                            try rk.fitq2_stage_overlap.?.dependGate(self.device, rk.q, li, staged_banks[ri].?.gate_ready);
+                        rids_va = cold_routes[ri] orelse rids_va;
                     } else if (is_ep) {
                         const ep_r: u32 = switch (lay.experts) {
                             .hi2v6 => |eb| eb.ep_rank,
@@ -10270,21 +11936,22 @@ pub const Runner = struct {
                         };
                         rids_va = try self.filterExpertParallelRoutes(rk, pairs, ne, ep_r, ep_w);
                     }
-                    if (manage_cold_stage and fitq2_stage) try rk.w.fitq2_pager.?.waitPrefillColdStage(li, rk.q);
-                    if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 8, &t_ph, use_gpu_ts, &ts_len);
+                    if (mark_waits) try self.device.submitBarrierEx(rk.q, &.{}, PrefillCopies.waitMark(self, ri, li, false), .{ .flush_doorbell = false });
+                    if (manage_cold_stage and fitq2_stage and (tail_step == null or tail_step.?.lane == 0)) try rk.w.fitq2_pager.?.waitPrefillColdStage(li, rk.q);
+                    if (mark_waits) try self.device.submitBarrierEx(rk.q, &.{}, PrefillCopies.waitMark(self, ri, li, true), .{ .flush_doorbell = false });
                     try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, mc.swiglu_limit, rids_va, n_exp_arg, pairs, fitq2_stage, staged_banks[ri]);
                     if (do_prof and ri == 0) {
                         const fitq2_pcie_direct = (!fitq2_stage and lay.experts == .fitq2 and (lay.experts.fitq2.host_experts != 0 or lay.experts.fitq2.cold_pages_va != 0));
-                        try profTick.tick(self, &p_acc, if (fitq2_pcie_direct) 10 else 9, &t_ph, use_gpu_ts, &ts_len);
+                        try profTick.tick(self, &p_acc, if (fitq2_pcie_direct) 10 else 9, &t_ph, use_gpu_ts, all_ranks, &ts_len);
                     }
-                    if (manage_cold_stage and fitq2_stage) try rk.w.fitq2_pager.?.releasePrefillColdStage(li, rk.q);
+                    if (manage_cold_stage and fitq2_stage and (tail_step == null or tail_step.?.last)) try rk.w.fitq2_pager.?.releasePrefillColdStage(li, rk.q);
                 }
             } else {
                 // Offloaded or EP wave-partitioned dispatch across ranks.
                 try self.syncAll();
                 try self.ranks[0].scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(self.host_rids[0..pairs]), self.ranks[0].eids_s);
                 try self.ranks[0].scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(self.host_wts[0..pairs]), self.ranks[0].eweights_s);
-                if (do_prof) try profTick.tick(self, &p_acc, 8, &t_ph, use_gpu_ts, &ts_len);
+                if (do_prof) try profTick.tick(self, &p_acc, 8, &t_ph, use_gpu_ts, all_ranks, &ts_len);
 
                 if (self.ranks.len <= 1) {
                     try self.runRankMoEOffloadWaves(&self.ranks[0], li, m_tokens, tk, h, mc.swiglu_limit, ne, pairs);
@@ -10325,7 +11992,7 @@ pub const Runner = struct {
                         if (worker_errs[ri]) |e| return e;
                     }
                 }
-                if (do_prof) try profTick.tick(self, &p_acc, 10, &t_ph, use_gpu_ts, &ts_len);
+                if (do_prof) try profTick.tick(self, &p_acc, 10, &t_ph, use_gpu_ts, all_ranks, &ts_len);
             }
 
             const steer_ffn_active = steer_ctx.wantsFfnHook(&self.steer, &self.act_prog, li);
@@ -10345,7 +12012,7 @@ pub const Runner = struct {
                     .res_is_f32 = res_f32,
                     .pad0 = 0,
                 });
-                if (do_prof) try profTick.tick(self, &p_acc, 11, &t_ph, use_gpu_ts, &ts_len);
+                if (do_prof) try profTick.tick(self, &p_acc, 11, &t_ph, use_gpu_ts, all_ranks, &ts_len);
             } else {
                 const lay0_is_ep: bool = switch (lay0.experts) {
                     .hi2v6 => |eb| eb.is_ep,
@@ -10423,7 +12090,7 @@ pub const Runner = struct {
                     },
                 }
 
-                if (do_prof) try profTick.tick(self, &p_acc, 11, &t_ph, use_gpu_ts, &ts_len);
+                if (do_prof) try profTick.tick(self, &p_acc, 11, &t_ph, use_gpu_ts, all_ranks, &ts_len);
                 var ffn_ar_mhc_fused = false;
                 if (self.ranks.len > 1) {
                     if (prestaged_ar2) {
@@ -10450,7 +12117,7 @@ pub const Runner = struct {
                 if (steer_ffn_active) {
                     try self.submitSteerSite(parity_graph, cur_seg, steer_ctx, .ffn_sub_out, li, m_tokens);
                 }
-                if (do_prof) try profTick.tick(self, &p_acc, 12, &t_ph, use_gpu_ts, &ts_len);
+                if (do_prof) try profTick.tick(self, &p_acc, 12, &t_ph, use_gpu_ts, all_ranks, &ts_len);
 
                 if (!ffn_ar_mhc_fused) {
                     const mhc_gy = if (self.is_metal) (h + 255) / 256 else (h + 511) / 512;
@@ -10482,108 +12149,156 @@ pub const Runner = struct {
             has_prev = true;
         }
 
-        // Collapse 4 streams (last token or all verify tokens) + final norm + LM head + greedy argmax
-        if (!run_head) return;
-        const rk0 = &self.ranks[0];
-        const n_out: u32 = if (want_all_logits) m_tokens else 1;
-        const head_tp = (self.ranks.len > 1 and rk0.w.tp_plan.head_sharded and rk0.k.argmax_pair_f32 != null and self.tp_group != null);
-        const lm_batched = (n_out > 1 and n_out <= 8);
-        if (head_tp) {
-            var val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
-            var id_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
-            var vocab_offs: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
-            for (self.ranks, 0..) |*rk, ri| {
-                const out_res_va = if (want_all_logits) rk.res_va else rk.res_va + @as(u64, m_tokens - 1) * hc * h * res_elem_bytes;
-                const out_pg_va = if (want_all_logits) cur_prev_gates_vas[ri] else cur_prev_gates_vas[ri] + @as(u64, m_tokens - 1) * 24 * 4;
-                try self.sub(rk, rk.k.mhc_collapse, .{ n_out, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCollapseArgs{
+        // YOCO chunks omit the output head. They still need to harvest
+        // their phase markers before the next chunk reuses the signals.
+        if (prefix_layers == null and (tail_step == null or layer_count == mc.num_hidden_layers)) {
+            // Collapse 4 streams (last token or all verify tokens) + final norm + LM head + greedy argmax
+            if (!run_head) return;
+            const rk0 = &self.ranks[0];
+            const n_out: u32 = if (want_all_logits) m_tokens else 1;
+            const head_tp = (self.ranks.len > 1 and rk0.w.tp_plan.head_sharded and rk0.k.argmax_pair_f32 != null and self.tp_group != null);
+            const lm_batched = (n_out > 1 and n_out <= 8) or
+                wideHead(self.fitq2_head24, self.ranks.len, head_tp, self.fitq2_joint16 and batch_slots_opt != null, n_out);
+            if (head_tp) {
+                var val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                var id_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                var vocab_offs: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+                for (self.ranks, 0..) |*rk, ri| {
+                    const out_res_va = if (want_all_logits) rk.res_va else rk.res_va + @as(u64, m_tokens - 1) * hc * h * res_elem_bytes;
+                    const out_pg_va = if (want_all_logits) cur_prev_gates_vas[ri] else cur_prev_gates_vas[ri] + @as(u64, m_tokens - 1) * 24 * 4;
+                    try self.sub(rk, rk.k.mhc_collapse, .{ n_out, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCollapseArgs{
+                        .res_va = out_res_va,
+                        .prev_gates_va = out_pg_va,
+                        .norm_w_va = rk.w.norm_va,
+                        .out_va = rk.hidden_last_va,
+                        .m_tokens = n_out,
+                        .hidden = h,
+                        .has_prev = @intFromBool(has_prev),
+                        .w_is_bf16 = @intFromBool(rk.w.norm_is_bf16),
+                        .rms_eps = eps,
+                        .res_is_f32 = res_f32,
+                    });
+                    const v_loc = rk.w.tp_plan.head_vocab_local;
+                    try self.sub(rk, rk.k.dense_bf16_gemv, .{ (v_loc + 3) / 4, if (lm_batched) 1 else n_out, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41Bf16GemvArgs{
+                        .x_va = rk.hidden_last_va,
+                        .w_va = rk.w.head_va,
+                        .out_va = rk.logits_s.va,
+                        .m_tokens = n_out,
+                        .n_rows = v_loc,
+                        .k_cols = h,
+                        .w_is_bf16 = @intFromBool(rk.w.head_is_bf16),
+                        .out_f32 = 1,
+                        .pad0 = if (lm_batched) 1 else 0,
+                    });
+                    try self.sub(rk, rk.k.argmax_pair_f32.?, .{ n_out, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ArgmaxPairArgs{
+                        .logits_va = rk.logits_s.va,
+                        .out_vals_va = rk.argmax_val_s.va,
+                        .out_ids_va = rk.next_tok_s.va,
+                        .m_tokens = n_out,
+                        .vocab = v_loc,
+                    });
+                    val_vas[ri] = rk.argmax_val_s.va;
+                    id_vas[ri] = rk.next_tok_s.va;
+                    vocab_offs[ri] = rk.w.tp_plan.head_vocab_offset;
+                }
+                const w = self.ranks.len;
+                try self.tp_group.?.argmaxF32Async(val_vas[0..w], id_vas[0..w], id_vas[0..w], vocab_offs[0..w], n_out, self.tp_queues[0..w], null);
+            } else {
+                const out_res_va = if (want_all_logits) rk0.res_va else rk0.res_va + @as(u64, m_tokens - 1) * hc * h * res_elem_bytes;
+                const out_pg_va = if (want_all_logits) cur_prev_gates_vas[0] else cur_prev_gates_vas[0] + @as(u64, m_tokens - 1) * 24 * 4;
+                try self.sub(rk0, rk0.k.mhc_collapse, .{ n_out, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCollapseArgs{
                     .res_va = out_res_va,
                     .prev_gates_va = out_pg_va,
-                    .norm_w_va = rk.w.norm_va,
-                    .out_va = rk.hidden_last_va,
+                    .norm_w_va = rk0.w.norm_va,
+                    .out_va = rk0.hidden_last_va,
                     .m_tokens = n_out,
                     .hidden = h,
                     .has_prev = @intFromBool(has_prev),
-                    .w_is_bf16 = @intFromBool(rk.w.norm_is_bf16),
+                    .w_is_bf16 = @intFromBool(rk0.w.norm_is_bf16),
                     .rms_eps = eps,
                     .res_is_f32 = res_f32,
                 });
-                const v_loc = rk.w.tp_plan.head_vocab_local;
-                try self.sub(rk, rk.k.dense_bf16_gemv, .{ (v_loc + 3) / 4, if (lm_batched) 1 else n_out, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41Bf16GemvArgs{
-                    .x_va = rk.hidden_last_va,
-                    .w_va = rk.w.head_va,
-                    .out_va = rk.logits_s.va,
+                try self.sub(rk0, rk0.k.dense_bf16_gemv, .{ (mc.vocab_size + 3) / 4, if (lm_batched) 1 else n_out, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41Bf16GemvArgs{
+                    .x_va = rk0.hidden_last_va,
+                    .w_va = rk0.w.head_va,
+                    .out_va = rk0.logits_s.va,
                     .m_tokens = n_out,
-                    .n_rows = v_loc,
+                    .n_rows = mc.vocab_size,
                     .k_cols = h,
-                    .w_is_bf16 = @intFromBool(rk.w.head_is_bf16),
+                    .w_is_bf16 = @intFromBool(rk0.w.head_is_bf16),
                     .out_f32 = 1,
                     .pad0 = if (lm_batched) 1 else 0,
                 });
-                try self.sub(rk, rk.k.argmax_pair_f32.?, .{ n_out, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ArgmaxPairArgs{
-                    .logits_va = rk.logits_s.va,
-                    .out_vals_va = rk.argmax_val_s.va,
-                    .out_ids_va = rk.next_tok_s.va,
+                try self.sub(rk0, rk0.k.argmax_f32, .{ n_out, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ArgmaxArgs{
+                    .logits_va = rk0.logits_s.va,
+                    .out_ids_va = rk0.next_tok_s.va,
                     .m_tokens = n_out,
-                    .vocab = v_loc,
+                    .vocab = mc.vocab_size,
                 });
-                val_vas[ri] = rk.argmax_val_s.va;
-                id_vas[ri] = rk.next_tok_s.va;
-                vocab_offs[ri] = rk.w.tp_plan.head_vocab_offset;
             }
-            const w = self.ranks.len;
-            try self.tp_group.?.argmaxF32Async(val_vas[0..w], id_vas[0..w], id_vas[0..w], vocab_offs[0..w], n_out, self.tp_queues[0..w], null);
-        } else {
-            const out_res_va = if (want_all_logits) rk0.res_va else rk0.res_va + @as(u64, m_tokens - 1) * hc * h * res_elem_bytes;
-            const out_pg_va = if (want_all_logits) cur_prev_gates_vas[0] else cur_prev_gates_vas[0] + @as(u64, m_tokens - 1) * 24 * 4;
-            try self.sub(rk0, rk0.k.mhc_collapse, .{ n_out, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCollapseArgs{
-                .res_va = out_res_va,
-                .prev_gates_va = out_pg_va,
-                .norm_w_va = rk0.w.norm_va,
-                .out_va = rk0.hidden_last_va,
-                .m_tokens = n_out,
-                .hidden = h,
-                .has_prev = @intFromBool(has_prev),
-                .w_is_bf16 = @intFromBool(rk0.w.norm_is_bf16),
-                .rms_eps = eps,
-                .res_is_f32 = res_f32,
-            });
-            try self.sub(rk0, rk0.k.dense_bf16_gemv, .{ (mc.vocab_size + 3) / 4, if (lm_batched) 1 else n_out, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41Bf16GemvArgs{
-                .x_va = rk0.hidden_last_va,
-                .w_va = rk0.w.head_va,
-                .out_va = rk0.logits_s.va,
-                .m_tokens = n_out,
-                .n_rows = mc.vocab_size,
-                .k_cols = h,
-                .w_is_bf16 = @intFromBool(rk0.w.head_is_bf16),
-                .out_f32 = 1,
-                .pad0 = if (lm_batched) 1 else 0,
-            });
-            try self.sub(rk0, rk0.k.argmax_f32, .{ n_out, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41ArgmaxArgs{
-                .logits_va = rk0.logits_s.va,
-                .out_ids_va = rk0.next_tok_s.va,
-                .m_tokens = n_out,
-                .vocab = mc.vocab_size,
-            });
-        }
-        if (parity_graph) |pg| {
-            const dg0 = &pg.ranks[0];
-            if (cur_seg >= 1) {
-                const s0 = seg_splits[0];
-                const s1 = if (cur_seg >= 2) seg_splits[1] else dg0.patches.items.len;
-                for (dg0.patches.items[s0..s1]) |*p| p.seg_idx = 1;
-                if (cur_seg >= 2) {
-                    for (dg0.patches.items[s1..]) |*p| p.seg_idx = 2;
+            if (parity_graph) |pg| {
+                const dg0 = &pg.ranks[0];
+                if (cur_seg >= 1) {
+                    const s0 = seg_splits[0];
+                    const s1 = if (cur_seg >= 2) seg_splits[1] else dg0.patches.items.len;
+                    for (dg0.patches.items[s0..s1]) |*p| p.seg_idx = 1;
+                    if (cur_seg >= 2) {
+                        for (dg0.patches.items[s1..]) |*p| p.seg_idx = 2;
+                    }
+                }
+                for (0..self.ranks.len) |ri| {
+                    pg.ranks[ri].seg_count = if (ri == 0) cur_seg + 1 else 1;
                 }
             }
-            for (0..self.ranks.len) |ri| {
-                pg.ranks[ri].seg_count = if (ri == 0) cur_seg + 1 else 1;
-            }
+        }
+        if (self.fitq_trace) |t| {
+            try self.syncAll();
+            t.harvest(self.device, self.ranks, "verify", m_tokens);
         }
         if (do_prof) {
-            try profTick.tick(self, &p_acc, 13, &t_ph, use_gpu_ts, &ts_len);
+            try profTick.tick(self, &p_acc, 13, &t_ph, use_gpu_ts, all_ranks, &ts_len);
             if (use_gpu_ts and ts_len > 1) {
+                if (all_ranks) {
+                    for (self.ranks) |*rk| self.device.flushQueue(rk.q);
+                }
+                if (pending) |n| {
+                    if (!n.started and (self.pf_options.overlap or self.pf_options.early))
+                        try n.launch(self, kv, engram_buf_idx, layer_count);
+                }
                 try self.device.waitSignal(self.ranks[0].q, &self.prof_ts_sigs[ts_len - 1], 60_000_000_000);
                 harvestGpuPhaseSignals(self.device, self.prof_ts_sigs[0..ts_len], self.prof_ts_buckets[0..ts_len], self.prof_sys_freq, &p_acc);
+                if (all_ranks) {
+                    for (self.ranks[1..], 0..) |*rk, i| {
+                        const sigs = self.prof_other_rank_sigs[i * self.prof_ts_sigs.len ..][0..ts_len];
+                        try self.device.waitSignal(rk.q, &sigs[ts_len - 1], 60_000_000_000);
+                        var rank_ms: [PROF_BUCKET_COUNT]f64 = @splat(0.0);
+                        harvestGpuPhaseSignals(self.device, sigs, self.prof_ts_buckets[0..ts_len], self.prof_sys_freq, &rank_ms);
+                        std.debug.print("[DSV41-PROF-RANK r={d} m={d} pos={d}] engram_gpu={d:.2}ms qkv={d:.2}ms comp_idx={d:.2}ms mla={d:.2}ms wo={d:.2}ms ar1={d:.2}ms ffn_sh={d:.2}ms moe={d:.2}ms ar2={d:.2}ms lm={d:.2}ms\n", .{
+                            i + 1, m_tokens, start_pos, rank_ms[0], rank_ms[1], rank_ms[2], rank_ms[3], rank_ms[4], rank_ms[5], rank_ms[6] + rank_ms[7], rank_ms[8] + rank_ms[9] + rank_ms[10] + rank_ms[11], rank_ms[12], rank_ms[13],
+                        });
+                    }
+                }
+                if (decode_profile and all_ranks and self.fitq2_stage_min_uses != 0) {
+                    for (self.ranks, 0..) |*rk, ri| {
+                        if (rk.fitq2_stage_overlap) |overlap| {
+                            const sigs = if (ri == 0) self.prof_ts_sigs[0..ts_len] else self.prof_other_rank_sigs[(ri - 1) * self.prof_ts_sigs.len ..][0..ts_len];
+                            try overlap.report(self.device, ri, m_tokens, start_pos, self.fitq2_stage_min_uses, sigs, self.prof_ts_buckets[0..ts_len]);
+                        }
+                    }
+                }
+            }
+            if (all_ranks_prefill and self.fitq2_pf_detail and use_gpu_ts) {
+                for (0..self.ranks.len) |ri| {
+                    const sigs = if (ri == 0) self.prof_ts_sigs[0..ts_len] else self.prof_other_rank_sigs[(ri - 1) * self.prof_ts_sigs.len ..][0..ts_len];
+                    if (capture_copies) staged_profile.emit(self, ri, initial_pos, layer_count);
+                    var ticks: [416]u64 = undefined;
+                    if (ts_len > ticks.len or self.prof_sys_freq == 0) return error.InvalidTraceConfig;
+                    for (sigs, 0..) |*sig, ii| {
+                        const ts = self.device.readSignalTs(sig);
+                        ticks[ii] = if (ts.end_ts != 0) ts.end_ts else ts.start_ts;
+                    }
+                    std.debug.print("[fitq2-pf-rank] rank={d} pos={d} rows={d} layers={d} hz={d} buckets={any} ticks={any}\n", .{ ri, initial_pos, total_rows, layer_count, self.prof_sys_freq, self.prof_ts_buckets[0..ts_len], ticks[0..ts_len] });
+                }
             }
             var sum_ms: f64 = 0.0;
             for (p_acc) |v| sum_ms += v;
@@ -11349,7 +13064,7 @@ pub const Runner = struct {
             self.syncAll() catch {};
             for (self.ranks) |*rk| rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q) catch {};
         };
-        try self.runForwardCore(kv, tokens, start_pos, null, false, false, false, active_buf, null, true, null, fitq2_stage, steer_ctx, false, .full, 0, prefix_layers, true, false);
+        try self.runForwardCore(kv, tokens, start_pos, null, false, false, false, active_buf, null, true, null, prefix_layers, fitq2_stage, false, null, steer_ctx, false, .full, 0, prefix_layers, true, false);
         if (self.ranks.len == 1) {
             try self.device.submitBarrier(rk0.q, &.{}, rk0.sig_ptr);
             if (next_prefetch) |np| try self.startPrefetchEngram(kv, np, active_buf ^ 1);
@@ -11370,6 +13085,48 @@ pub const Runner = struct {
         req_alpha: ?f32,
         capture_resid: bool,
     ) !u32 {
+        return self.forwardPrefixOrStep(kv, tokens, start_pos, ngram_opt, capture_dspark_taps, next_prefetch, req_alpha, capture_resid, null);
+    }
+
+    pub fn forwardPromptPrefix(
+        self: *Runner,
+        kv: *KvState,
+        tokens: []const u32,
+        start_pos: u32,
+        ngram_opt: ?*engram_mod.NgramHashState,
+        next_prefetch: ?EngramPrefetchHint,
+        prefix_layers: usize,
+    ) !void {
+        const mc = &self.ranks[0].w.mc;
+        if (prefix_layers == 0 or prefix_layers >= mc.num_hidden_layers) return error.InvalidArgs;
+        if (start_pos == 0) {
+            // The first full-depth chunk may read these windows as it rebuilds them.
+            const layer_bytes = @as(usize, kv.window_cap) * mc.head_dim * @sizeOf(u16);
+            const size = (mc.num_hidden_layers - prefix_layers) * layer_bytes;
+            for (kv.ranks[0..kv.n_ranks]) |*rkv| {
+                const va = rkv.window_va + prefix_layers * layer_bytes;
+                try rkv.arena.zeroSlice(self.allocator, self.device, .{
+                    .va = va,
+                    .offset = @intCast(va - rkv.arena.buf.va),
+                    .size = size,
+                });
+            }
+        }
+        _ = try self.forwardPrefixOrStep(kv, tokens, start_pos, ngram_opt, false, next_prefetch, null, false, prefix_layers);
+    }
+
+    fn forwardPrefixOrStep(
+        self: *Runner,
+        kv: *KvState,
+        tokens: []const u32,
+        start_pos: u32,
+        ngram_opt: ?*engram_mod.NgramHashState,
+        capture_dspark_taps: bool,
+        next_prefetch: ?EngramPrefetchHint,
+        req_alpha: ?f32,
+        capture_resid: bool,
+        prefix_layers: ?usize,
+    ) !u32 {
         if (tokens.len == 0 or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
         const rk0 = &self.ranks[0];
         // FITQ2 dense and staged decode loans run eager until graph replay refreshes their dynamic state.
@@ -11387,6 +13144,7 @@ pub const Runner = struct {
 
         const t_eng = std.Io.Timestamp.now(self.io, .awake);
         if (!use_graph and self.prefetch_eng.matches(kv.window_va, start_pos, tokens)) {
+            if (self.prefetch_eng.scheduled) std.debug.print("[fitq2-round] hit pos={d} rows={d}\n", .{ start_pos, tokens.len });
             active_buf = self.prefetch_eng.buf_idx;
             self.prefetch_eng.active = false;
             has_async = true;
@@ -11454,7 +13212,7 @@ pub const Runner = struct {
                     try self.device.beginGraphCapture(rk.q, &(dg.ranks[ri].segs[0].?));
                     cap_ranks += 1;
                 }
-                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, false, false, 0, null, !can_async_engram, null, false, steer_ctx, false);
+                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, false, false, 0, null, !can_async_engram, null, null, false, false, null, steer_ctx, false);
                 for (0..cap_ranks) |ri| {
                     try self.device.endGraphCapture(self.ranks[ri].q);
                 }
@@ -11506,9 +13264,29 @@ pub const Runner = struct {
             const ktrace_active = self.prof_session != null;
             if (ktrace_active) self.prof_session.?.beginKernelTraceStep();
             errdefer if (ktrace_active) self.prof_session.?.endKernelTraceStep(self.ranks[0].dev_idx, false);
-            try self.runForwardImpl(kv, tokens, start_pos, null, capture_dspark_taps, false, false, active_buf, async_ptr, true, null, fitq2_stage, steer_ctx, do_cap_resid);
+            var next: NextEngram = undefined;
+            const pending: ?*NextEngram = if (next_prefetch != null and has_async and self.ranks.len == 4 and
+                tokens.len >= 16 and (self.pf_options.early or self.fitq2_pf_detail))
+            blk: {
+                next = .{ .hint = next_prefetch.?, .current = &has_async };
+                break :blk &next;
+            } else null;
+            errdefer if (pending) |n| {
+                if (n.started) self.cancelPrefetchEngram();
+            };
+            try self.runForwardImpl(kv, tokens, start_pos, null, capture_dspark_taps, false, false, active_buf, async_ptr, true, null, prefix_layers, fitq2_stage, false, pending, steer_ctx, do_cap_resid);
+            const pair = self.pair_schedule;
+            const timed = pair != null and pair.?.trace;
+            // Slots 43 and 44 mark each lane before its host join.
+            if (timed) try self.markPhase(@as(usize, 43) + active_buf, 0, true);
             if (has_async) {
-                if (async_ptr) |ap| ap.join();
+                // Paired prefixes retain both banks through the layer loop.
+                // Only wait at the actual consumer for each table.
+                if (pair == null or !pair.?.overlap) {
+                    const begin = if (timed) std.Io.Timestamp.now(self.io, .awake) else undefined;
+                    if (async_ptr) |ap| ap.join();
+                    if (timed) pair.?.joins[active_buf] = PairSchedule.elapsed(self, begin);
+                }
                 has_async = false;
             }
             const t_sync0 = if (self.prof_phases or self.prof_prefill) std.Io.Timestamp.now(self.io, .awake) else undefined;
@@ -11519,10 +13297,19 @@ pub const Runner = struct {
                 }
                 try self.device.waitSignal(rk0.q, rk0.sig_ptr, 60_000_000_000);
             } else {
-                if (next_prefetch) |np| {
+                if (pending) |n| {
+                    if (!n.started) try n.launch(self, kv, active_buf, 0);
+                } else if (next_prefetch) |np| {
                     try self.startPrefetchEngram(kv, np, active_buf ^ 1);
                 }
+                const sync_begin = if (timed) std.Io.Timestamp.now(self.io, .awake) else undefined;
                 try self.syncAll();
+                if (timed) pair.?.syncs[active_buf] = PairSchedule.elapsed(self, sync_begin);
+                if (pending) |n| {
+                    const elapsed = n.start.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds;
+                    const live = self.prefetch_eng.matches(n.hint.slot_window orelse kv.window_va, n.hint.start_pos, n.hint.tokens);
+                    std.debug.print("[fitq2-pf-launch] pos={d} next={d} layer={d} matched={} until_sync_us={d}\n", .{ start_pos, n.hint.start_pos, n.layer, live, @divTrunc(elapsed, 1000) });
+                }
             }
             if (self.prof_phases or self.prof_prefill) {
                 self.last_d2h_sync_ms = @as(f64, @floatFromInt(t_sync0.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds)) / 1.0e6;
@@ -11537,6 +13324,7 @@ pub const Runner = struct {
             }
         }
 
+        if (prefix_layers != null) return 0;
         var next_tok: u32 = 0;
         try rk0.scratch_arena.copyOut(self.device, std.mem.asBytes(&next_tok), .{
             .va = rk0.next_tok_s.va,
@@ -11557,6 +13345,32 @@ pub const Runner = struct {
         return .{ .start = start, .len = @min(sub_max, total_tokens - start) };
     }
 
+    pub fn computeSpanSubChunkRangeBalanced(
+        total_tokens: usize,
+        sub_max: usize,
+        sub_idx: usize,
+        min_tail: usize,
+    ) SpanSubChunk {
+        const n_subs: usize = (total_tokens + sub_max - 1) / sub_max;
+        if (n_subs >= 2 and min_tail > 0 and min_tail * 2 <= sub_max) {
+            const raw_last = total_tokens - (n_subs - 1) * sub_max;
+            if (raw_last < min_tail) {
+                const tail_base = (n_subs - 2) * sub_max;
+                const pair = sub_max + raw_last;
+                const penult_len = (pair + 1) / 2;
+                if (sub_idx == n_subs - 2) return .{ .start = tail_base, .len = penult_len };
+                if (sub_idx == n_subs - 1) return .{ .start = tail_base + penult_len, .len = pair - penult_len };
+            }
+        }
+        return computeSpanSubChunkRange(total_tokens, sub_max, sub_idx);
+    }
+
+    pub const SpanStepResult = struct {
+        next_tok: u32,
+        tap_start_rel: usize = 0,
+        tap_len: usize = 0,
+    };
+
     /// Layer-batched spanned prefill: runs `S` sub-chunks of up to `max_chunk` tokens through
     /// each layer's attention/MLA/indexer/router (Phase A), waits ONCE for that layer's cold
     /// expert bank to arrive over PCIe, then runs all `S` sub-chunks' shared+routed MoE and
@@ -11569,16 +13383,33 @@ pub const Runner = struct {
         ngram_opt: ?*engram_mod.NgramHashState,
         req_alpha: ?f32,
     ) !u32 {
+        return (try self.forwardSpanStepOpts(kv, tokens, start_pos, ngram_opt, req_alpha, false, 0)).next_tok;
+    }
+
+    pub fn forwardSpanStepOpts(
+        self: *Runner,
+        kv: *KvState,
+        tokens: []const u32,
+        start_pos: u32,
+        ngram_opt: ?*engram_mod.NgramHashState,
+        req_alpha: ?f32,
+        capture_last_taps: bool,
+        min_tail_tokens: usize,
+    ) !SpanStepResult {
         const rk0 = &self.ranks[0];
         const sub_max: usize = self.rcfg.max_chunk;
         const span_cap: usize = rk0.span_cap;
         if (span_cap < 2 or tokens.len <= sub_max or tokens.len > sub_max * span_cap) {
-            return self.forwardStepWithPrefetchOpts(kv, tokens, start_pos, ngram_opt, false, null, req_alpha, false);
+            const nt = try self.forwardStepWithPrefetchOpts(kv, tokens, start_pos, ngram_opt, capture_last_taps, null, req_alpha, false);
+            return .{ .next_tok = nt, .tap_start_rel = 0, .tap_len = if (capture_last_taps) tokens.len else 0 };
         }
         const n_subs: usize = (tokens.len + sub_max - 1) / sub_max;
         if (n_subs < 2) {
-            return self.forwardStepWithPrefetchOpts(kv, tokens, start_pos, ngram_opt, false, null, req_alpha, false);
+            const nt = try self.forwardStepWithPrefetchOpts(kv, tokens, start_pos, ngram_opt, capture_last_taps, null, req_alpha, false);
+            return .{ .next_tok = nt, .tap_start_rel = 0, .tap_len = if (capture_last_taps) tokens.len else 0 };
         }
+        const eff_min_tail: usize = if (capture_last_taps) min_tail_tokens else 0;
+        const last_r = computeSpanSubChunkRangeBalanced(tokens.len, sub_max, n_subs - 1, eff_min_tail);
 
         const mc = &rk0.w.mc;
         const h: usize = mc.hidden_size;
@@ -11671,7 +13502,7 @@ pub const Runner = struct {
                 .size = tokens.len * @sizeOf(u32),
             }, std.mem.sliceAsBytes(tokens));
             for (0..n_subs) |si| {
-                const sub_r = computeSpanSubChunkRange(tokens.len, sub_max, si);
+                const sub_r = computeSpanSubChunkRangeBalanced(tokens.len, sub_max, si, eff_min_tail);
                 const sub_m: u32 = @intCast(sub_r.len);
                 const sub_ids_va = rk.span_ids_s.va + @as(u64, sub_r.start) * @sizeOf(u32);
                 const sub_res_va = rk.span_res_va + @as(u64, si * rk.span_sub_res_bytes);
@@ -11722,31 +13553,36 @@ pub const Runner = struct {
                 null;
 
             // Phase A: run Engram + attention/MLA/indexer/wo/AR + FFN mHC/router directly in span_* slots (zero-copy).
+            const ebuf_count: usize = @max(@as(usize, 2), rk0.engram_buf_count);
             for (0..n_subs) |si| {
-                const sub_r = computeSpanSubChunkRange(tokens.len, sub_max, si);
+                const sub_r = computeSpanSubChunkRangeBalanced(tokens.len, sub_max, si, eff_min_tail);
                 const sub_toks = tokens[sub_r.start .. sub_r.start + sub_r.len];
                 const sub_pos: u32 = start_pos + @as(u32, @intCast(sub_r.start));
-                const ebuf: u1 = @intCast(si & 1);
+                const ebuf: u3 = @intCast(si % ebuf_count);
                 if (engram_slot_opt) |eslot| {
-                    // Wait before reusing the same host_pinned Engram staging buffer (2 buffers total).
-                    if (si >= 2) try self.syncAll();
+                    // Only drain before wrapping around the host_pinned Engram staging ring.
+                    if (si >= ebuf_count) try self.syncAll();
                     try self.prepareEngramSlot(eslot, ebuf, sub_toks, sub_pos, ngram_opt);
                 }
                 bindSpanSlot(self.ranks, si, sub_r.len * tk * @sizeOf(i32), sub_r.len * tk * @sizeOf(f32));
                 const steer_ctx = try self.prepareSteerUniform(@intCast(sub_r.len), req_alpha, true);
+                const is_last_sub = (si + 1 == n_subs);
                 try self.runForwardCore(
                     kv,
                     sub_toks,
                     sub_pos,
                     null,
-                    false,
+                    capture_last_taps and is_last_sub,
                     false,
                     false,
                     ebuf,
                     null,
                     false,
                     null,
+                    null,
                     fitq2_stage,
+                    false,
+                    null,
                     steer_ctx,
                     false,
                     .phase_a,
@@ -11779,7 +13615,7 @@ pub const Runner = struct {
             self.span_shared_predecoded = shared_predecoded;
             errdefer self.span_shared_predecoded = prev_predecoded;
             for (0..n_subs) |si| {
-                const sub_r = computeSpanSubChunkRange(tokens.len, sub_max, si);
+                const sub_r = computeSpanSubChunkRangeBalanced(tokens.len, sub_max, si, eff_min_tail);
                 const sub_toks = tokens[sub_r.start .. sub_r.start + sub_r.len];
                 const sub_pos: u32 = start_pos + @as(u32, @intCast(sub_r.start));
                 const is_final_sub = (li + 1 == layer_count and si + 1 == n_subs);
@@ -11797,7 +13633,10 @@ pub const Runner = struct {
                     null,
                     false,
                     null,
+                    null,
                     fitq2_stage,
+                    false,
+                    null,
                     steer_ctx,
                     false,
                     .phase_b,
@@ -11858,7 +13697,21 @@ pub const Runner = struct {
             .offset = rk0.next_tok_s.offset,
             .size = 4,
         });
-        return next_tok;
+        return .{
+            .next_tok = next_tok,
+            .tap_start_rel = if (capture_last_taps) last_r.start else 0,
+            .tap_len = if (capture_last_taps) last_r.len else 0,
+        };
+    }
+
+    fn validateJointStorage(slots: []const BatchSlotRef) !void {
+        try validateJointBatch(slots);
+        for (slots, 0..) |head, i| {
+            if (head.verify_rows == 0) continue;
+            if (head.ngram == null or head.verify_rows > head.kv.max_verify_tokens or
+                head.verify_rows > head.kv.window_cap) return error.InvalidArgs;
+            for (slots[0..i]) |prev| if (prev.ngram == head.ngram) return error.InvalidArgs;
+        }
     }
 
     pub fn forwardBatchStep(
@@ -11891,14 +13744,6 @@ pub const Runner = struct {
             out_greedy[0] = try self.forwardStepWithPrefetchAlpha(slots[0].kv, tokens[0..1], slots[0].start_pos, slots[0].ngram, capture_dspark_taps, null, a0);
             return;
         }
-        if (slots[0].verify_rows > 1) {
-            try validateJointBatch(slots);
-            for (slots) |row| {
-                if (row.verify_rows > 0) try self.saveVerifyBackup(row.kv, row.start_pos, row.verify_rows);
-            }
-        } else {
-            for (slots) |row| if (row.verify_rows != 1) return error.InvalidArgs;
-        }
         if (self.rcfg.enforce_zero_eager_decode and !self.is_metal) {
             return error.EagerDecodeForbidden;
         }
@@ -11929,14 +13774,6 @@ pub const Runner = struct {
             out_greedy[0] = try self.forwardStepWithPrefetchAlpha(slots[0].kv, tokens[0..1], slots[0].start_pos, slots[0].ngram, capture_dspark_taps, null, a0);
             return;
         }
-        if (slots[0].verify_rows > 1) {
-            try validateJointBatch(slots);
-            for (slots) |row| {
-                if (row.verify_rows > 0) try self.saveVerifyBackup(row.kv, row.start_pos, row.verify_rows);
-            }
-        } else {
-            for (slots) |row| if (row.verify_rows != 1) return error.InvalidArgs;
-        }
         if (self.rcfg.enforce_zero_eager_decode and !self.is_metal) {
             return error.EagerDecodeForbidden;
         }
@@ -11955,6 +13792,19 @@ pub const Runner = struct {
         capture_dspark_taps: bool,
         steer_ctx: SteerStepCtx,
     ) !void {
+        const joint = slots[0].verify_rows > 1;
+        const was_wide = self.fitq2_joint16;
+        self.fitq2_joint16 = joint and slots.len > 8;
+        defer self.fitq2_joint16 = was_wide;
+        if (joint) {
+            if (slots.len > 24 or (slots.len > 8 and self.rcfg.min_verify_logits_cap < slots.len) or !capture_dspark_taps or self.ranks.len != 4 or (util.env.fitq2_preset.active != .off and self.ranks[0].w.quant_mode != .fitq2)) return error.InvalidArgs;
+            if (self.rcfg.min_verify_logits_cap < 24) {
+                for (slots) |ref| if (ref.verify_rows > 4) return error.InvalidArgs;
+            }
+            try validateJointStorage(slots);
+        } else {
+            for (slots) |row| if (row.verify_rows != 1) return error.InvalidArgs;
+        }
         if (self.rcfg.enforce_zero_eager_decode and !self.is_metal) {
             return error.EagerDecodeForbidden;
         }
@@ -11978,6 +13828,11 @@ pub const Runner = struct {
         if (do_prof_b) {
             self.last_engram_host_ms = @as(f64, @floatFromInt(t_eng_b.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds)) / 1.0e6;
         }
+        if (joint) {
+            for (slots) |row| {
+                if (row.verify_rows > 0) try self.saveVerifyBackup(row.kv, row.start_pos, row.verify_rows);
+            }
+        }
         for (self.ranks) |*rk| {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
         }
@@ -11985,8 +13840,7 @@ pub const Runner = struct {
         var ktrace_harvested = false;
         if (ktrace_active) self.prof_session.?.beginKernelTraceStep();
         errdefer if (ktrace_active and !ktrace_harvested) self.prof_session.?.endKernelTraceStep(rk0.dev_idx, false);
-        const is_joint_verify = slots[0].verify_rows > 1;
-        try self.runForwardImpl(slots[0].kv, tokens, 0, null, capture_dspark_taps, true, is_joint_verify, 0, async_ptr, true, slots, false, steer_ctx, false);
+        try self.runForwardImpl(slots[0].kv, tokens, 0, null, capture_dspark_taps, true, joint, 0, async_ptr, true, slots, null, false, false, null, steer_ctx, false);
         if (has_async) {
             if (async_ptr) |ap| ap.waitIdle();
             has_async = false;
@@ -12131,7 +13985,7 @@ pub const Runner = struct {
                     try self.device.beginGraphCapture(rk.q, &(dg.ranks[ri].segs[0].?));
                     cap_ranks += 1;
                 }
-                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, true, true, 0, null, !can_async_engram_v, null, false, steer_ctx, false);
+                try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, true, true, 0, null, !can_async_engram_v, null, null, false, false, null, steer_ctx, false);
                 for (0..cap_ranks) |ri| {
                     try self.device.endGraphCapture(self.ranks[ri].q);
                 }
@@ -12178,7 +14032,7 @@ pub const Runner = struct {
             var ktrace_ve_done = false;
             if (ktrace_ve) self.prof_session.?.beginKernelTraceStep();
             errdefer if (ktrace_ve and !ktrace_ve_done) self.prof_session.?.endKernelTraceStep(rk0.dev_idx, false);
-            try self.runForwardImpl(kv, tokens, start_pos, null, graph_taps, true, true, 0, null, true, null, false, steer_ctx, false);
+            try self.runForwardImpl(kv, tokens, start_pos, null, graph_taps, true, true, 0, async_ptr, true, null, null, false, false, null, steer_ctx, false);
             if (self.ranks.len == 1) {
                 try self.syncRank(rk0);
             } else {
@@ -13390,13 +15244,33 @@ test "deepseek41 #307 and #308 policy gates and deterministic merge" {
 }
 
 test "selectMhcGatesP1Chunks scales chunks dynamically from live_cus and caps at 64" {
-    try std.testing.expectEqual(@as(u32, 8), Runner.selectMhcGatesP1Chunks(72, 2048, 5120));
-    try std.testing.expectEqual(@as(u32, 8), Runner.selectMhcGatesP1Chunks(72, 1024, 5120));
-    try std.testing.expectEqual(@as(u32, 16), Runner.selectMhcGatesP1Chunks(72, 512, 5120));
-    try std.testing.expectEqual(@as(u32, 32), Runner.selectMhcGatesP1Chunks(72, 256, 5120));
+    try std.testing.expectEqual(@as(u32, 16), Runner.selectMhcGatesP1Chunks(72, 2048, 5120));
+    try std.testing.expectEqual(@as(u32, 32), Runner.selectMhcGatesP1Chunks(72, 1024, 5120));
+    try std.testing.expectEqual(@as(u32, 64), Runner.selectMhcGatesP1Chunks(72, 512, 5120));
+    try std.testing.expectEqual(@as(u32, 64), Runner.selectMhcGatesP1Chunks(72, 256, 5120));
     try std.testing.expectEqual(@as(u32, 64), Runner.selectMhcGatesP1Chunks(72, 64, 5120));
-    try std.testing.expectEqual(@as(u32, 8), Runner.selectMhcGatesP1Chunks(96, 2048, 5120));
+    try std.testing.expectEqual(@as(u32, 16), Runner.selectMhcGatesP1Chunks(96, 2048, 5120));
     try std.testing.expectEqual(@as(u32, 16), Runner.selectMhcGatesP1Chunks(72, 16, 16));
+}
+
+test "computeSpanSubChunkRangeBalanced keeps final DSpark tap sub-chunk >= min_tail" {
+    // 14834 = 7*2048 + 498 -> rebalance last 2 chunks (2546) to 1273 + 1273 >= 517
+    const r5 = Runner.computeSpanSubChunkRangeBalanced(14_834, 2048, 5, 517);
+    const r6 = Runner.computeSpanSubChunkRangeBalanced(14_834, 2048, 6, 517);
+    const r7 = Runner.computeSpanSubChunkRangeBalanced(14_834, 2048, 7, 517);
+    try std.testing.expectEqual(@as(usize, 10_240), r5.start);
+    try std.testing.expectEqual(@as(usize, 2048), r5.len);
+    try std.testing.expectEqual(@as(usize, 12_288), r6.start);
+    try std.testing.expectEqual(@as(usize, 1273), r6.len);
+    try std.testing.expectEqual(@as(usize, 13_561), r7.start);
+    try std.testing.expectEqual(@as(usize, 1273), r7.len);
+    // Already large enough tail -> unchanged
+    const r_ok = Runner.computeSpanSubChunkRangeBalanced(15_360, 2048, 7, 517);
+    try std.testing.expectEqual(@as(usize, 14_336), r_ok.start);
+    try std.testing.expectEqual(@as(usize, 1024), r_ok.len);
+    // min_tail=0 -> unchanged
+    const r_off = Runner.computeSpanSubChunkRangeBalanced(14_834, 2048, 7, 0);
+    try std.testing.expectEqual(@as(usize, 498), r_off.len);
 }
 
 test "deepseek41 TP=W mhc_gates sharding handles uneven tails, empty ranks, gating, and allGather sizing" {
@@ -13503,6 +15377,11 @@ pub fn canBatchWoASoaFast(
 }
 
 /// Widest K over a rank's FITQ2 dense projections (0 when it has none).
+fn fitq2BytesEnabled() bool {
+    return util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_BYTES") orelse "0") and
+        util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_TILE_VERIFY") orelse "0");
+}
+
 fn denseFitq2MaxK(w: *const weights_mod.DeepSeek41Weights) u32 {
     var k: u32 = 0;
     const S = struct {
@@ -14210,4 +16089,329 @@ test "HI2-KV DSv4.1 MLA geometry guards, row strides, and 262K VRAM savings" {
     try std.testing.expect(est_5b < est_6b);
     try std.testing.expect(est_6b < est_i8);
     try std.testing.expect(est_i8 < est_fp16);
+}
+
+test "joint verify rejects cross-slot aliases and noncontiguous segments" {
+    var kv: [2]KvState = undefined;
+    var ng: [2]engram_mod.NgramHashState = undefined;
+    var rows: [4]BatchSlotRef = undefined;
+    for (0..2) |i| {
+        kv[i].max_verify_tokens = 9;
+        kv[i].window_cap = 128;
+        for (0..2) |j| rows[i * 2 + j] = .{ .kv = &kv[i], .ngram = &ng[i], .verify_rows = if (j == 0) 2 else 0, .start_pos = @intCast(128 + i * 65 + j) };
+    }
+    try Runner.validateJointStorage(&rows);
+    try std.testing.expectError(error.InvalidArgs, Runner.validateJointStorage(rows[0..3]));
+    rows[3].start_pos += 1;
+    try std.testing.expectError(error.InvalidArgs, Runner.validateJointStorage(&rows));
+    rows[3].start_pos -= 1;
+    rows[3].ngram = &ng[0];
+    try std.testing.expectError(error.InvalidArgs, Runner.validateJointStorage(&rows));
+    rows[3].ngram = &ng[1];
+    rows[2].kv = &kv[0];
+    rows[3].kv = &kv[0];
+    try std.testing.expectError(error.InvalidArgs, Runner.validateJointStorage(&rows));
+}
+
+test "joint verify rejects truncated 16-row segments and aliases" {
+    var kv: [4]KvState = undefined;
+    var ng: [4]engram_mod.NgramHashState = undefined;
+    var rows: [16]BatchSlotRef = undefined;
+    for (0..4) |i| {
+        kv[i].max_verify_tokens = 9;
+        kv[i].window_cap = 128;
+        for (0..4) |j| rows[i * 4 + j] = .{ .kv = &kv[i], .ngram = &ng[i], .verify_rows = if (j == 0) 4 else 0, .start_pos = @intCast(128 + i * 65 + j) };
+    }
+    try Runner.validateJointStorage(&rows);
+    try std.testing.expectError(error.InvalidArgs, Runner.validateJointStorage(rows[0..15]));
+    for (rows[12..]) |*row| row.ngram = &ng[2];
+    try std.testing.expectError(error.InvalidArgs, Runner.validateJointStorage(&rows));
+}
+
+test "joint verify rejects truncated 24-row segments and aliases" {
+    var kv: [4]KvState = undefined;
+    var ng: [4]engram_mod.NgramHashState = undefined;
+    var rows: [24]BatchSlotRef = undefined;
+    for (0..4) |i| {
+        kv[i].max_verify_tokens = 9;
+        kv[i].window_cap = 128;
+        for (0..6) |j| rows[i * 6 + j] = .{ .kv = &kv[i], .ngram = &ng[i], .verify_rows = if (j == 0) 6 else 0, .start_pos = @intCast(128 + i * 65 + j) };
+    }
+    try Runner.validateJointStorage(&rows);
+    try std.testing.expectError(error.InvalidArgs, Runner.validateJointStorage(rows[0..23]));
+    for (rows[18..]) |*row| row.ngram = &ng[2];
+    try std.testing.expectError(error.InvalidArgs, Runner.validateJointStorage(&rows));
+}
+
+test "FITQ2 shared tails enforce separate state and the TP4 memory ceiling" {
+    const t = std.testing;
+    var kv: [4]KvState = undefined;
+    var ng: [4]engram_mod.NgramHashState = undefined;
+    const toks: [4096]u32 = @splat(0);
+    var inputs: [4]Runner.TailInput = undefined;
+    for (&inputs, 0..) |*in, i| in.* = .{ .kv = &kv[i], .ngram = &ng[i], .pos = 61440, .tokens = toks[0..3563] };
+    try t.expect(Runner.tailBudget(inputs[0..1], 73728) == null);
+    try t.expect(Runner.tailBudget(inputs[0..2], 262144) != null);
+    try t.expect(Runner.tailBudget(&inputs, 262144).? == Runner.TailStore.bytes(3563));
+    try t.expectEqual(3 * Runner.TailStore.bytes(3563), Runner.tailBudget(&inputs, 73728).?);
+    for (&inputs) |*in| in.tokens = &toks;
+    try t.expect(Runner.tailBudget(&inputs, 73728) != null);
+    inputs[1].tokens = toks[0..2687];
+    try t.expect(Runner.tailBudget(inputs[0..2], 73728) == null);
+    inputs[1].tokens = toks[0..2688];
+    try t.expect(Runner.tailBudget(inputs[0..2], 73728) != null);
+    inputs[1].ngram = &ng[0];
+    try t.expect(Runner.tailBudget(inputs[0..2], 73728) == null);
+    inputs[1].ngram = &ng[1];
+    inputs[1].kv = &kv[0];
+    try t.expect(Runner.tailBudget(inputs[0..2], 73728) == null);
+}
+
+test "FITQ2 shared tails keep the same end rows across tap captures" {
+    for (2688..4097) |rows| {
+        for (37..40) |li| {
+            const skip = taperDrop(@intCast(rows), li);
+            try std.testing.expect(skip + 256 <= rows);
+            for (0..4) |lane| try std.testing.expect(lane * 256 + 256 <= rows);
+        }
+    }
+}
+
+test "FITQ2 shared tails keep candidate rows disjoint through taper and bound borrowed scratch" {
+    const t = std.testing;
+    try t.expect(2 * Runner.TailStore.bytes(4096) < 704 * 1024 * 1024);
+    try t.expect(4096 * 73728 < 320 * 1024 * 1024);
+    for (2688..4097) |rows| {
+        const m: u32 = @intCast(rows);
+        for (0..4) |rank| {
+            const shard = computeIdxTokenShard(m, 4, rank);
+            for (0..4) |lane| {
+                const part = Runner.TailPass{ .lane = lane, .layer = 20, .last = lane == 3, .rows = m };
+                const start = try Runner.tailCandidateRow(part, rank, shard.m_start, shard.m_loc);
+                try t.expectEqual(lane * 1024, start);
+                try t.expectError(error.InvalidArgs, Runner.tailCandidateRow(part, rank, shard.m_start, shard.m_loc + 1));
+                for ([_]usize{ 24, 28, 32, 36 }) |li| {
+                    const drop = taperDrop(m, li);
+                    const cut = TaperShard.cut(shard, drop);
+                    if (cut.count == 0) continue;
+                    const idx = try Runner.tailCandidateRow(part, rank, cut.local_start + drop, cut.count);
+                    try t.expectEqual(start + cut.skip, idx);
+                    try t.expect(idx + cut.count <= (lane + 1) * 1024);
+                }
+            }
+        }
+    }
+}
+
+test "FITQ2 mixed continuation is tied to the same slot, position and chunk" {
+    var state: Runner.MixedTail = .{ .rows = 896, .pos = 128384, .window = 1024 };
+    const t = std.testing;
+    try t.expect(!state.matches(128384, 896, 1024));
+    state.count = 4;
+    try t.expect(state.matches(128384, 896, 1024));
+    try t.expect(!state.matches(128384, 895, 1024));
+    try t.expect(!state.matches(128385, 896, 1024));
+    try t.expect(!state.matches(128384, 896, 2048));
+    try t.expect(Runner.TailStore.bytes(896) < 73 * 1024 * 1024);
+}
+
+test "FITQ2 mixed tail bindings preserve decode scratch on all four ranks" {
+    const t = std.testing;
+    var ranks: [4]RankState = undefined;
+    var state: Runner.MixedTail = .{ .rows = 896, .pos = 128384, .window = 1024, .count = 4 };
+    for (&ranks, 0..) |*rk, i| {
+        const old = Runner.TailStore{ .res = i + 10, .prev = i + 20, .selected = @splat(i + 30) };
+        old.bind(rk);
+        state.stores[i] = .{ .res = i + 40, .prev = i + 50, .selected = @splat(i + 60) };
+    }
+    for (0..2) |_| {
+        state.swap(&ranks);
+        for (&ranks, 0..) |*rk, i| {
+            try t.expectEqual(i + 40, rk.res_va);
+            try t.expectEqual(i + 50, rk.prev_gates_va);
+            for (rk.selected_slots) |s| try t.expectEqual(i + 60, s);
+        }
+        state.swap(&ranks);
+        for (&ranks, 0..) |*rk, i| {
+            try t.expectEqual(i + 10, rk.res_va);
+            try t.expectEqual(i + 20, rk.prev_gates_va);
+            for (rk.selected_slots) |s| try t.expectEqual(i + 30, s);
+        }
+    }
+}
+
+test "deepseek41 FITQ2 shortened prompt preserves every live window row" {
+    for ([_]u32{ 1, 127, 128, 129, 255, 256, 896, 2334, 4095, 4096 }) |count| {
+        for ([_]u32{ 0, 1, 127, 128, 4096, 53249, 250001 }) |pos| {
+            const w = Runner.lastWindow(128, 512, pos, count, 0x123400000, 0x987600000);
+            var expected: [128]u64 = @splat(0);
+            var actual: [128]u64 = @splat(0);
+            for (0..count) |i| expected[(pos + i) % 128] = 0x123400000 + i * 1024;
+            for (0..w.m_tokens) |i| actual[(w.start_pos + i) % w.window_cap] = w.kv_va + i * 1024;
+            try std.testing.expectEqualDeep(expected, actual);
+            try std.testing.expectEqual(@as(u64, 0x987600000), w.window_va);
+            try std.testing.expectEqual(pos + count, w.start_pos + w.m_tokens);
+        }
+    }
+}
+
+test "deepseek41 FITQ2 dual Engram tables publish independent projections and errors" {
+    const fitq2 = @import("../../loader/fitq2.zig");
+    const t = std.testing;
+    const allocator = t.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+    const rows = 2;
+    const width = 256;
+    const spec = comptime fitq2.Code.fq6.spec();
+    const row_bytes = 4 * @as(usize, spec.W);
+    const stream_bytes = rows * row_bytes;
+    const data_offset = 8;
+    var bytes: [data_offset + stream_bytes + rows * 2]u8 = @splat(0);
+    bytes[0] = 0xff;
+    std.mem.writeInt(u16, bytes[data_offset + stream_bytes ..][0..2], 0x3800, .little);
+    std.mem.writeInt(u16, bytes[data_offset + stream_bytes + 2 ..][0..2], 0x4000, .little);
+    try tmp.dir.writeFile(io, .{ .sub_path = "table.safetensors", .data = &bytes });
+    const records = [_]fitq2.Record{.{
+        .name = "engram",
+        .kind = .packedrow,
+        .layer = 1,
+        .role = "table",
+        .rank = 2,
+        .shape = .{ rows, width, 1, 1, 1, 1, 1, 1 },
+        .code2 = .fq6,
+        .unit = spec.unit64(),
+        .refs = &.{
+            .{ .name = "streams", .offset = 0, .nbytes = stream_bytes },
+            .{ .name = "scale", .offset = stream_bytes, .nbytes = rows * 2 },
+        },
+    }};
+    var fixture: fitq2.Container = undefined;
+    fixture.head.records = &records;
+    fixture.head.skipped = &.{};
+    fixture.head.shards = &.{.{ .file = "table.safetensors", .bytes = bytes.len, .data_offset = data_offset, .sha256 = @splat(0), .group = "engram" }};
+
+    var er: engram_mod.EngramRuntimeData = undefined;
+    er.nvme = engram_mod.EngramNvmeStore.init(allocator);
+    defer er.nvme.deinit();
+    er.layout.n_layers = 2;
+    const n = 1025;
+    const span = n * 514;
+    const dest = try allocator.alloc(u8, 2 * span);
+    defer allocator.free(dest);
+    const reference = try allocator.alloc(u8, dest.len);
+    defer allocator.free(reference);
+    const replica = try allocator.alloc(u8, dest.len);
+    defer allocator.free(replica);
+    var ids: [2 * n]u64 = undefined;
+    var state: Runner.AsyncEngramState = .{
+        .er = &er,
+        .report_expansion = true,
+        .parallel_expansion = true,
+        .wide_expansion = true,
+        .dual_expansion = true,
+        .ea_host = dest.ptr,
+        .row_ids_base = &ids,
+        .slot_stride = n,
+        .m_tokens = n,
+        .n_ranks = 2,
+    };
+    state.rank_ea_hosts[1] = replica.ptr;
+    for (0..2) |slot| {
+        try er.nvme.registerFitq2Table(slot, &fixture, dir, "engram", rows, width);
+        er.layout.layers[slot].n_hash_cols = 1;
+        @memset(ids[slot * n ..][0..n], slot);
+        const offset = slot * span;
+        const split = offset + n * 512;
+        state.raw_q_s[slot] = .{ .va = 0, .offset = offset, .size = n * 512 };
+        state.raw_sc_s[slot] = .{ .va = 0, .offset = split, .size = n * 2 };
+        try er.nvme.project(slot, ids[slot * n ..][0..n], reference[offset..split], reference[split..][0 .. n * 2], null);
+    }
+    state.rank_raw_q_s[1] = state.raw_q_s;
+    state.rank_raw_sc_s[1] = state.raw_sc_s;
+    state.run();
+    for (0..2) |slot| try state.waitSlot(slot);
+    try t.expectEqualSlices(u8, reference, dest);
+    try t.expectEqualSlices(u8, reference, replica);
+    // Exercise the paired schedule using the same per-table caches,
+    // separate destination banks, and independent request row IDs.
+    const other = try allocator.alloc(u8, dest.len);
+    defer allocator.free(other);
+    var ids2 = ids;
+    @memset(ids2[0..n], 1);
+    @memset(ids2[n..], 0);
+    var next: Runner.AsyncEngramState = .{
+        .er = &er,
+        .ea_host = other.ptr,
+        .row_ids_base = &ids2,
+        .slot_stride = n,
+        .m_tokens = n,
+        .raw_q_s = state.raw_q_s,
+        .raw_sc_s = state.raw_sc_s,
+        .predecessor = &state,
+    };
+    state.ready = @splat(std.atomic.Value(bool).init(false));
+    const peer = try std.Thread.spawn(.{}, Runner.AsyncEngramState.run, .{&next});
+    state.run();
+    peer.join();
+    try next.waitSlot(0);
+    try next.waitSlot(1);
+    try t.expectEqualSlices(u8, reference, dest);
+    try t.expectEqualSlices(u8, reference[span..], other[0..span]);
+    try t.expectEqualSlices(u8, reference[0..span], other[span..]);
+
+    state.ready = @splat(std.atomic.Value(bool).init(false));
+    ids[0] = rows;
+    @memset(replica, 0xff);
+    state.run();
+    try t.expectError(error.IndexOutOfRange, state.waitSlot(0));
+    try state.waitSlot(1);
+    try t.expectEqualSlices(u8, reference[span..], replica[span..]);
+    next.ready = @splat(std.atomic.Value(bool).init(false));
+    next.run();
+    try t.expectError(error.IndexOutOfRange, next.waitSlot(0));
+    try t.expectError(error.IndexOutOfRange, next.waitSlot(1));
+}
+
+test "deepseek41 FITQ2 index scratch keeps i8 history at 262K" {
+    var mc = ds41_cfg.defaultModelConfig();
+    mc.indexer_n_heads = 32;
+    mc.indexer_head_dim = 128;
+    mc.kv_source_layer_ids_len = 4;
+    mc.compress_ratios_len = 40;
+    for ([_]u32{ 2, 8, 14, 20 }, 0..) |id, i| {
+        mc.kv_source_layer_ids[i] = @intCast(id);
+        mc.compress_ratios[id] = if (id < 20) 2 else 1;
+    }
+    const spec = arch_spec.specFor(.gfx1030);
+    var cfg = RunnerConfig{ .max_seq_len = 262144, .max_chunk = 4096 };
+    const full = KvState.estimateBytesForArch(&mc, cfg, spec, .kfd_aql);
+    cfg.fitq2_index_scratch = true;
+    const compact = KvState.estimateBytesForArch(&mc, cfg, spec, .kfd_aql);
+    try std.testing.expectEqual(@as(usize, 624 * 1024 * 1024), 4 * (full - compact));
+    try std.testing.expectEqual(@as(usize, 40), indexProjectionRows(cfg, 40));
+    try std.testing.expect(!fitq2IndexScratch(&mc, 8, true, true, 0, false));
+    try std.testing.expect(!fitq2IndexScratch(&mc, 2, true, true, 0, false));
+    try std.testing.expect(!fitq2IndexScratch(&mc, 4, false, true, 0, false));
+    try std.testing.expect(!fitq2IndexScratch(&mc, 4, true, false, 0, false));
+    try std.testing.expect(!fitq2IndexScratch(&mc, 4, true, true, 128, false));
+    try std.testing.expect(!fitq2IndexScratch(&mc, 4, true, true, 0, true));
+}
+
+test "deepseek41 FITQ2 index scratch bounds partial rows and last speculative blocks" {
+    for ([_]u32{ 1, 2 }) |ratio| {
+        const cap = 262144 / ratio + 8;
+        for ([_]u32{ 0, 1, 4095, 4096, 131071, 258048, 262143 }) |pos| {
+            const start = pos / ratio;
+            const rows = (pos + @min(4096, 262144 - pos)) / ratio - start;
+            try std.testing.expectEqual(@as(u64, start) * 256, try indexProjectionOffset(0, start, rows, cap, 128));
+            try std.testing.expectEqual(@as(u64, 0), try indexProjectionOffset(4104, start, rows, cap, 128));
+        }
+        try std.testing.expectError(error.InvalidArgs, indexProjectionOffset(4104, 0, 4105, cap, 128));
+        try std.testing.expectError(error.InvalidArgs, indexProjectionOffset(4104, cap - 1, 2, cap, 128));
+        try std.testing.expectError(error.InvalidArgs, indexProjectionOffset(4104, cap + 1, 1, cap, 128));
+    }
 }

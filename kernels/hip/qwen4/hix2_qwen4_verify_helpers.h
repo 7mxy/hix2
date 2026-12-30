@@ -414,7 +414,7 @@ __device__ __forceinline__ bool mega_p2p_allreduce_sub_out_ex(
                 hix2_p2p_sum_f16(ps, seq, buf_p, buf_p, n_elems, gid, gstride);
             }
         }
-        hix2_mega_barrier_sync<true, false>(ctr, gen, mega_ctas, s_step_gen);
+        hix2_mega_barrier_sync<true, true>(ctr, gen, mega_ctas, s_step_gen);
         return hix2_mega_sync_aborted(*s_step_gen);
     }
 }
@@ -455,7 +455,7 @@ __device__ __forceinline__ bool mega_p2p_allreduce_sub_out_after_push_ex(
                                   (static_cast<uint64_t>(slot) * world) * max_u4;
             mega_p2p_sum_vec_f16(buf_p, buf_p, mine4, max_u4, rank, world, n4, gid, gstride);
         }
-        hix2_mega_barrier_sync<true, false>(ctr, gen, mega_ctas, s_step_gen);
+        hix2_mega_barrier_sync<true, true>(ctr, gen, mega_ctas, s_step_gen);
         return hix2_mega_sync_aborted(*s_step_gen);
     }
 }

@@ -121,7 +121,12 @@ fn selectMegaCtas(gpu_info: hal.GpuInfo, kernel: hal.KernelDesc) u32 {
 }
 
 fn selectSliceCtas(gpu_info: hal.GpuInfo, kernel: hal.KernelDesc) u32 {
-    return selectMegaCtasImpl(gpu_info, maxResidentCtasWithSgpr(gpu_info, 256, 0, kernel), true);
+    // On RDNA1 (gfx101x), 2-CTA-per-CU specialized verify slices (72 CTAs on 36-CU V520)
+    // trigger intermittent long-context needle corruption; cap to 1 CTA/CU (36) while
+    // leaving moe_ctas (72) and RDNA2/RDNA3 unaffected.
+    const is_rdna1 = (gpu_info.gfx_target >= 100100 and gpu_info.gfx_target < 100200);
+    const ctas = selectMegaCtasImpl(gpu_info, maxResidentCtasWithSgpr(gpu_info, 256, 0, kernel), !is_rdna1);
+    return if (is_rdna1) @min(ctas, resolveMegaCtas(gpu_info.simd_count)) else ctas;
 }
 
 pub const PleLayerInput = struct {
@@ -2063,6 +2068,20 @@ test "qwen4 megakernel maxResidentCtasWithSgpr enforces RDNA2 SGPR limit" {
         .wave_size = 32,
     };
     try std.testing.expectEqual(@as(u32, 192), maxResidentCtasWithSgpr(xtx, 256, 0, vk_107));
+    try std.testing.expectEqual(@as(u32, 144), selectSliceCtas(v620, vk_96));
+
+    const v520 = hal.GpuInfo{
+        .dev_idx = 0,
+        .gpu_id = 3,
+        .drm_render_minor = 130,
+        .simd_count = 72,
+        .gfx_target = 100101,
+        .simd_per_cu = 2,
+        .max_waves_per_simd = 16,
+        .lds_size_bytes = 64 * 1024,
+        .wave_size = 32,
+    };
+    try std.testing.expectEqual(@as(u32, 36), selectSliceCtas(v520, vk_96));
 }
 
 test "qwen4 megakernel buildLayerDescs and buildMegaState populate GDN/QSA/PLE fields" {

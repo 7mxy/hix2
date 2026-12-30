@@ -1022,7 +1022,7 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
         const uint32_t n_ctas = hix2_uniform_u32<false>(static_cast<uint32_t>(gridDim.x));
         G_PTR(uint32_t) b_ctr = reinterpret_cast<G_PTR(uint32_t)>(hix2_uniform_u64<false>(st->barrier_ctr_va) + kHix2Qwen4VerifyMoeBarrierOff);
         G_PTR(uint32_t) b_gen = reinterpret_cast<G_PTR(uint32_t)>(hix2_uniform_u64<false>(st->barrier_gen_va) + kHix2Qwen4VerifyMoeBarrierOff);
-        hix2_mega_barrier_sync<true, false>(b_ctr, b_gen, n_ctas, &s_meta.step_gen);
+        hix2_mega_barrier_sync<true, true>(b_ctr, b_gen, n_ctas, &s_meta.step_gen);
         if (hix2_phase_u32(static_cast<uint32_t>(threadIdx.x)) == 0u) {
             s_meta.gemv_pass = 0u;
         }
@@ -1235,7 +1235,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                             0u, false, global_wave, total_waves, lane);
                     }
                 }
-                hix2_mega_barrier_sync<true, false>(b_ctr, b_gen, mega_ctas, &s_meta.step_gen);
+                hix2_mega_barrier_sync<true, true>(b_ctr, b_gen, mega_ctas, &s_meta.step_gen);
                 if (hix2_mega_sync_aborted(s_meta.step_gen)) {
                     return;
                 }
@@ -1350,7 +1350,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                 }
                 if (tk + mega_ctas < tot_m4) __syncthreads();
             }
-            hix2_mega_barrier_sync<true, false>(b_ctr, b_gen, mega_ctas, &s_meta.step_gen);
+            hix2_mega_barrier_sync<true, true>(b_ctr, b_gen, mega_ctas, &s_meta.step_gen);
             if (hix2_mega_sync_aborted(s_meta.step_gen)) return;
             hix2_qwen4_prof_mark<EnableProfile, Hix2Qwen4VerifyState>(st, 13u, cta, tid);
     }
@@ -1447,7 +1447,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                             make_uint2(hix2_pack_h2_bits(a[0], a[1]), hix2_pack_h2_bits(a[2], a[3]));
                     }
                 }
-                hix2_mega_barrier_sync<true, false>(b_ctr, b_gen, mega_ctas, &s_meta.step_gen);
+                hix2_mega_barrier_sync<true, true>(b_ctr, b_gen, mega_ctas, &s_meta.step_gen);
                 if (hix2_mega_sync_aborted(s_meta.step_gen)) {
                     return;
                 }
@@ -1748,7 +1748,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                         return;
                     }
                 } else {
-                    hix2_mega_barrier_sync<true, false>(b_ctr, b_gen, mega_ctas, &s_meta.step_gen);
+                    hix2_mega_barrier_sync<true, true>(b_ctr, b_gen, mega_ctas, &s_meta.step_gen);
                     if (hix2_mega_sync_aborted(s_meta.step_gen)) {
                         return;
                     }
@@ -1767,7 +1767,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
                         : 0xFFu;
                     if (hix2_uniform_u64<false>(st->dflash2_aux_va) != 0ull &&
                         df2_slot < hix2_uniform_u32<false>(st->dflash2_num_aux)) {
-                        hix2_mega_barrier_sync<true, false>(b_ctr, b_gen, mega_ctas, &s_meta.step_gen);
+                        hix2_mega_barrier_sync<true, true>(b_ctr, b_gen, mega_ctas, &s_meta.step_gen);
                         if (hix2_mega_sync_aborted(s_meta.step_gen)) {
                             return;
                         }

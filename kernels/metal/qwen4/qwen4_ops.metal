@@ -1499,54 +1499,161 @@ struct Hix2Qwen4HcUpGateMixCopyArgs {
     float inv_hc;
 };
 
-// Split-C fast path for hix2_qwen4_hc_up_gate_mix_copy_s_f16 (M=1, HC=4, R=256, H=2048, grid=512, blk=128).
-// Each wave handles 1 stream (c=0..3) across 4 contiguous columns (4 uint4 loads in flight per wave),
-// and the first 1025 threads piggyback copying s_src_va -> s_dst_va (16 KiB) and inj_src_va -> inj_dst_va (8 B).
+struct Hix2Qwen4HcUpGateMixCopyQuantArgs {
+    uint64_t hc_u_va;
+    uint64_t up_w_va;
+    uint64_t s_hat_va;
+    uint64_t out_va;
+    uint64_t s_dst_va;
+    uint64_t s_src_va;
+    uint64_t inj_dst_va;
+    uint64_t inj_src_va;
+    uint64_t sign_in_va;
+    uint64_t out_i8_va;
+    uint64_t out_sc_va;
+    uint64_t out_sum_va;
+    uint64_t ctr_va;
+    uint32_t hidden_size;
+    uint32_t hc_count;
+    uint32_t r_hc;
+    float inv_hc;
+};
+
+// Split-C 8-col/TG fast path for hix2_qwen4_hc_up_gate_mix_copy_s_f16 (M=1, HC=4, R=256, H=2048, grid=256, blk=128).
+// Reuses `u4` across 8 contiguous columns per wave (1.45x faster vs 4-col grid=512 on M5U: 10.61 -> 7.32 us/L),
+// and optionally fuses coherent atomic_uint* FP16 handoff + single-wave FWHT128/int8 quant (1.68x vs unfused).
+template <uint32_t COLS_PER_TG, bool DoQuant>
+static inline void hix2_qwen4_hc_up_copy_s_impl(
+    uint64_t hc_u_va,
+    uint64_t up_w_va,
+    uint64_t s_hat_va,
+    uint64_t out_va,
+    uint64_t s_dst_va,
+    uint64_t s_src_va,
+    uint64_t inj_dst_va,
+    uint64_t inj_src_va,
+    uint64_t sign_in_va,
+    uint64_t out_i8_va,
+    uint64_t out_sc_va,
+    uint64_t out_sum_va,
+    uint64_t ctr_va,
+    uint32_t H,
+    uint32_t HC,
+    float inv_hc,
+    uint3 bg,
+    uint tid,
+    threadgroup float* tg) {
+    const uint nv4_s = (HC * H) >> 3; // 1024
+    const uint gtid = bg.x * 128u + tid;
+    if (gtid < nv4_s) {
+        reinterpret_cast<device uint4*>(s_dst_va)[gtid] =
+            reinterpret_cast<const device uint4*>(s_src_va)[gtid];
+    } else if (gtid == nv4_s && inj_dst_va != 0ull && inj_src_va != 0ull) {
+        *reinterpret_cast<device uint2*>(inj_dst_va) =
+            *reinterpret_cast<const device uint2*>(inj_src_va);
+    }
+    const uint c = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint col_base = bg.x * COLS_PER_TG;
+    if (col_base >= H) return;
+    const uint4 u4 = reinterpret_cast<const device uint4*>(hc_u_va)[lane];
+    const device uint4* w4_base = reinterpret_cast<const device uint4*>(up_w_va) + uint64_t(c * H + col_base) * 32u + lane;
+    const device uint16_t* s_base = reinterpret_cast<const device uint16_t*>(s_hat_va) + uint64_t(c) * H + col_base;
+    #pragma unroll
+    for (uint j = 0u; j < COLS_PER_TG; j += 4u) {
+        const uint4 w0 = w4_base[(j + 0u) * 32u];
+        const uint4 w1 = w4_base[(j + 1u) * 32u];
+        const uint4 w2 = w4_base[(j + 2u) * 32u];
+        const uint4 w3 = w4_base[(j + 3u) * 32u];
+        const uint2 sv = *reinterpret_cast<const device uint2*>(s_base + j);
+        const half2 s0 = as_type<half2>(sv.x), s1 = as_type<half2>(sv.y);
+        const float d0 = simd_sum(hix2_dot_u4_f16(u4, w0, 0.0f));
+        const float d1 = simd_sum(hix2_dot_u4_f16(u4, w1, 0.0f));
+        const float d2 = simd_sum(hix2_dot_u4_f16(u4, w2, 0.0f));
+        const float d3 = simd_sum(hix2_dot_u4_f16(u4, w3, 0.0f));
+        if (lane == 0u) {
+            const uint base = c * COLS_PER_TG + j;
+            tg[base + 0u] = float(s0.x) / (1.0f + exp(-d0));
+            tg[base + 1u] = float(s0.y) / (1.0f + exp(-d1));
+            tg[base + 2u] = float(s1.x) / (1.0f + exp(-d2));
+            tg[base + 3u] = float(s1.y) / (1.0f + exp(-d3));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if constexpr (!DoQuant) {
+        if (tid < COLS_PER_TG) {
+            const float sum = ((tg[0u * COLS_PER_TG + tid] + tg[1u * COLS_PER_TG + tid]) +
+                               (tg[2u * COLS_PER_TG + tid] + tg[3u * COLS_PER_TG + tid]));
+            reinterpret_cast<device uint16_t*>(out_va)[col_base + tid] = hix2_f2h_bits(sum * inv_hc);
+        }
+    } else {
+        if (tid < (COLS_PER_TG >> 1)) {
+            const uint k0 = tid * 2u;
+            const float s0 = ((tg[0u * COLS_PER_TG + k0] + tg[1u * COLS_PER_TG + k0]) +
+                              (tg[2u * COLS_PER_TG + k0] + tg[3u * COLS_PER_TG + k0])) * inv_hc;
+            const float s1 = ((tg[0u * COLS_PER_TG + k0 + 1u] + tg[1u * COLS_PER_TG + k0 + 1u]) +
+                              (tg[2u * COLS_PER_TG + k0 + 1u] + tg[3u * COLS_PER_TG + k0 + 1u])) * inv_hc;
+            // Coherent atomic_uint* handoff required for 16B/TG half stores sharing 64B cachelines on AGXMetalG17X.
+            atomic_store_explicit(
+                reinterpret_cast<device atomic_uint*>(out_va) + ((col_base + k0) >> 1),
+                as_type<uint32_t>(half2(half(s0), half(s1))),
+                memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (c == 0u) {
+            uint32_t is_last = 0u;
+            const uint32_t kb = col_base >> 7;
+            constexpr uint32_t MOD = 128u / COLS_PER_TG;
+            if (lane == 0u) {
+                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                const uint32_t old = atomic_fetch_add_explicit(
+                    reinterpret_cast<device atomic_uint*>(ctr_va) + kb, 1u, memory_order_relaxed);
+                is_last = (((old + 1u) & (MOD - 1u)) == 0u) ? 1u : 0u;
+                if (is_last) {
+                    atomic_store_explicit(reinterpret_cast<device atomic_uint*>(ctr_va) + kb, 0u, memory_order_relaxed);
+                }
+            }
+            if (simd_broadcast_first(is_last) != 0u) {
+                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                device atomic_uint* o_u32 = reinterpret_cast<device atomic_uint*>(out_va) + ((kb * 128u + lane * 4u) >> 1);
+                const half2 h0 = as_type<half2>(atomic_load_explicit(o_u32 + 0u, memory_order_relaxed));
+                const half2 h1 = as_type<half2>(atomic_load_explicit(o_u32 + 1u, memory_order_relaxed));
+                float v[4] = {float(h0.x), float(h0.y), float(h1.x), float(h1.y)};
+                hix2_metal::kir_metal_fitq2_fwht128_quant_wave(
+                    v,
+                    (sign_in_va != 0ull) ? reinterpret_cast<device const uint32_t*>(sign_in_va) : nullptr,
+                    reinterpret_cast<device uint32_t*>(out_i8_va),
+                    reinterpret_cast<device float*>(out_sc_va),
+                    reinterpret_cast<device int32_t*>(out_sum_va),
+                    kb,
+                    lane);
+            }
+        }
+    }
+}
+
 kernel void hix2_qwen4_hc_up_gate_mix_copy_s_f16(
     constant Hix2Qwen4HcUpGateMixCopyArgs& args [[buffer(0)]],
     uint3 bg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
-    const uint H = args.hidden_size; // 2048
-    const uint HC = args.hc_count;   // 4
-    const uint nv4_s = (HC * H) >> 3; // 1024
-    const uint gtid = bg.x * 128u + tid;
-    if (gtid < nv4_s) {
-        reinterpret_cast<device uint4*>(args.s_dst_va)[gtid] =
-            reinterpret_cast<const device uint4*>(args.s_src_va)[gtid];
-    } else if (gtid == nv4_s && args.inj_dst_va != 0ull && args.inj_src_va != 0ull) {
-        *reinterpret_cast<device uint2*>(args.inj_dst_va) =
-            *reinterpret_cast<const device uint2*>(args.inj_src_va);
-    }
-    const uint c = tid >> 5;
-    const uint lane = tid & 31u;
-    const uint col_base = bg.x * 4u;
-    if (col_base >= H) return;
-    threadgroup float tg[4][4];
-    const uint4 u4 = reinterpret_cast<const device uint4*>(args.hc_u_va)[lane];
-    const device uint4* w4_base = reinterpret_cast<const device uint4*>(args.up_w_va);
-    const uint64_t wb = uint64_t(c * H + col_base) * 32u + lane;
-    const uint4 w0 = w4_base[wb + 0u];
-    const uint4 w1 = w4_base[wb + 32u];
-    const uint4 w2 = w4_base[wb + 64u];
-    const uint4 w3 = w4_base[wb + 96u];
-    const uint2 sv = *reinterpret_cast<const device uint2*>(
-        reinterpret_cast<const device uint16_t*>(args.s_hat_va) + uint64_t(c) * H + col_base);
-    const half2 s0 = as_type<half2>(sv.x), s1 = as_type<half2>(sv.y);
-    const float d0 = simd_sum(hix2_dot_u4_f16(u4, w0, 0.0f));
-    const float d1 = simd_sum(hix2_dot_u4_f16(u4, w1, 0.0f));
-    const float d2 = simd_sum(hix2_dot_u4_f16(u4, w2, 0.0f));
-    const float d3 = simd_sum(hix2_dot_u4_f16(u4, w3, 0.0f));
-    if (lane == 0u) {
-        tg[c][0] = float(s0.x) / (1.0f + exp(-d0));
-        tg[c][1] = float(s0.y) / (1.0f + exp(-d1));
-        tg[c][2] = float(s1.x) / (1.0f + exp(-d2));
-        tg[c][3] = float(s1.y) / (1.0f + exp(-d3));
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 4u) {
-        const float sum = ((tg[0][tid] + tg[1][tid]) + tg[2][tid]) + tg[3][tid];
-        reinterpret_cast<device uint16_t*>(args.out_va)[col_base + tid] = hix2_f2h_bits(sum * args.inv_hc);
-    }
+    threadgroup float tg[4u * 8u];
+    hix2_qwen4_hc_up_copy_s_impl<8u, false>(
+        args.hc_u_va, args.up_w_va, args.s_hat_va, args.out_va,
+        args.s_dst_va, args.s_src_va, args.inj_dst_va, args.inj_src_va,
+        0ull, 0ull, 0ull, 0ull, 0ull,
+        args.hidden_size, args.hc_count, args.inv_hc, bg, tid, tg);
+}
+
+kernel void hix2_qwen4_hc_up_gate_mix_copy_s_quant_a8_blk128_f16(
+    constant Hix2Qwen4HcUpGateMixCopyQuantArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float tg[4u * 8u];
+    hix2_qwen4_hc_up_copy_s_impl<8u, true>(
+        args.hc_u_va, args.up_w_va, args.s_hat_va, args.out_va,
+        args.s_dst_va, args.s_src_va, args.inj_dst_va, args.inj_src_va,
+        args.sign_in_va, args.out_i8_va, args.out_sc_va, args.out_sum_va, args.ctr_va,
+        args.hidden_size, args.hc_count, args.inv_hc, bg, tid, tg);
 }
 
 // -----------------------------------------------------------------------------

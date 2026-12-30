@@ -1705,13 +1705,19 @@ pub fn submitV5DenseMatmulGroupUnrot(
             const metal_use_t2_sk8 = rk.k.is_metal and is_v2 and (fd0.r_total <= 16384 or (m_tokens == 1 and fd0.r_total >= 65536)) and fd0.k_cols >= 512;
             const can_metal_fused_unrot = metal_use_t2_sk8 and op.apply_unrot and fd0.rot_out == 128 and
                 (fd0.r_total & 127) == 0 and (op.out_stride & 3) == 0 and m_tokens <= 8;
-            // M=1 dense 64-core occupancy tiering on M5U (`1.19x-1.96x` on cold DRAM across R=2048..8192):
-            // R>=6144: t1_sk8 (128t, 512+ TGs, 818 GB/s); 3072<=R<6144: t1_sk16 (256t, 256+ TGs, 758 GB/s);
-            // 1024<=R<3072: cta_sk16_t2 (512t, 64 TGs x 16w, 661 GB/s).
-            const metal_m1_hi_occ: u8 = if (metal_use_t2_sk8 and m_tokens == 1 and fd0.k_cols >= 2048 and fd0.r_total <= 16384) blk_occ: {
-                if (fd0.r_total >= 6144 and (if (can_metal_fused_unrot) fk.gemv_a8_t1_sk8_unrot128 != null else fk.gemv_a8_t1_sk8 != null)) break :blk_occ 1;
-                if (fd0.r_total >= 3072 and (if (can_metal_fused_unrot) fk.gemv_a8_t1_sk16_unrot128 != null else fk.gemv_a8_t1_sk16 != null)) break :blk_occ 2;
-                if (fd0.r_total >= 1024 and (if (can_metal_fused_unrot) fk.gemv_a8_cta_sk16_t2_unrot128 != null else fk.gemv_a8_cta_sk16_t2 != null)) break :blk_occ 3;
+            // M=1 K>=2048 occupancy tiering on M5U (real fitq2_metal.metallib cold-DRAM sweep):
+            // - Fused unrot128: cta_sk16_t2_unrot128 (512t, MOD=4, 1 k_blk/thread) beats t1_sk8_unrot128
+            //   and cta_sk8_t2_unrot128 by 1.14x-1.64x across R=512..8192 (fq6/fq5p5/fq5).
+            // - Non-unrot R>=65536 (lm_head): cta_sk16_t2 (1.043x vs cta_sk8_t2; avoids t1 0.36x cliff).
+            // - Non-unrot 512<=R<=16384: t1_sk16 (256t, 1.42x-1.78x) beats t1_sk8/cta_sk8_t2.
+            const metal_m1_hi_occ: u8 = if (metal_use_t2_sk8 and m_tokens == 1 and fd0.k_cols >= 2048) blk_occ: {
+                if (can_metal_fused_unrot) {
+                    if (fd0.r_total >= 512 and fd0.r_total <= 16384 and fk.gemv_a8_cta_sk16_t2_unrot128 != null) break :blk_occ 3;
+                } else {
+                    if (fd0.r_total >= 65536 and fk.gemv_a8_cta_sk16_t2 != null) break :blk_occ 3;
+                    if (fd0.r_total >= 512 and fd0.r_total <= 16384 and fk.gemv_a8_t1_sk16 != null) break :blk_occ 2;
+                    if (fd0.r_total >= 512 and fd0.r_total <= 16384 and fk.gemv_a8_cta_sk16_t2 != null) break :blk_occ 3;
+                }
                 break :blk_occ 0;
             } else 0;
             const metal_t2_unrot_kern: ?hal.KernelDesc = if (can_metal_fused_unrot) switch (metal_m1_hi_occ) {
@@ -5636,7 +5642,73 @@ fn submitHcUpCopyS(
         .r_hc = R,
         .inv_hc = 1.0 / @as(f32, @floatFromInt(HC)),
     };
-    try self.device.submitKernelEx(rk.q, rk.k.hc_up_copy_s.?, .{ (H + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
+    try self.device.submitKernelEx(rk.q, rk.k.hc_up_copy_s.?, .{ (H + 7) / 8, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
+}
+
+fn canUseMetalHcUpCopySQuantA8(rk: Qwen4RankView, vh: types.V5WeightHandle) bool {
+    const mc = &rk.w.mc;
+    const H: u32 = mc.hidden_size;
+    const hc_ctr_off: usize = (types.v5_splitk_slots - 1) * 4096 + 3072;
+    return rk.k.is_metal and rk.k.hc_up_copy_s_quant_a8 != null and
+        mc.hc_count == 4 and mc.hc_lowrank == 256 and H == 2048 and
+        vh.isFitq2() and vh.fitq_desc0.rot_in == 128 and
+        rk.scratch.fitq2_unrot_ctr.size >= hc_ctr_off + 64 and
+        (((rk.scratch.blk_in.va | rk.scratch.x_i8.va | rk.scratch.x_sc.va | rk.scratch.x_sum.va | rk.scratch.fitq2_unrot_ctr.va) & 15) == 0);
+}
+
+fn submitHcUpCopySQuantA8(
+    self: anytype,
+    rk: Qwen4RankView,
+    up_va: u64,
+    out_va: u64,
+    has_inj: bool,
+    vh: types.V5WeightHandle,
+) !void {
+    const mc = &rk.w.mc;
+    const H: u32 = mc.hidden_size;
+    const HC: u32 = mc.hc_count;
+    const R: u32 = mc.hc_lowrank;
+    const s_bytes: u64 = @as(u64, HC) * H * 2;
+    const hc_ctr_off: u64 = (types.v5_splitk_slots - 1) * 4096 + 3072;
+    const CopyQuantArgs = extern struct {
+        hc_u_va: u64,
+        up_w_va: u64,
+        s_hat_va: u64,
+        out_va: u64,
+        s_dst_va: u64,
+        s_src_va: u64,
+        inj_dst_va: u64,
+        inj_src_va: u64,
+        sign_in_va: u64,
+        out_i8_va: u64,
+        out_sc_va: u64,
+        out_sum_va: u64,
+        ctr_va: u64,
+        hidden_size: u32,
+        hc_count: u32,
+        r_hc: u32,
+        inv_hc: f32,
+    };
+    const args = CopyQuantArgs{
+        .hc_u_va = rk.scratch.hc_u.va,
+        .up_w_va = up_va,
+        .s_hat_va = rk.scratch.s_hat.va,
+        .out_va = out_va,
+        .s_dst_va = rk.scratch.s.va,
+        .s_src_va = rk.scratch.gu.va,
+        .inj_dst_va = if (has_inj) rk.scratch.hc_inj.va else 0,
+        .inj_src_va = if (has_inj) rk.scratch.gu.va + s_bytes else 0,
+        .sign_in_va = vh.fitq_desc0.sign_in_va,
+        .out_i8_va = rk.scratch.x_i8.va,
+        .out_sc_va = rk.scratch.x_sc.va,
+        .out_sum_va = rk.scratch.x_sum.va,
+        .ctr_va = rk.scratch.fitq2_unrot_ctr.va + hc_ctr_off,
+        .hidden_size = H,
+        .hc_count = HC,
+        .r_hc = R,
+        .inv_hc = 1.0 / @as(f32, @floatFromInt(HC)),
+    };
+    try self.device.submitKernelEx(rk.q, rk.k.hc_up_copy_s_quant_a8.?, .{ (H + 7) / 8, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
 }
 
 fn submitHcCombineNorm(
@@ -6726,6 +6798,7 @@ pub fn submitLayerGdn(
     m_tot: u32,
     graph_cap: ?*aql_graph.AqlGraph,
     verify_opt: ?VerifyBatchOpts,
+    early_q_quant_done: bool,
 ) !void {
     if (rk.k.is_metal and gw.qkv.isGgml()) return error.UnsupportedFormatOnMetal;
     if (rk.k.is_metal and self.w.mc.linear_value_head_dim != 128) return error.UnsupportedMetalQwen4GdnHeadDim;
@@ -6746,9 +6819,11 @@ pub fn submitLayerGdn(
     const z_sum_va = if (z_matched) rk.scratch.x_sum.va else rk.scratch.aux_x_sum_0.va;
 
     if (gw.qkv.isFitq()) {
-        try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, gw.qkv, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, H, q_pipe);
+        if (!early_q_quant_done) {
+            try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, gw.qkv, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, H, q_pipe);
+        }
         if (!z_matched) {
-            try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, gw.z, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, rk.scratch.aux_x_sum_0.va, m_tot, H, H, q_par);
+            try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, gw.z, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, rk.scratch.aux_x_sum_0.va, m_tot, H, H, if (early_q_quant_done) q_pipe else q_par);
         }
     } else if (gw.qkv.isGgml()) {
         try submitGgmlQuantA8(self, rk, rk.scratch.blk_in.va, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, abi.HIX2_ACT_SWIGLU_NONE, H, q_pipe);
@@ -7719,6 +7794,7 @@ pub fn submitLayerQsa(
     graph_cap: ?*aql_graph.AqlGraph,
     verify_opt: ?VerifyBatchOpts,
     qsa_stage_counts: ?qsa_kvstream_mod.QsaKvStream.StageCounts,
+    early_q_quant_done: bool,
 ) !void {
     if (rk.k.is_metal) {
         if (self.cfg.kv_mode != .fp16) return error.UnsupportedMetalQwen4KvMode;
@@ -7757,9 +7833,11 @@ pub fn submitLayerQsa(
     const v_sum_va = if (v_match_q) rk.scratch.x_sum.va else if (v_match_k) rk.scratch.aux_x_sum_0.va else rk.scratch.aux_x_sum_1.va;
 
     if (qw.q.isFitq()) {
-        try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, qw.q, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, H, q_pipe);
+        if (!early_q_quant_done) {
+            try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, qw.q, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, H, q_pipe);
+        }
         if (!k_match_q) {
-            try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, qw.k, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, rk.scratch.aux_x_sum_0.va, m_tot, H, H, q_par);
+            try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, qw.k, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, rk.scratch.aux_x_sum_0.va, m_tot, H, H, if (early_q_quant_done) q_pipe else q_par);
         }
         if (!v_match_q and !v_match_k) {
             try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, qw.v, rk.scratch.aux_x_i8_1.va, rk.scratch.aux_x_sc_1.va, rk.scratch.aux_x_sum_1.va, m_tot, H, H, q_par);
@@ -9442,7 +9520,13 @@ fn submitLayerMoePreRouter(
     }
     if (mlp_down_done) {
         const rk0 = self.rankAt(0);
-        try submitHcUpCopyS(self, rk0, mlp_up_vas[0], mlp_out_vas[0], mlp_inj_vas[0] != 0);
+        const lw0 = &rk0.w.layers[l];
+        if (!lw0.moe.w13.needs_pair_quant and canUseMetalHcUpCopySQuantA8(rk0, lw0.moe.w13)) {
+            try submitHcUpCopySQuantA8(self, rk0, mlp_up_vas[0], mlp_out_vas[0], mlp_inj_vas[0] != 0, lw0.moe.w13);
+            state.early_fwht_w13[0] = true;
+        } else {
+            try submitHcUpCopyS(self, rk0, mlp_up_vas[0], mlp_out_vas[0], mlp_inj_vas[0] != 0);
+        }
     } else {
         try submitHcDownUpAllRanksOpt(self, w, m_tot, mlp_s_hat_vas[0..w], mlp_down_vas[0..w], mlp_down_i8_vas[0..w], mlp_down_sc_vas[0..w], mlp_inj_vas[0..w], mlp_up_vas[0..w], mlp_up_i8_vas[0..w], mlp_up_sc_vas[0..w], mlp_out_vas[0..w], mlp_prequant, mlp_precomp_inj, mlp_skip_shat_f16);
     }
@@ -9557,8 +9641,14 @@ fn submitLayerMoePreRouter(
             }
             const sh_matches_w13 = !lw.moe.w13.needs_pair_quant and lw.moe.w13.isFitq() and v5InputQuantMatches(lw.moe.sh_gate, lw.moe.w13);
             if (!defer_shared_and_drain) {
-                try advanceSharedExpertEx(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par, sh_matches_w13);
-                if (sh_matches_w13) {
+                if (sh_matches_w13 and state.early_fwht_w13[r] and v5InputQuantMatches(lw.moe.sh_gate, lw.moe.sh_up)) {
+                    state.sh_states[r] = .gate_up_mm_main;
+                } else {
+                    try advanceSharedExpertEx(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par, sh_matches_w13);
+                }
+                if (state.early_fwht_w13[r]) {
+                    // Already fused into hc_up_copy_s_quant_a8 (rk.scratch.{x_i8,x_sc,x_sum}).
+                } else if (sh_matches_w13) {
                     state.early_fwht_w13[r] = true;
                 } else if (shouldRunPreRouterW13Quant(lw.moe.w13)) {
                     if (lw.moe.w13.isFitq()) {
@@ -9607,8 +9697,14 @@ fn submitLayerMoePreRouter(
                 _ = try submitDenseExSplitK(self, rk, m_tot, H, &rtr_seg, null, q_pipe);
             }
             const sh_matches_w13 = !lw.moe.w13.needs_pair_quant and lw.moe.w13.isFitq() and v5InputQuantMatches(lw.moe.sh_gate, lw.moe.w13);
-            try advanceSharedExpertEx(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par, sh_matches_w13);
-            if (sh_matches_w13) {
+            if (sh_matches_w13 and state.early_fwht_w13[r] and v5InputQuantMatches(lw.moe.sh_gate, lw.moe.sh_up)) {
+                state.sh_states[r] = .gate_up_mm_main;
+            } else {
+                try advanceSharedExpertEx(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par, sh_matches_w13);
+            }
+            if (state.early_fwht_w13[r]) {
+                // Already fused into hc_up_copy_s_quant_a8 (rk.scratch.{x_i8,x_sc,x_sum}).
+            } else if (sh_matches_w13) {
                 state.early_fwht_w13[r] = true;
             } else if (shouldRunPreRouterW13Quant(lw.moe.w13)) {
                 if (lw.moe.w13.isFitq()) {
@@ -9668,8 +9764,14 @@ fn submitLayerMoePreRouter(
             try self.device.submitKernelEx(rk.q, rk.k.router_topk8, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ra), null, chainOpts(q_pipe, rk.k.router_topk8_chain, m_tot));
             try submitMoeAdaptiveSkipIfEnabled(self, rk, m_tot, top_k, q_pipe);
             const sh_matches_w13 = !lw.moe.w13.needs_pair_quant and lw.moe.w13.isFitq() and v5InputQuantMatches(lw.moe.sh_gate, lw.moe.w13);
-            try advanceSharedExpertEx(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par, sh_matches_w13);
-            if (sh_matches_w13) {
+            if (sh_matches_w13 and state.early_fwht_w13[r] and v5InputQuantMatches(lw.moe.sh_gate, lw.moe.sh_up)) {
+                state.sh_states[r] = .gate_up_mm_main;
+            } else {
+                try advanceSharedExpertEx(self, rk, &state.sh_states[r], lw.moe, m_tot, q_par, sh_matches_w13);
+            }
+            if (state.early_fwht_w13[r]) {
+                // Already fused into hc_up_copy_s_quant_a8 (rk.scratch.{x_i8,x_sc,x_sum}).
+            } else if (sh_matches_w13) {
                 state.early_fwht_w13[r] = true;
             } else if (shouldRunPreRouterW13Quant(lw.moe.w13)) {
                 if (lw.moe.w13.isFitq()) {
@@ -12752,9 +12854,19 @@ fn forwardBatchImpl(
                         try self.device.submitKernelEx(rk.q, rk.k.hc_norm, .{ m_tot, HC, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&na), null, chainOpts(q_pipe, rk.k.hc_norm_chain, m_tot));
                     }
                 }
+                var attn_early_q_quant_done = false;
                 if (next_hc_ready.down_done and no_ple and w == 1) {
                     const rk0 = self.rankAt(0);
-                    try submitHcUpCopyS(self, rk0, attn_up_vas[0], attn_out_vas[0], attn_inj_vas[0] != 0);
+                    const attn_q_vh = switch (rk0.w.layers[l].attn) {
+                        .gdn => |*gw| gw.qkv,
+                        .qsa => |*qw| qw.q,
+                    };
+                    if (canUseMetalHcUpCopySQuantA8(rk0, attn_q_vh)) {
+                        try submitHcUpCopySQuantA8(self, rk0, attn_up_vas[0], attn_out_vas[0], attn_inj_vas[0] != 0, attn_q_vh);
+                        attn_early_q_quant_done = true;
+                    } else {
+                        try submitHcUpCopyS(self, rk0, attn_up_vas[0], attn_out_vas[0], attn_inj_vas[0] != 0);
+                    }
                 } else {
                     try submitHcDownUpAllRanksOpt(self, w, m_tot, attn_s_hat_vas[0..w], attn_down_vas[0..w], attn_down_i8_vas[0..w], attn_down_sc_vas[0..w], attn_inj_vas[0..w], attn_up_vas[0..w], attn_up_i8_vas[0..w], attn_up_sc_vas[0..w], attn_out_vas[0..w], cur_s_hat_i8, cur_inj_ready, cur_s_hat_skip_f16);
                 }
@@ -12771,8 +12883,8 @@ fn forwardBatchImpl(
                         }
                     }
                     switch (lw.attn) {
-                        .gdn => |*gw| try submitLayerGdn(self, rk, l, lw, gw, items, m_tot, if (active_capture) active_graphs[r] else null, verify_opt),
-                        .qsa => |*qw| try submitLayerQsa(self, rk, l, lw, qw, items, m_tot, r, if (active_capture) active_graphs[r] else null, verify_opt, rank_stage_counts[r]),
+                        .gdn => |*gw| try submitLayerGdn(self, rk, l, lw, gw, items, m_tot, if (active_capture) active_graphs[r] else null, verify_opt, r == 0 and attn_early_q_quant_done),
+                        .qsa => |*qw| try submitLayerQsa(self, rk, l, lw, qw, items, m_tot, r, if (active_capture) active_graphs[r] else null, verify_opt, rank_stage_counts[r], r == 0 and attn_early_q_quant_done),
                     }
                     if (r == 0) {
                         const p_id: prof_mod.PhaseId = if (lw.attn == .gdn) .gdn else .qsa;

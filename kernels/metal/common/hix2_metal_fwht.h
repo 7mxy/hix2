@@ -196,4 +196,45 @@ static inline void kir_metal_fwht_tg_norm_inplace(
     metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 }
 
+/// Fused single-SIMD32 128-point FWHT + symmetric int8 activation quantization (block=128).
+/// Matches `fitq2_quant_a8_blk128` bit-for-bit for `rot_in == 128` (`out_i8`, `out_sc`, `out_sum`).
+static inline void kir_metal_fitq2_fwht128_quant_wave(
+    thread float (&v)[4],
+    device const uint32_t* sig,
+    device uint32_t* out_w,
+    device float* out_sc,
+    device int32_t* out_sum,
+    uint32_t kb,
+    uint32_t lane) {
+    const uint32_t col = kb * 128u + lane * 4u;
+    if (sig != nullptr) {
+        const uint32_t sw = sig[col >> 5];
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            if (((sw >> ((col + i) & 31u)) & 1u) != 0u) v[i] = -v[i];
+        }
+    }
+    kir_metal_fwht_block_simd_regs(v, lane, 128u);
+    float amax = 0.0f;
+    #pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) amax = metal::fmax(amax, metal::fabs(v[i]));
+    amax = metal::simd_max(amax);
+    const float sc = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 1.0f;
+    const float inv_sc = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int8_t q[4];
+    int32_t s = 0;
+    #pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const int32_t qi = metal::clamp(int32_t(metal::rint(v[i] * inv_sc)), -127, 127);
+        q[i] = int8_t(qi);
+        s += qi;
+    }
+    out_w[col >> 2] = as_type<uint32_t>(char4(q[0], q[1], q[2], q[3]));
+    const int32_t s_tot = metal::simd_sum(s);
+    if (lane == 0u) {
+        out_sc[kb] = sc;
+        out_sum[kb] = s_tot;
+    }
+}
+
 } // namespace hix2_metal

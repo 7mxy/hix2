@@ -48,14 +48,14 @@ pub const Prefill = enum {
     }
 
     pub fn supported(self: Prefill, m: u32, k: u32, n: u32, available: bool) bool {
-        return self == .wide and available and m >= 128 and k > 0 and k % 128 == 0 and n > 0 and n % 128 == 0;
+        return self == .wide and available and m >= 128 and k > 0 and k % 128 == 0 and n > 0 and n % 16 == 0;
     }
 
     const Launch = struct { kernel: hal.KernelDesc, grid: [3]u32, block: [3]u32 };
 
     pub fn launch(self: Prefill, kernels: fitq.Fitq2CodeKernels, m: u32, k: u32, n: u32) Launch {
         if (self.supported(m, k, n, kernels.has_bm64_bn128))
-            return .{ .kernel = kernels.gemm_a8_bm64_bn128, .grid = .{ (m + 63) / 64, n / 128, 1 }, .block = .{ 256, 1, 1 } };
+            return .{ .kernel = kernels.gemm_a8_bm64_bn128, .grid = .{ (m + 63) / 64, (n + 127) / 128, 1 }, .block = .{ 256, 1, 1 } };
         return .{ .kernel = kernels.gemm_a8, .grid = .{ (m + 31) / 32, (n + 63) / 64, 1 }, .block = .{ 128, 1, 1 } };
     }
 };
@@ -71,10 +71,15 @@ test "deepseek41 FITQ2 wide prefill only for compatible gfx1030 TP4 matrices" {
     try t.expect(!mode.supported(127, 128, 128, true));
     try t.expect(!mode.supported(193, 128, 128, false));
     try t.expect(!mode.supported(193, 64, 128, true));
-    try t.expect(!mode.supported(193, 128, 192, true));
+    try t.expect(!mode.supported(193, 128, 184, true));
+    try t.expect(mode.supported(193, 128, 192, true));
+    try t.expect(mode.supported(1216, 5120, 576, true));
     const wide = mode.launch(kernels, 193, 5120, 1280);
     try t.expectEqual([3]u32{ 4, 10, 1 }, wide.grid);
     try t.expectEqual([3]u32{ 256, 1, 1 }, wide.block);
+    const wide_wkv = mode.launch(kernels, 1216, 5120, 576);
+    try t.expectEqual([3]u32{ 19, 5, 1 }, wide_wkv.grid);
+    try t.expectEqual([3]u32{ 256, 1, 1 }, wide_wkv.block);
     const fallback = mode.launch(.{}, 193, 5120, 1280);
     try t.expectEqual([3]u32{ 7, 20, 1 }, fallback.grid);
     try t.expectEqual([3]u32{ 128, 1, 1 }, fallback.block);
@@ -103,7 +108,7 @@ pub const PrefillTile = enum {
     }
 
     pub fn eligible(self: PrefillTile, m: u32, k: u32, n: u32, wide: bool) PrefillTile {
-        if (m < 128 or k == 0 or k % 128 != 0 or n == 0 or n % 128 != 0) return .base;
+        if (m < 128 or k == 0 or k % 128 != 0 or n == 0 or n % 16 != 0) return .base;
         if (self == .wide and !wide) return .base;
         return self;
     }
@@ -149,7 +154,9 @@ test "deepseek41 FITQ2 prefill tiles default wide on TP4 gfx1030 with explicit o
     for ([_]PrefillTile{ .m16, .m64, .wide }) |tile| {
         try std.testing.expectEqual(PrefillTile.base, tile.eligible(16, 5120, 1280, true));
         try std.testing.expectEqual(PrefillTile.base, tile.eligible(2048, 5121, 1280, true));
-        try std.testing.expectEqual(PrefillTile.base, tile.eligible(2048, 5120, 64, true));
+        try std.testing.expectEqual(PrefillTile.base, tile.eligible(2048, 5120, 60, true));
+        try std.testing.expectEqual(tile, tile.eligible(2048, 5120, 64, true));
+        try std.testing.expectEqual(tile, tile.eligible(2048, 5120, 576, true));
         try std.testing.expectEqual(tile, tile.eligible(193, 5120, 1280, true));
     }
     try std.testing.expectEqual(PrefillTile.base, PrefillTile.wide.eligible(2048, 5120, 1280, false));
@@ -158,9 +165,14 @@ test "deepseek41 FITQ2 prefill tiles default wide on TP4 gfx1030 with explicit o
     try std.testing.expectEqual([3]u32{ 4, 20, 1 }, cfg.grid);
     try std.testing.expectEqual([3]u32{ 256, 1, 1 }, cfg.block);
 
-    // Ensure legacy Prefill.wide remains active when prefill_tile stays .base.
+    // Ensure non-128 plain8 width (e.g. wkv n=576) maps cleanly to wide 64x128 tiles.
     var wide_k = fake;
     wide_k.has_bm64_bn128 = true;
+    const wkv_wide = PrefillTile.wide.launch(wide_k, 1216, 5120, 576);
+    try std.testing.expectEqual([3]u32{ 19, 5, 1 }, wkv_wide.grid);
+    try std.testing.expectEqual([3]u32{ 256, 1, 1 }, wkv_wide.block);
+
+    // Ensure legacy Prefill.wide remains active when prefill_tile stays .base.
     const legacy = Prefill.wide.launch(wide_k, 193, 5120, 1280);
     try std.testing.expectEqual([3]u32{ 4, 10, 1 }, legacy.grid);
     try std.testing.expectEqual([3]u32{ 256, 1, 1 }, legacy.block);

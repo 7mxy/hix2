@@ -2113,6 +2113,7 @@ pub const Runner = struct {
     is_metal: bool,
     rcfg: RunnerConfig,
     fitq2_prefill: fitq2_projection.Prefill = .base,
+    fitq2_prefill_tile: fitq2_projection.PrefillTile = .base,
     prof_phases: bool = false,
     prof_prefill: bool = false,
     span_shared_predecoded: bool = false,
@@ -3179,6 +3180,7 @@ pub const Runner = struct {
             .is_metal = is_metal,
             .rcfg = rcfg,
             .fitq2_prefill = fitq2_projection.Prefill.select(util.env.getSlice(util.env.Names.ds41_fitq2_prefill_tile) orelse "", ranks.len, all_gfx1030),
+            .fitq2_prefill_tile = fitq2_projection.PrefillTile.select(util.env.getSlice(util.env.Names.ds41_fitq2_prefill_tile) orelse "", ranks.len, all_gfx1030),
             .prof_phases = prof_phases,
             .prof_prefill = prof_prefill,
             .prof_sys_freq = prof_sys_freq,
@@ -4028,7 +4030,8 @@ pub const Runner = struct {
         var out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
         for (self.ranks, 0..) |*rk, ri| {
             if (do_combine_first) {
-                try self.sub(rk, rk.k.mhc_combine, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
+                const mhc_gy: u32 = if (self.is_metal) (h + 255) / 256 else (h + 511) / 512;
+                try self.sub(rk, rk.k.mhc_combine, .{ m_tokens, mhc_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
                     .res_va = rk.res_va,
                     .delta_va = rk.delta_va,
                     .gates_va = cur_gates_vas[ri],
@@ -4421,6 +4424,7 @@ pub const Runner = struct {
     fn configureFitq2Proj(self: *const Runner, rk: *const RankState, fm: fitq2_projection.Projection) fitq2_projection.Projection {
         var proj = fm;
         proj.prefill = self.fitq2_prefill;
+        proj.prefill_tile = self.fitq2_prefill_tile;
         const is_tp4_rdna2 = (self.ranks.len == 4 and rk.w.quant_mode == .fitq2 and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030"));
         proj.multi_row_gemv = is_tp4_rdna2;
         if (is_tp4_rdna2) proj.row_select_world = 4;
@@ -8050,35 +8054,51 @@ pub const Runner = struct {
                                 .has_prev = @intFromBool(has_prev),
                             });
                         } else {
-                            if (!attn_p1_pre_mix) {
-                                try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
+                            if (!attn_p1_pre_mix and !self.is_metal and res_f32 != 0 and h == 5120) {
+                                try self.sub(rk, rk.k.mhc_collapse, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCollapseArgs{
                                     .res_va = sub_res_va,
                                     .prev_gates_va = if (has_prev) sub_prev_gates_va else 0,
-                                    .out_va = sub_layer_in_va,
+                                    .norm_w_va = lay.attn_norm_va,
+                                    .out_va = sub_norm_va,
                                     .m_tokens = sm,
                                     .hidden = h,
                                     .has_prev = @intFromBool(has_prev),
-                                    .io_flags = if (res_f32 != 0) 3 else 0,
+                                    .w_is_bf16 = @intFromBool(lay.attn_norm_is_bf16),
+                                    .rms_eps = eps,
+                                    .res_is_f32 = res_f32,
                                 });
-                            }
-                            const attn_norm_args = abi.Hix2Ds41RmsNormArgs{
-                                .x_va = sub_layer_in_va,
-                                .w_va = lay.attn_norm_va,
-                                .out_va = sub_norm_va,
-                                .m_tokens = sm,
-                                .hidden = h,
-                                .in_stride = h,
-                                .out_stride = h,
-                                .w_is_bf16 = @intFromBool(lay.attn_norm_is_bf16),
-                                .in_is_f32 = res_f32,
-                                .out_is_f32 = 0,
-                                .eps = eps,
-                            };
-                            if (attn_gate_norm) {
-                                const gn = Ds41GateNormArgs{ .gates = attn_mhc_args, .norm = attn_norm_args };
-                                try self.sub(rk, rk.k.gate_norm.?, .{ sm, 2, 1 }, .{ 256, 1, 1 }, gn);
                             } else {
-                                try self.sub(rk, rk.k.rmsnorm, .{ sm, 1, 1 }, .{ 256, 1, 1 }, attn_norm_args);
+                                if (!attn_p1_pre_mix) {
+                                    const mhc_gy = if (self.is_metal) (h + 255) / 256 else (h + 1023) / 1024;
+                                    try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, mhc_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
+                                        .res_va = sub_res_va,
+                                        .prev_gates_va = if (has_prev) sub_prev_gates_va else 0,
+                                        .out_va = sub_layer_in_va,
+                                        .m_tokens = sm,
+                                        .hidden = h,
+                                        .has_prev = @intFromBool(has_prev),
+                                        .io_flags = if (res_f32 != 0) 3 else 0,
+                                    });
+                                }
+                                const attn_norm_args = abi.Hix2Ds41RmsNormArgs{
+                                    .x_va = sub_layer_in_va,
+                                    .w_va = lay.attn_norm_va,
+                                    .out_va = sub_norm_va,
+                                    .m_tokens = sm,
+                                    .hidden = h,
+                                    .in_stride = h,
+                                    .out_stride = h,
+                                    .w_is_bf16 = @intFromBool(lay.attn_norm_is_bf16),
+                                    .in_is_f32 = res_f32,
+                                    .out_is_f32 = 0,
+                                    .eps = eps,
+                                };
+                                if (attn_gate_norm) {
+                                    const gn = Ds41GateNormArgs{ .gates = attn_mhc_args, .norm = attn_norm_args };
+                                    try self.sub(rk, rk.k.gate_norm.?, .{ sm, 2, 1 }, .{ 256, 1, 1 }, gn);
+                                } else {
+                                    try self.sub(rk, rk.k.rmsnorm, .{ sm, 1, 1 }, .{ 256, 1, 1 }, attn_norm_args);
+                                }
                             }
                             try self.quantizeAct(rk, sub_norm_va, sm, h, sub_x_i8_va, sub_x_sc_va);
                         }
@@ -9048,7 +9068,8 @@ pub const Runner = struct {
                         const sub_x_sc_va = rk.x_sc_va + @as(u64, ffn_m0) * 4;
 
                         if (!attn_ar_mhc_fused and !shard_mhc_ffn) {
-                            try self.sub(rk, rk.k.mhc_combine, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
+                            const mhc_gy = if (self.is_metal) (h + 255) / 256 else (h + 511) / 512;
+                            try self.sub(rk, rk.k.mhc_combine, .{ sm, mhc_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
                                 .res_va = sub_res_va,
                                 .delta_va = sub_delta_va,
                                 .gates_va = sub_gates_va,
@@ -9151,35 +9172,51 @@ pub const Runner = struct {
                                 .has_prev = 1,
                             });
                         } else {
-                            if (!ffn_p1_pre_mix) {
-                                try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
+                            if (!ffn_p1_pre_mix and !self.is_metal and res_f32 != 0 and h == 5120) {
+                                try self.sub(rk, rk.k.mhc_collapse, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCollapseArgs{
                                     .res_va = sub_res_va,
                                     .prev_gates_va = sub_gates_va,
-                                    .out_va = sub_layer_in_va,
+                                    .norm_w_va = lay.ffn_norm_va,
+                                    .out_va = sub_norm_va,
                                     .m_tokens = sm,
                                     .hidden = h,
                                     .has_prev = 1,
-                                    .io_flags = if (res_f32 != 0) 3 else 0,
+                                    .w_is_bf16 = @intFromBool(lay.ffn_norm_is_bf16),
+                                    .rms_eps = eps,
+                                    .res_is_f32 = res_f32,
                                 });
-                            }
-                            const ffn_norm_args = abi.Hix2Ds41RmsNormArgs{
-                                .x_va = sub_layer_in_va,
-                                .w_va = lay.ffn_norm_va,
-                                .out_va = sub_norm_va,
-                                .m_tokens = sm,
-                                .hidden = h,
-                                .in_stride = h,
-                                .out_stride = h,
-                                .w_is_bf16 = @intFromBool(lay.ffn_norm_is_bf16),
-                                .in_is_f32 = res_f32,
-                                .out_is_f32 = 0,
-                                .eps = eps,
-                            };
-                            if (ffn_gate_norm) {
-                                const gn = Ds41GateNormArgs{ .gates = ffn_mhc_args, .norm = ffn_norm_args };
-                                try self.sub(rk, rk.k.gate_norm.?, .{ sm, 2, 1 }, .{ 256, 1, 1 }, gn);
                             } else {
-                                try self.sub(rk, rk.k.rmsnorm, .{ sm, 1, 1 }, .{ 256, 1, 1 }, ffn_norm_args);
+                                if (!ffn_p1_pre_mix) {
+                                    const mhc_gy = if (self.is_metal) (h + 255) / 256 else (h + 1023) / 1024;
+                                    try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, mhc_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
+                                        .res_va = sub_res_va,
+                                        .prev_gates_va = sub_gates_va,
+                                        .out_va = sub_layer_in_va,
+                                        .m_tokens = sm,
+                                        .hidden = h,
+                                        .has_prev = 1,
+                                        .io_flags = if (res_f32 != 0) 3 else 0,
+                                    });
+                                }
+                                const ffn_norm_args = abi.Hix2Ds41RmsNormArgs{
+                                    .x_va = sub_layer_in_va,
+                                    .w_va = lay.ffn_norm_va,
+                                    .out_va = sub_norm_va,
+                                    .m_tokens = sm,
+                                    .hidden = h,
+                                    .in_stride = h,
+                                    .out_stride = h,
+                                    .w_is_bf16 = @intFromBool(lay.ffn_norm_is_bf16),
+                                    .in_is_f32 = res_f32,
+                                    .out_is_f32 = 0,
+                                    .eps = eps,
+                                };
+                                if (ffn_gate_norm) {
+                                    const gn = Ds41GateNormArgs{ .gates = ffn_mhc_args, .norm = ffn_norm_args };
+                                    try self.sub(rk, rk.k.gate_norm.?, .{ sm, 2, 1 }, .{ 256, 1, 1 }, gn);
+                                } else {
+                                    try self.sub(rk, rk.k.rmsnorm, .{ sm, 1, 1 }, .{ 256, 1, 1 }, ffn_norm_args);
+                                }
                             }
                             try self.quantizeAct(rk, sub_norm_va, sm, h, sub_x_i8_va, sub_x_sc_va);
                         }
@@ -9467,28 +9504,44 @@ pub const Runner = struct {
                         const sub_norm_va = rk.norm_out_va + @as(u64, ffn_m0) * h * 2;
                         const sub_x_i8_va = rk.x_i8_va + @as(u64, ffn_m0) * h;
                         const sub_x_sc_va = rk.x_sc_va + @as(u64, ffn_m0) * 4;
-                        try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
-                            .res_va = sub_res_va,
-                            .prev_gates_va = sub_gates_va,
-                            .out_va = sub_layer_in_va,
-                            .m_tokens = sm,
-                            .hidden = h,
-                            .has_prev = 1,
-                            .io_flags = if (res_f32 != 0) 3 else 0,
-                        });
-                        try self.sub(rk, rk.k.rmsnorm, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
-                            .x_va = sub_layer_in_va,
-                            .w_va = lay.ffn_norm_va,
-                            .out_va = sub_norm_va,
-                            .m_tokens = sm,
-                            .hidden = h,
-                            .in_stride = h,
-                            .out_stride = h,
-                            .w_is_bf16 = @intFromBool(lay.ffn_norm_is_bf16),
-                            .in_is_f32 = res_f32,
-                            .out_is_f32 = 0,
-                            .eps = eps,
-                        });
+                        if (!self.is_metal and res_f32 != 0 and h == 5120) {
+                            try self.sub(rk, rk.k.mhc_collapse, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCollapseArgs{
+                                .res_va = sub_res_va,
+                                .prev_gates_va = sub_gates_va,
+                                .norm_w_va = lay.ffn_norm_va,
+                                .out_va = sub_norm_va,
+                                .m_tokens = sm,
+                                .hidden = h,
+                                .has_prev = 1,
+                                .w_is_bf16 = @intFromBool(lay.ffn_norm_is_bf16),
+                                .rms_eps = eps,
+                                .res_is_f32 = res_f32,
+                            });
+                        } else {
+                            const mhc_gy = if (self.is_metal) (h + 255) / 256 else (h + 1023) / 1024;
+                            try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, mhc_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
+                                .res_va = sub_res_va,
+                                .prev_gates_va = sub_gates_va,
+                                .out_va = sub_layer_in_va,
+                                .m_tokens = sm,
+                                .hidden = h,
+                                .has_prev = 1,
+                                .io_flags = if (res_f32 != 0) 3 else 0,
+                            });
+                            try self.sub(rk, rk.k.rmsnorm, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
+                                .x_va = sub_layer_in_va,
+                                .w_va = lay.ffn_norm_va,
+                                .out_va = sub_norm_va,
+                                .m_tokens = sm,
+                                .hidden = h,
+                                .in_stride = h,
+                                .out_stride = h,
+                                .w_is_bf16 = @intFromBool(lay.ffn_norm_is_bf16),
+                                .in_is_f32 = res_f32,
+                                .out_is_f32 = 0,
+                                .eps = eps,
+                            });
+                        }
                         if (rk.w.quant_mode != .fitq2) {
                             try self.quantizeAct(rk, sub_norm_va, sm, h, sub_x_i8_va, sub_x_sc_va);
                         }
@@ -10400,8 +10453,9 @@ pub const Runner = struct {
                 if (do_prof) try profTick.tick(self, &p_acc, 12, &t_ph, use_gpu_ts, &ts_len);
 
                 if (!ffn_ar_mhc_fused) {
+                    const mhc_gy = if (self.is_metal) (h + 255) / 256 else (h + 511) / 512;
                     for (self.ranks, 0..) |*rk, ri| {
-                        try self.sub(rk, rk.k.mhc_combine, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
+                        try self.sub(rk, rk.k.mhc_combine, .{ m_tokens, mhc_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
                             .res_va = rk.res_va,
                             .delta_va = rk.delta_va,
                             .gates_va = cur_prev_gates_vas[ri],

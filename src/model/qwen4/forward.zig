@@ -5659,12 +5659,19 @@ pub fn submitHcDownUp(
 }
 
 fn canUseFusedHcCombineNormQuantInj(rk: Qwen4RankView, m: u32, hc: types.LayerHcWeights, sharded: bool) bool {
-    if (rk.k.is_metal) return false;
     const mc = &rk.w.mc;
     const H: u32 = mc.hidden_size;
     const HC: u32 = mc.hc_count;
     const HCH: u32 = HC * H;
     const R_loc: u32 = if (sharded) rk.w.sh.hc_r_shard else mc.hc_lowrank;
+    if (rk.k.is_metal) {
+        return (m >= 64) and !sharded and (HC == 4) and (H == 2048) and ((R_loc & 127) == 0) and
+            (rk.k.hc_combine_norm_quant_inj.symbol_ptr != 0) and (rk.k.hc_down_nax_64x128_i8 != null) and
+            (hc.down_i8.va != 0) and (hc.down_sc.va != 0) and
+            (rk.scratch.ple_key.size >= @as(usize, m) * HCH + @as(usize, m) * 4) and
+            (((rk.scratch.s.va | rk.scratch.sub_out.va | rk.scratch.hc_inj.va | rk.scratch.s_hat.va |
+                rk.scratch.ple_key.va | hc.norm.va | hc.inj.va) & 15) == 0);
+    }
     const decode_ok = (m >= 1 and m <= 4) and !sharded and ((R_loc & 15) == 0) and (R_loc <= 512) and
         (rk.k.hc_down_silu_inj_gemv_i8.symbol_ptr != 0);
     return (m > 32 or decode_ok) and (HC <= 4) and (H <= 2560) and ((H & 15) == 0) and ((R_loc & 7) == 0) and
@@ -5674,6 +5681,7 @@ fn canUseFusedHcCombineNormQuantInj(rk: Qwen4RankView, m: u32, hc: types.LayerHc
 }
 
 fn canUseHcUpShatI8(rk: Qwen4RankView, m: u32, hc: types.LayerHcWeights, sharded_down: bool, sharded_up: bool) bool {
+    if (rk.k.is_metal) return false;
     if (!canUseFusedHcCombineNormQuantInj(rk, m, hc, sharded_down)) return false;
     const mc = &rk.w.mc;
     const H_loc: u32 = if (sharded_up) rk.w.sh.hc_h_shard else mc.hidden_size;
@@ -5712,8 +5720,8 @@ fn submitHcCombineNormQuantInj(
         .norm_w_va = hc.norm.va,
         .next_inj_w_va = hc.inj.va,
         .s_hat_out_va = if (skip_shat_f16) 0 else rk.scratch.s_hat.va,
-        .s_hat_i8_out_va = rk.scratch.r_out.va,
-        .s_hat_sc_out_va = rk.scratch.x_sc.va,
+        .s_hat_i8_out_va = if (rk.k.is_metal) rk.scratch.ple_key.va else rk.scratch.r_out.va,
+        .s_hat_sc_out_va = if (rk.k.is_metal) rk.scratch.ple_key.va + @as(u64, m_tokens) * HC * mc.hidden_size else rk.scratch.x_sc.va,
         .next_hc_inj_out_va = if (precomp_inj) rk.scratch.hc_inj.va else 0,
         .m_tokens = m_tokens,
         .hidden_size = mc.hidden_size,
@@ -6542,7 +6550,7 @@ fn submitHcDownPhase(
             }
             return;
         }
-        if (m >= 64 and rk.k.hc_quant_rows_i8_metal != null and rk.k.hc_down_nax_64x128_i8 != null and
+        if (m >= 64 and (prequant_s_hat or rk.k.hc_quant_rows_i8_metal != null) and rk.k.hc_down_nax_64x128_i8 != null and
             down_i8_va != 0 and down_sc_va != 0 and (HCH & 127) == 0 and (R_loc & 127) == 0 and
             rk.scratch.ple_key.size >= @as(usize, m) * HCH + @as(usize, m) * 4 and
             ((s_hat_va | down_i8_va | down_sc_va | u_out_va | rk.scratch.ple_key.va) & 15) == 0)
@@ -6585,9 +6593,11 @@ fn submitHcDownPhase(
                 .n_rows = R_loc,
                 .inv_hc = inv_hc,
             };
-            try self.device.submitKernelEx(rk.q, rk.k.hc_quant_rows_i8_metal.?, .{ (m + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qra), null, q_pipe);
-            try self.device.submitKernelEx(rk.q, rk.k.hc_down_nax_64x128_i8.?, .{ (m + 63) / 64, (R_loc + 127) / 128, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&nda), null, q_pipe);
-            if (inj_va != 0) {
+            if (!prequant_s_hat) {
+                try self.device.submitKernelEx(rk.q, rk.k.hc_quant_rows_i8_metal.?, .{ (m + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qra), null, q_pipe);
+            }
+            try self.device.submitKernelEx(rk.q, rk.k.hc_down_nax_64x128_i8.?, .{ (m + 63) / 64, (R_loc + 127) / 128, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&nda), null, q_pipe);
+            if (inj_va != 0 and !precomp_inj) {
                 try submitDenseExWithMode(self, rk, s_hat_va, inj_va, rk.scratch.hc_inj.va, m, HC, HCH, true, q_par);
             }
             return;
@@ -6938,7 +6948,7 @@ fn submitHcUpPhase(
                 .pad = 0,
             };
             try self.device.submitKernelEx(rk.q, rk.k.hc_quant_rows_i8_metal.?, .{ (m + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qra), null, q_pipe);
-            try self.device.submitKernelEx(rk.q, rk.k.hc_up_nax_64x128_i8.?, .{ (m + 63) / 64, (H + 127) / 128, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&nua), null, q_pipe);
+            try self.device.submitKernelEx(rk.q, rk.k.hc_up_nax_64x128_i8.?, .{ (m + 31) / 32, (H + 127) / 128, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&nua), null, q_pipe);
             return;
         }
         try submitDenseExWithMode(self, rk, rk.scratch.hc_u.va, up_va, rk.scratch.ple_key.va, m, HCH, R_hc, true, q_pipe);

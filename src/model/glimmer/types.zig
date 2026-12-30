@@ -385,7 +385,34 @@ pub const Kernels = struct {
     dflash2: DFlash2Kernels = .{},
     solospec: SoloSpecKernels = .{},
     glp: ?glp_runtime.GlpKernels = null,
+    rkv_qk_prep: ?hal.KernelDesc = null,
+    rkv_attn_split: [5]?hal.KernelDesc = .{ null, null, null, null, null },
 };
+
+pub const RKV_SINK_ROWS_FULL: u32 = 4;
+pub const RKV_WIN_CAP: u32 = 32;
+
+pub fn rkvModeIdx(kv_mode: KvCacheMode) usize {
+    return switch (kv_mode) {
+        .hi2_8b => 0,
+        .hi2_6b => 1,
+        .hi2_5b => 2,
+        .hi2_4b => 3,
+        .hi4_kv => 4,
+        else => unreachable,
+    };
+}
+
+pub fn rkvSinkRows(window_size: u32) u32 {
+    return if (window_size == 0) RKV_SINK_ROWS_FULL else 0;
+}
+
+pub fn rkvSideSlotBytesPerKvHead(window_size: u32, head_dim: usize) usize {
+    const sink_rows: usize = if (window_size == 0) RKV_SINK_ROWS_FULL else 0;
+    const n_slots = sink_rows + @as(usize, RKV_WIN_CAP);
+    const raw = n_slots * (2 * head_dim * @sizeOf(u16) + @sizeOf(u32));
+    return std.mem.alignForward(usize, raw, 256);
+}
 
 pub fn loadKernels(
     allocator: std.mem.Allocator,
@@ -445,6 +472,8 @@ pub fn loadKernelsFull(
     out.qk_prep_onepass = null;
     out.attn_split_masked_f16 = null;
     out.attn_split_masked_i8 = null;
+    out.rkv_qk_prep = null;
+    out.rkv_attn_split = .{ null, null, null, null, null };
 
     try kernel_bundle.loadRequiredInto(&out, device, gl_mod, .{
         .rmsnorm = "hix2_glimmer_rmsnorm_f16",
@@ -521,6 +550,18 @@ pub fn loadKernelsFull(
     out.dflash2 = if (load_dflash2) try DFlash2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{};
     out.solospec = if (load_solospec) try SoloSpecKernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{};
     out.glp = if (load_glp) try glp_runtime.GlpKernels.load(device, allocator, io, dev_idx, hsaco_dir) else null;
+    if (!is_metal) {
+        if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "glimmer_rkv_attn.hsaco") catch null) |rm| {
+            out.rkv_qk_prep = device.getKernel(rm, "hix2_glimmer_qk_prep_rkv") catch null;
+            out.rkv_attn_split = .{
+                device.getKernel(rm, "hix2_glimmer_attn_split_rkv_8b") catch null,
+                device.getKernel(rm, "hix2_glimmer_attn_split_rkv_6b") catch null,
+                device.getKernel(rm, "hix2_glimmer_attn_split_rkv_5b") catch null,
+                device.getKernel(rm, "hix2_glimmer_attn_split_rkv_4b") catch null,
+                device.getKernel(rm, "hix2_glimmer_attn_split_rkv_hi4") catch null,
+            };
+        }
+    }
     return out;
 }
 

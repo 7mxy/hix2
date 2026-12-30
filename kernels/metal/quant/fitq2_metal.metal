@@ -3776,7 +3776,6 @@ static inline void fitq2_gemv_a8_nax8_gsk_128db_impl(
     constant Hix2FitqGemmA8Args& args,
     uint3 tg_id,
     uint32_t tid,
-    threadgroup int8_t* tg_a,
     threadgroup int8_t* tg_b,
     threadgroup uint32_t& s_last) {
     const uint32_t m_tokens = (args.pairs < 8u) ? args.pairs : 8u;
@@ -3807,10 +3806,13 @@ static inline void fitq2_gemv_a8_nax8_gsk_128db_impl(
     const Fitq2LanePlan plan = fitq2_make_lane_plan<CodeId>(r, half_base);
 
     device const uint32_t* qdata_u32 = reinterpret_cast<device const uint32_t*>(desc->qdata_va);
-    device const int8_t* x8 = reinterpret_cast<device const int8_t*>(args.x_i8_va);
+    device int8_t* x8 = reinterpret_cast<device int8_t*>(args.x_i8_va);
     device const float* xsc = reinterpret_cast<device const float*>(args.x_sc_va);
     device const int32_t* xsm = reinterpret_cast<device const int32_t*>(args.x_sum_va);
     device const float* eff_sc = reinterpret_cast<device const float*>(desc->eff_scale_va);
+
+    using dev_i8_t = metal::tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    dev_i8_t tA_dev(x8, metal::dextents<int32_t, 2>(int32_t(k_cols), int32_t(m_tokens)));
 
     constexpr int CAP = (8 * 32) / 64;
     float acc[CAP];
@@ -3821,16 +3823,7 @@ static inline void fitq2_gemv_a8_nax8_gsk_128db_impl(
     for (uint32_t ch = tg_id.y; ch < n_ch; ch += sk) {
         const uint32_t k0 = ch << 7;
         const uint32_t kt0 = ch << 3;
-        threadgroup int8_t* ta = tg_a + buf * (8u * 128u);
         threadgroup int8_t* tb = tg_b + buf * (32u * 128u);
-        if (tid < 64u) {
-            const uint32_t lm_a = tid >> 3;
-            const uint32_t lc_a = (tid & 7u) << 4;
-            const uint4 xv = (lm_a < m_tokens)
-                ? *reinterpret_cast<device const uint4*>(x8 + uint64_t(lm_a) * k_cols + k0 + lc_a)
-                : uint4(0u);
-            *reinterpret_cast<threadgroup uint4*>(ta + lm_a * 128u + lc_a) = xv;
-        }
         for (uint32_t bt = hw; bt < 16u; bt += 8u) {
             const uint32_t rtl = bt >> 3;
             const uint32_t ktl = bt & 7u;
@@ -3841,9 +3834,12 @@ static inline void fitq2_gemv_a8_nax8_gsk_128db_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 64u) {
             G::zero_coop_tensor(cT);
-            G::run_tg(op, ta, tb, cT);
+            auto mA = tA_dev.slice(int32_t(k0), 0);
+            typename G::tg_tensor_b tB(tb, metal::dextents<int32_t, 2>(128, 32));
+            op.run(mA, tB, cT);
             #pragma unroll
             for (uint16_t i = 0; i < CAP; ++i) {
+                if (!cT.is_valid_element(i)) continue;
                 auto coord = cT.get_multidimensional_index(i);
                 const uint32_t lm = uint32_t(coord[1]);
                 if (lm < m_tokens) {
@@ -3859,6 +3855,7 @@ static inline void fitq2_gemv_a8_nax8_gsk_128db_impl(
         if (tid < 64u) {
             #pragma unroll
             for (uint16_t i = 0; i < CAP; ++i) {
+                if (!cT.is_valid_element(i)) continue;
                 auto coord = cT.get_multidimensional_index(i);
                 const uint32_t lm = uint32_t(coord[1]);
                 const uint32_t ln = uint32_t(coord[0]);
@@ -3876,6 +3873,7 @@ static inline void fitq2_gemv_a8_nax8_gsk_128db_impl(
         device atomic_uint* p_plane = partial_u + uint64_t(tg_id.y) * uint64_t(m_tokens) * uint64_t(desc->r_total);
         #pragma unroll
         for (uint16_t i = 0; i < CAP; ++i) {
+            if (!cT.is_valid_element(i)) continue;
             auto coord = cT.get_multidimensional_index(i);
             const uint32_t lm = uint32_t(coord[1]);
             const uint32_t ln = uint32_t(coord[0]);
@@ -3935,10 +3933,9 @@ kernel void hix2_fitq2_##NAME##_gemv_a8_nax8_gsk_128db( \
     constant Hix2FitqGemmA8Args& args [[buffer(0)]], \
     uint3 tg_id [[threadgroup_position_in_grid]], \
     uint tid [[thread_index_in_threadgroup]]) { \
-    threadgroup int8_t tg_a[2u * 8u * 128u]; \
     threadgroup int8_t tg_b[2u * 32u * 128u]; \
     threadgroup uint32_t s_last; \
-    fitq2_gemv_a8_nax8_gsk_128db_impl<CODE_ID>(args, tg_id, tid, tg_a, tg_b, s_last); \
+    fitq2_gemv_a8_nax8_gsk_128db_impl<CODE_ID>(args, tg_id, tid, tg_b, s_last); \
 }
 
 HIX2_FITQ2_METAL_DEF_NAX8_GSK(fq6, HIX2_FITQ_CODE_FQ6)

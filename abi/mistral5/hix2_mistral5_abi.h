@@ -7,9 +7,10 @@
 extern "C" {
 #endif
 
-#define HIX2_M5_KV_BLOCK_SIZE      16u
-#define HIX2_M5_KV_MODE_FP16       0u
-#define HIX2_M5_KV_MODE_INT8_PER32 1u
+#define HIX2_M5_KV_BLOCK_SIZE                  16u
+#define HIX2_M5_KV_MODE_FP16                   0u
+#define HIX2_M5_KV_MODE_INT8_PER32             1u
+#define HIX2_M5_WIDE_WRITE_GLP_ALLOW_ZERO_ALPHA 1u
 
 struct Hix2Mistral5WideEmbedArgs {
     uint64_t tokens_va;
@@ -74,6 +75,8 @@ struct Hix2Mistral5WideWriteGlpArgs {
     uint32_t layer_idx;
     float alpha_default;
     float max_forget;
+    uint32_t flags;
+    uint32_t pad;
 };
 
 struct Hix2Mistral5ActArgs {

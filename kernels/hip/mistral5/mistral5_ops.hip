@@ -2,6 +2,7 @@
 #include "hix2_common.h"
 #include "hix2_conv2d.h"
 #include "hix2_fwht.h"
+#include "hix2_kir_glp.h"
 #include "hix2_kir_math.h"
 #include "hix2_kir_mma.h"
 #include "hix2_kir_reduce.h"
@@ -2413,24 +2414,28 @@ void hix2_mistral5_wide_write_steered_f16(Hix2Mistral5WideWriteGlpArgs args) {
     const uint32_t d = static_cast<uint32_t>(blockIdx.y) * 256u + static_cast<uint32_t>(threadIdx.x);
     if (t >= args.m_tokens || d >= args.hidden_size) return;
 
-    bool steered = true;
-    if (args.tok_layer_masks_va != 0ull && args.layer_idx < 128u) {
-        G_CPTR(uint64_t) mp = reinterpret_cast<G_CPTR(uint64_t)>(args.tok_layer_masks_va) +
-                              static_cast<uint64_t>(t) * 2ull + (args.layer_idx >> 6u);
-        if (((*mp >> (args.layer_idx & 63u)) & 1ull) == 0ull) steered = false;
-    }
-    const float alpha_t = (args.tok_alphas_va != 0ull)
-        ? reinterpret_cast<G_CPTR(float)>(args.tok_alphas_va)[t]
-        : args.alpha_default;
-    if (alpha_t == 0.0f) steered = false;
+    const bool allow_zero_alpha = (args.flags & HIX2_M5_WIDE_WRITE_GLP_ALLOW_ZERO_ALPHA) != 0u;
+    float alpha_t = 0.0f;
+    const bool steered = hix2_glp_token_prepare_common(
+        t,
+        args.m_tokens,
+        args.hidden_size,
+        args.layer_idx,
+        args.steer_y_va,
+        args.tok_alphas_va,
+        args.tok_layer_masks_va,
+        args.alpha_default,
+        allow_zero_alpha,
+        alpha_t
+    );
 
     const uint32_t H = args.hidden_size;
     const uint32_t S = args.num_streams;
     const uint64_t y_idx = static_cast<uint64_t>(t) * H + d;
     const float y = steered
         ? reinterpret_cast<G_CPTR(float)>(args.steer_y_va)[y_idx]
-        : (hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.y0_va)[y_idx]) +
-           hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(args.y1_va)[y_idx]));
+        : (hix2_kir::f16_bits_to_f32(reinterpret_cast<G_CPTR(uint16_t)>(args.y0_va)[y_idx]) +
+           hix2_kir::f16_bits_to_f32(reinterpret_cast<G_CPTR(uint16_t)>(args.y1_va)[y_idx]));
 
     G_CPTR(float) ret_l = reinterpret_cast<G_CPTR(float)>(args.ret_logit_va);
     G_CPTR(float) wrt_l = reinterpret_cast<G_CPTR(float)>(args.write_logit_va);
@@ -2438,11 +2443,11 @@ void hix2_mistral5_wide_write_steered_f16(Hix2Mistral5WideWriteGlpArgs args) {
                              static_cast<uint64_t>(t) * S * H;
 
     for (uint32_t s = 0u; s < S; ++s) {
-        const float r_fac = 1.0f - args.max_forget * m5_sigmoid_f32(-ret_l[s]);
-        const float w_fac = 2.0f * m5_sigmoid_f32(wrt_l[s]);
+        const float r_fac = 1.0f - args.max_forget * hix2_kir::sigmoid_f32(-ret_l[s]);
+        const float w_fac = 2.0f * hix2_kir::sigmoid_f32(wrt_l[s]);
         const uint64_t idx = static_cast<uint64_t>(s) * H + d;
-        const float prev = hix2_h_bits2f(st_row[idx]);
-        st_row[idx] = hix2_f2h_bits(r_fac * prev + w_fac * y);
+        const float prev = hix2_kir::f16_bits_to_f32(st_row[idx]);
+        st_row[idx] = hix2_kir::f32_to_f16_bits_rn(r_fac * prev + w_fac * y);
     }
 }
 

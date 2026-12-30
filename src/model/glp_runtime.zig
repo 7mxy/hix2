@@ -1442,4 +1442,37 @@ test "GlpRuntime PP>1 layer slicing preserves global layer_idx and cross-stage c
     // Invalid ranges rejected.
     try std.testing.expectError(error.GlpLayerIndexOutOfRange, GlpRuntime.initSliceEx(alloc, dev, 0, zero_k, &plan, 2, 2, 16, .device_cached));
     try std.testing.expectError(error.GlpLayerIndexOutOfRange, GlpRuntime.initSliceEx(alloc, dev, 0, zero_k, &plan, 2, 5, 16, .device_cached));
+
+    // v1-v4 alpha == 0.0 is a bit-exact no-op (cacheSalt == 0); v5 basis alpha == 0.0 is midpoint (non-zero, identical across stages).
+    try std.testing.expectEqual(@as(u128, 0), s0.cacheSalt(0.0, null));
+    try std.testing.expectEqual(@as(u128, 0), s1.cacheSalt(0.0, null));
+    const v5_kvs = [_]glp.test_helpers.KvEntry{
+        .{ .key = "glp.spec_version", .val = .{ .u32_v = 5 } },
+        .{ .key = "glp.mode", .val = .{ .str = "basis" } },
+        .{ .key = "glp.hook_point", .val = .{ .str = "residual_stream_post_layer" } },
+        .{ .key = "glp.rank", .val = .{ .u32_v = 1 } },
+        .{ .key = "glp.orthonormal", .val = .{ .bool_v = true } },
+    };
+    const q0 = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+    const pos = [_]f32{2.0};
+    const neg = [_]f32{-2.0};
+    const mix = [_]f32{1.0};
+    const v5_tensors = [_]glp.test_helpers.Tensor{
+        .{ .name = "basis.Q.3.0", .data = &q0 },
+        .{ .name = "basis.target.pos.3", .data = &pos },
+        .{ .name = "basis.target.neg.3", .data = &neg },
+        .{ .name = "basis.mix.3", .data = &mix },
+    };
+    const v5_raw = try glp.test_helpers.buildGguf(alloc, &v5_kvs, &v5_tensors, false);
+    defer alloc.free(v5_raw);
+    var v5_plan = try glp.parseAndValidate(alloc, v5_raw, table.loadOptions(4, false, &filter));
+    defer v5_plan.deinit();
+    var v5_s0 = try GlpRuntime.initSliceEx(alloc, dev, 0, zero_k, &v5_plan, 0, 2, 16, .device_cached);
+    defer v5_s0.deinit();
+    var v5_s1 = try GlpRuntime.initSliceEx(alloc, dev, 0, zero_k, &v5_plan, 2, 4, 16, .device_cached);
+    defer v5_s1.deinit();
+    const v5_salt0 = v5_s0.cacheSalt(0.0, null);
+    const v5_salt1 = v5_s1.cacheSalt(0.0, null);
+    try std.testing.expect(v5_salt0 != 0);
+    try std.testing.expectEqual(v5_salt0, v5_salt1);
 }

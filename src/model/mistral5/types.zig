@@ -685,6 +685,10 @@ pub const SeqSlot = struct {
     }
 };
 
+pub fn wideWriteGlpFlagsForMode(mode: glp.Mode) u32 {
+    return if (mode.isV5()) abi.HIX2_M5_WIDE_WRITE_GLP_ALLOW_ZERO_ALPHA else 0;
+}
+
 pub fn glpHookTable(mc: *const model_config.ModelConfig) glp_runtime.GlpHookTable {
     const s_cnt: u32 = mc.wide_residual_streams;
     return .{
@@ -929,4 +933,20 @@ test "Mistral5 Metal 4 FITQ 2.0 loads clamped_relu2_fitq2_quant_a8_blk128 and ma
             }
         }
     }
+}
+
+test "Mistral5 Hix2Mistral5WideWriteGlpArgs ABI and GLP v5 zero-alpha flag policy" {
+    try std.testing.expectEqual(@as(usize, 96), @sizeOf(abi.Hix2Mistral5WideWriteGlpArgs));
+    try std.testing.expectEqual(@as(usize, 88), @offsetOf(abi.Hix2Mistral5WideWriteGlpArgs, "flags"));
+    try std.testing.expectEqual(@as(usize, 92), @offsetOf(abi.Hix2Mistral5WideWriteGlpArgs, "pad"));
+    try std.testing.expectEqual(@as(u32, 0), wideWriteGlpFlagsForMode(.add));
+    try std.testing.expectEqual(@as(u32, 0), wideWriteGlpFlagsForMode(.project));
+    try std.testing.expectEqual(
+        @as(u32, abi.HIX2_M5_WIDE_WRITE_GLP_ALLOW_ZERO_ALPHA),
+        wideWriteGlpFlagsForMode(.set),
+    );
+    try std.testing.expectEqual(
+        @as(u32, abi.HIX2_M5_WIDE_WRITE_GLP_ALLOW_ZERO_ALPHA),
+        wideWriteGlpFlagsForMode(.basis),
+    );
 }

@@ -4766,8 +4766,9 @@ pub const Runner = struct {
                     }
                     if (!seg_replayed) {
                         const global_bi: u32 = pp_stage.layer_start + @as(u32, @intCast(bi));
-                        const steer_moe_ffn = steer_active and (self.steer.?.plan.hook_point == .ffn_out_pre_residual) and self.steer.?.ranks[0].isLayerActive(global_bi);
+                        const steer_moe_ffn = steer_active and self.steer.?.plan.enabled and (self.steer.?.plan.hook_point == .ffn_out_pre_residual) and self.steer.?.ranks[0].isLayerActive(global_bi);
                         if (steer_moe_ffn) {
+                            const glp_ww_flags: u32 = types.wideWriteGlpFlagsForMode(self.steer.?.plan.mode);
                             var steer_sum_vas: [types.MAX_TP_WORLD]u64 = undefined;
                             for (self.ranks, 0..) |*rk, ri| {
                                 steer_sum_vas[ri] = rk.scratch.steer_sum_f32.va;
@@ -4787,6 +4788,8 @@ pub const Runner = struct {
                                     .layer_idx = global_bi,
                                     .alpha_default = self.steer.?.plan.alpha_default,
                                     .max_forget = mc0.wide_residual_max_forget,
+                                    .flags = glp_ww_flags,
+                                    .pad = 0,
                                 };
                                 try self.submitKernel(rk, rk.k.vec_add_f32, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &prep_a);
                             }
@@ -4808,6 +4811,8 @@ pub const Runner = struct {
                                     .layer_idx = global_bi,
                                     .alpha_default = self.steer.?.plan.alpha_default,
                                     .max_forget = mc0.wide_residual_max_forget,
+                                    .flags = glp_ww_flags,
+                                    .pad = 0,
                                 };
                                 try self.submitKernel(rk, rk.k.wide_write_steered, .{ m_tokens, (H + 255) / 256, 1 }, .{ 256, 1, 1 }, &wws);
                                 if (active_graph_ent) |ent| {

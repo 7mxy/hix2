@@ -23,6 +23,7 @@ const engram_mod = @import("engram.zig");
 const mla_kvstream = @import("mla_kvstream.zig");
 const mtp_mod = @import("mtp.zig");
 const ds41_weights = @import("weights.zig");
+const expert_profile_mod = @import("../../sched/expert_profile.zig");
 const ds41_runner = @import("runner.zig");
 const qsa_kvstream = @import("../qwen4/qsa_kvstream.zig");
 
@@ -80,6 +81,8 @@ pub const EngineConfig = struct {
     steer_allow_hook_mismatch: bool = false,
     steer_vram_bytes: usize = 0,
     capture_resid_dir: ?[]const u8 = null,
+    expert_profile: ?[]const u8 = null,
+    expert_profile_save: ?[]const u8 = null,
     host_prefix_cache_max_bytes: usize = 0, // 0 = auto from Linux MemAvailable (capped at 16 GiB)
 };
 
@@ -804,6 +807,8 @@ pub const DeepSeek41Engine = struct {
     total_requests_cancelled: u64 = 0,
     host_prefix_cache: HostPrefixCache = .{},
     prefill_ms_per_tok_ema: f64 = 0.0,
+    expert_profile_rec: ?expert_profile_mod.ExpertProfile = null,
+    expert_profile_save_path: ?[]const u8 = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -873,6 +878,8 @@ pub const DeepSeek41Engine = struct {
             .moe_offload_pct = cfg.moe_offload_pct,
             .host_embed = cfg.host_embed,
             .fitq2_stage_prefill = cfg.fitq2_stage_prefill,
+            .expert_profile = cfg.expert_profile,
+            .expert_profile_save = cfg.expert_profile_save,
         };
         var shared_embed_opt: ?ds41_weights.SharedHostEmbed = null;
         errdefer if (shared_embed_opt) |*she| she.deinit(device);
@@ -1066,6 +1073,15 @@ pub const DeepSeek41Engine = struct {
             rcfg,
         );
         errdefer rn.deinit();
+        var expert_profile_rec: ?expert_profile_mod.ExpertProfile = null;
+        errdefer if (expert_profile_rec) |*ep| ep.deinit();
+        if (cfg.expert_profile_save) |save_path| {
+            if (save_path.len > 0) {
+                const id = try ds41_weights.checkpointIdentity(allocator, io, model_path, &w_ranks[0].mc, w_ranks[0].quant_mode);
+                defer allocator.free(id.checkpoint_fingerprint);
+                expert_profile_rec = try expert_profile_mod.ExpertProfile.initForCheckpoint(allocator, id, @intCast(tp_world));
+            }
+        }
 
         var mtp_rt_opt: ?mtp_mod.MtpRuntime = null;
         errdefer if (mtp_rt_opt) |*mr| mr.deinit();
@@ -1223,6 +1239,12 @@ pub const DeepSeek41Engine = struct {
             eng.rn.ranks[ri].w = &eng.w_ranks[ri];
         }
         rebindMtpTpGroup(&eng.mtp_rt, &eng.rn);
+        if (expert_profile_rec != null) {
+            eng.expert_profile_rec = expert_profile_rec;
+            eng.expert_profile_save_path = cfg.expert_profile_save;
+            expert_profile_rec = null;
+            try eng.rn.attachExpertProfile(&eng.expert_profile_rec.?, eng.expert_profile_save_path.?, eng.w_ranks[0].fitq2_expert_perms);
+        }
         if (cfg.capture_resid_dir) |cdir| {
             try eng.rn.enableResidCapture(io, cdir);
         }
@@ -1283,7 +1305,9 @@ pub const DeepSeek41Engine = struct {
         if (self.verify_logits_host.len > 0) self.allocator.free(self.verify_logits_host);
         self.allocator.free(self.logits_host);
         if (self.mtp_rt) |*mr| mr.deinit();
+        self.rn.flushExpertProfile();
         self.rn.deinit();
+        if (self.expert_profile_rec) |*ep| ep.deinit();
         for (self.w_ranks) |*wr| wr.deinit();
         self.allocator.free(self.w_ranks);
         for (self.disk_paths) |dp| if (dp) |p| self.allocator.free(p);

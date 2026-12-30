@@ -15,6 +15,7 @@ const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
 const prof_mod = @import("../../sched/prof.zig");
+const expert_profile_mod = @import("../../sched/expert_profile.zig");
 const tp_group_mod = @import("../../sched/p2p_tp.zig");
 const model_config = @import("../../loader/model_config.zig");
 const glp = @import("../../loader/glp.zig");
@@ -2037,6 +2038,112 @@ pub const Runner = struct {
     steer: ?DeepSeek41SteerRuntime = null,
     act_prog: ?DeepSeek41ActProgRuntime = null,
     resid_capture: ?ResidCapture = null,
+    expert_profile_sampler: ?ExpertProfileSampler = null,
+
+    pub const ExpertProfileSampler = struct {
+        pub const max_sample_tokens: u32 = 8;
+        pub const decode_stride: u64 = 8;
+        pub const flush_interval_samples: u32 = 64;
+
+        allocator: std.mem.Allocator,
+        profile: *expert_profile_mod.ExpertProfile,
+        save_path: []u8,
+        perms: [][]u32,
+        dev_buf: hal.GpuBuf,
+        host_buf: []u32,
+        num_layers: u32,
+        top_k: u32,
+        layer_stride_elems: usize,
+        step_counter: u64 = 0,
+        samples_since_flush: u32 = 0,
+        pending_valid: bool = false,
+        pending_phase: expert_profile_mod.Phase = .decode,
+        pending_tok_sample: u32 = 0,
+
+        pub fn deinit(self: *ExpertProfileSampler, device: hal.DeviceHAL) void {
+            device.freeMem(self.dev_buf);
+            self.allocator.free(self.host_buf);
+            self.allocator.free(self.save_path);
+        }
+
+        pub fn shouldSample(self: *ExpertProfileSampler, m_tokens: u32, is_batch: bool, is_verify: bool) ?expert_profile_mod.Phase {
+            if (m_tokens >= 64) return .prefill;
+            const n = self.step_counter;
+            self.step_counter +%= 1;
+            if ((n % decode_stride) != 0) return null;
+            if (is_batch) return .mixed;
+            if (is_verify) return .decode;
+            return .decode;
+        }
+    };
+
+    pub fn attachExpertProfile(
+        self: *Runner,
+        profile: *expert_profile_mod.ExpertProfile,
+        save_path: []const u8,
+        perms: [][]u32,
+    ) !void {
+        if (save_path.len == 0 or self.ranks.len == 0) return error.InvalidArgs;
+        const rk0 = &self.ranks[0];
+        const mc = &rk0.w.mc;
+        const nl: u32 = mc.num_hidden_layers;
+        const tk: u32 = mc.num_experts_per_tok;
+        if (nl == 0 or tk == 0) return error.InvalidArgs;
+        const layer_stride_elems: usize = @as(usize, ExpertProfileSampler.max_sample_tokens) * @as(usize, tk);
+        const total_elems: usize = try std.math.mul(usize, nl, layer_stride_elems);
+        const total_bytes: usize = try std.math.mul(usize, total_elems, @sizeOf(u32));
+        const path_dup = try self.allocator.dupe(u8, save_path);
+        errdefer self.allocator.free(path_dup);
+        const host_buf = try self.allocator.alloc(u32, total_elems);
+        errdefer self.allocator.free(host_buf);
+        const dev_buf = try self.device.allocMem(rk0.dev_idx, total_bytes, .device_cached);
+        errdefer self.device.freeMem(dev_buf);
+        if (self.expert_profile_sampler) |*old| old.deinit(self.device);
+        self.expert_profile_sampler = .{
+            .allocator = self.allocator,
+            .profile = profile,
+            .save_path = path_dup,
+            .perms = perms,
+            .dev_buf = dev_buf,
+            .host_buf = host_buf,
+            .num_layers = nl,
+            .top_k = tk,
+            .layer_stride_elems = layer_stride_elems,
+        };
+    }
+
+    fn harvestExpertProfile(self: *Runner) void {
+        const ep = if (self.expert_profile_sampler) |*s| s else return;
+        if (!ep.pending_valid) return;
+        ep.pending_valid = false;
+        const n_pairs: usize = @as(usize, ep.pending_tok_sample) * @as(usize, ep.top_k);
+        if (n_pairs == 0) return;
+        self.device.copyD2H(std.mem.sliceAsBytes(ep.host_buf), ep.dev_buf, 0) catch |err| {
+            std.debug.print("[dsv41-profile] copyD2H failed: {s}\n", .{@errorName(err)});
+            return;
+        };
+        for (0..ep.num_layers) |li| {
+            const base = li * ep.layer_stride_elems;
+            const perm: ?[]const u32 = if (li < ep.perms.len) ep.perms[li] else null;
+            ep.profile.recordSliceMapped(ep.pending_phase, li, ep.host_buf[base .. base + n_pairs], perm, 1);
+        }
+        ep.profile.recordPhaseTokens(ep.pending_phase, ep.pending_tok_sample);
+        ep.samples_since_flush +|= 1;
+        if (ep.samples_since_flush >= ExpertProfileSampler.flush_interval_samples) {
+            self.flushExpertProfile();
+        }
+    }
+
+    pub fn flushExpertProfile(self: *Runner) void {
+        const ep = if (self.expert_profile_sampler) |*s| s else return;
+        if (ep.samples_since_flush == 0) return;
+        ep.profile.saveAtomicMerge(self.io, ep.save_path) catch |err| {
+            std.debug.print("[dsv41-profile] saveAtomicMerge({s}) failed: {s}\n", .{ ep.save_path, @errorName(err) });
+            return;
+        };
+        ep.profile.resetCounts();
+        ep.samples_since_flush = 0;
+    }
 
     pub const ResidCapture = struct {
         allocator: std.mem.Allocator,
@@ -2982,6 +3089,11 @@ pub const Runner = struct {
         if (self.resid_capture) |*rc| {
             rc.deinit(self.device);
             self.resid_capture = null;
+        }
+        if (self.expert_profile_sampler) |*ep| {
+            self.flushExpertProfile();
+            ep.deinit(self.device);
+            self.expert_profile_sampler = null;
         }
         for (&self.engram_async_slots) |*st| st.deinit();
         for (&self.decode_graphs) |*gs| gs.deinit(self.allocator);
@@ -5119,10 +5231,14 @@ pub const Runner = struct {
         switch (lay.experts) {
             .fitq2 => |static_bank| {
                 var bank = overlap_bank orelse if (fitq2_staged) static_bank.staged() else static_bank;
-                if (overlap_bank == null and m_tokens <= 8) {
+                if (overlap_bank == null and m_tokens <= 16 and pairs <= fitq2_experts.DecodeStage.max_pairs) {
                     if (rk.fitq2_decode_stage) |stage| {
-                        if (rk.w.fitq2_pager.?.idlePrefillBank()) |loan| {
+                        const pager = rk.w.fitq2_pager.?;
+                        if (pager.idlePrefillBank()) |loan| {
                             bank = try stage.submit(self.device, rk.q, bank, loan, rids_va, pairs);
+                            if (stage.wouldClobberLoanCache(pairs, loan.slots, bank.loan_cache_layer)) {
+                                pager.invalidatePrefillBankLoanCache();
+                            }
                         }
                     }
                 }
@@ -7256,6 +7372,17 @@ pub const Runner = struct {
         }
         var engram_wkv_prelaunched_li: ?usize = null;
         const layer_count = mc.num_hidden_layers;
+        var ep_sample_toks: u32 = 0;
+        if (parity_graph == null and span_mode == .full) {
+            if (self.expert_profile_sampler) |*ep| {
+                if (ep.shouldSample(m_tokens, batch_slots_opt != null, save_verify_comp)) |phase| {
+                    ep_sample_toks = @min(m_tokens, ExpertProfileSampler.max_sample_tokens);
+                    ep.pending_valid = true;
+                    ep.pending_phase = phase;
+                    ep.pending_tok_sample = ep_sample_toks;
+                }
+            }
+        }
         if (manage_cold_stage and fitq2_stage) {
             for (self.ranks) |*rk| try rk.w.fitq2_pager.?.beginPrefillColdStage(0);
         }
@@ -8681,18 +8808,23 @@ pub const Runner = struct {
                     }
                     if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 6, &t_ph, use_gpu_ts, &ts_len);
 
-                    if (!fitq2_stage and parity_graph == null and m_tokens >= 2 and m_tokens <= 8 and
+                    if (!fitq2_stage and parity_graph == null and m_tokens >= 2 and m_tokens <= 16 and
                         pairs <= fitq2_experts.DecodeStage.max_pairs and lay.experts == .fitq2)
                     {
                         const bank = lay.experts.fitq2;
                         if (rk.fitq2_stage_overlap) |overlap| {
                             if (bank.cold_pages_va != 0) {
-                                if (rk.w.fitq2_pager.?.idlePrefillBank()) |loan| {
+                                const pager = rk.w.fitq2_pager.?;
+                                if (pager.idlePrefillBank()) |loan| {
                                     const routes_va = if (bank.ep_world > 1)
                                         try self.filterExpertParallelRoutes(rk, pairs, ne, bank.ep_rank, bank.ep_world)
                                     else
                                         rk.eids_va;
-                                    staged_banks[ri] = try overlap.begin(self.device, rk.q, li, rk.fitq2_decode_stage.?, bank, loan, routes_va, pairs);
+                                    const stage = rk.fitq2_decode_stage.?;
+                                    staged_banks[ri] = try overlap.begin(self.device, rk.q, li, stage, bank, loan, routes_va, pairs);
+                                    if (stage.wouldClobberLoanCache(pairs, loan.slots, bank.loan_cache_layer)) {
+                                        pager.invalidatePrefillBankLoanCache();
+                                    }
                                 }
                             }
                         }
@@ -9005,6 +9137,15 @@ pub const Runner = struct {
 
             // 7. Routed MoE
             if (do_prof) try profTick.tick(self, &p_acc, 7, &t_ph, use_gpu_ts, &ts_len);
+            if (ep_sample_toks > 0) {
+                if (self.expert_profile_sampler) |*ep| {
+                    // Copy raw router IDs before offloaded HI2/MXFP wave staging overwrites rk0.eids_s.
+                    const rk0_ep = &self.ranks[0];
+                    const n_bytes: usize = @as(usize, ep_sample_toks) * @as(usize, ep.top_k) * @sizeOf(u32);
+                    const dst_va = ep.dev_buf.va + @as(u64, li) * ep.layer_stride_elems * @sizeOf(u32);
+                    try self.device.submitCopyAsync(rk0_ep.q, dst_va, rk0_ep.eids_va, n_bytes, null);
+                }
+            }
             const lay0 = &self.ranks[0].w.layers[li];
             const need_wave_host: bool = switch (lay0.experts) {
                 .hi2v6 => |eb| eb.offloaded,
@@ -10444,7 +10585,7 @@ pub const Runner = struct {
     }
 
     fn isMegaEnabled(self: *const Runner, kv: *const KvState) bool {
-        if (self.is_metal or kv.kv_ring_active or self.act_prog != null or self.resid_capture != null) return false;
+        if (self.is_metal or kv.kv_ring_active or self.act_prog != null or self.resid_capture != null or self.expert_profile_sampler != null) return false;
         if (self.steer) |*st| {
             if (st.plan.enabled) return false;
         }
@@ -10744,7 +10885,7 @@ pub const Runner = struct {
         const rk0 = &self.ranks[0];
         // FITQ2 dense and staged decode loans run eager until graph replay refreshes their dynamic state.
         const do_cap_resid = capture_resid and (self.resid_capture != null);
-        const allow_graph = !do_cap_resid and (self.spotlight == null) and !self.prof_phases and !rk0.w.has_offloaded_moe and
+        const allow_graph = !do_cap_resid and (self.spotlight == null) and !self.prof_phases and self.expert_profile_sampler == null and !rk0.w.has_offloaded_moe and
             (rk0.w.expert_pager == null) and (!self.is_metal or self.ranks.len == 1) and
             rk0.dense_fitq2 == null and rk0.fitq2_decode_stage == null;
         const graph_taps = (self.dspark_taps_va != 0);
@@ -10865,7 +11006,7 @@ pub const Runner = struct {
             }
         } else {
             self.last_step_path = .eager;
-            if (self.spotlight == null and self.rcfg.enforce_zero_eager_decode and !self.is_metal and tokens.len == 1 and start_pos >= 2) {
+            if (self.spotlight == null and self.expert_profile_sampler == null and self.rcfg.enforce_zero_eager_decode and !self.is_metal and tokens.len == 1 and start_pos >= 2) {
                 return error.EagerDecodeForbidden;
             }
             const fitq2_stage = tokens.len >= 256 and if (rk0.w.fitq2_pager) |pager| pager.canUsePrefillDualStage() else false;
@@ -10901,6 +11042,7 @@ pub const Runner = struct {
             if (fitq2_stage) {
                 for (self.ranks) |*rk| try rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q);
             }
+            self.harvestExpertProfile();
             if (do_cap_resid) {
                 try self.flushResidCapture(self.io, start_pos + @as(u32, @intCast(tokens.len)));
             }
@@ -11061,6 +11203,16 @@ pub const Runner = struct {
         if (fitq2_stage) {
             for (self.ranks) |*rk| try rk.w.fitq2_pager.?.beginPrefillColdStage(0);
         }
+        var ep_span_sample_toks: u32 = 0;
+        if (self.expert_profile_sampler) |*ep| {
+            const sub0_len: u32 = @intCast(@min(tokens.len, sub_max));
+            if (ep.shouldSample(sub0_len, false, false)) |phase| {
+                ep_span_sample_toks = @min(sub0_len, ExpertProfileSampler.max_sample_tokens);
+                ep.pending_valid = true;
+                ep.pending_phase = phase;
+                ep.pending_tok_sample = ep_span_sample_toks;
+            }
+        }
 
         const ktrace_span = self.prof_session != null;
         var ktrace_layer_open = false;
@@ -11152,6 +11304,14 @@ pub const Runner = struct {
                     false,
                     is_final_sub,
                 );
+                if (si == 0 and ep_span_sample_toks > 0) {
+                    if (self.expert_profile_sampler) |*ep| {
+                        const rk0_ep = &self.ranks[0];
+                        const n_bytes: usize = @as(usize, ep_span_sample_toks) * @as(usize, ep.top_k) * @sizeOf(u32);
+                        const dst_va = ep.dev_buf.va + @as(u64, li) * ep.layer_stride_elems * @sizeOf(u32);
+                        try self.device.submitCopyAsync(rk0_ep.q, dst_va, rk0_ep.eids_va, n_bytes, null);
+                    }
+                }
             }
             try spanMark(self, do_span_prof, 2, &span_ts_len);
 
@@ -11187,6 +11347,7 @@ pub const Runner = struct {
         if (fitq2_stage) {
             for (self.ranks) |*rk| try rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q);
         }
+        self.harvestExpertProfile();
 
         var next_tok: u32 = 0;
         try rk0.scratch_arena.copyOut(self.device, std.mem.asBytes(&next_tok), .{
@@ -11319,6 +11480,7 @@ pub const Runner = struct {
             self.prof_session.?.endKernelTraceStep(rk0.dev_idx, true);
             ktrace_harvested = true;
         }
+        self.harvestExpertProfile();
         const t_copy_b0 = if (do_prof_b) std.Io.Timestamp.now(self.io, .awake) else undefined;
         try rk0.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(out_greedy), .{
             .va = rk0.next_tok_s.va,
@@ -11361,7 +11523,7 @@ pub const Runner = struct {
             if (lr.len != tokens.len * rk0.w.mc.vocab_size) return error.LengthMismatch;
         }
         self.cancelPrefetchEngram();
-        const use_graph = (!self.prof_phases and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and rk0.dense_fitq2 == null and rk0.fitq2_decode_stage == null and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap);
+        const use_graph = (!self.prof_phases and self.expert_profile_sampler == null and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and rk0.dense_fitq2 == null and rk0.fitq2_decode_stage == null and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap);
         const can_async_engram_v = (use_graph and self.ranks.len == 1 and !self.rcfg.allow_no_engram and rk0.w.engram != null);
         var has_async = false;
         var async_ptr: ?*AsyncEngramState = null;
@@ -11372,7 +11534,7 @@ pub const Runner = struct {
         } else {
             try self.prepareEngram(tokens, start_pos, ngram_opt, null);
         }
-        if (self.rcfg.enforce_zero_eager_decode and !self.is_metal and !use_graph and
+        if (self.rcfg.enforce_zero_eager_decode and self.expert_profile_sampler == null and !self.is_metal and !use_graph and
             start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap and
             !(self.isMegaEnabled(kv) and tokens.len <= 8))
         {
@@ -11487,7 +11649,7 @@ pub const Runner = struct {
                 ktrace_vg_done = true;
             }
         } else {
-            if (self.rcfg.enforce_zero_eager_decode and !self.is_metal and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap) {
+            if (self.rcfg.enforce_zero_eager_decode and self.expert_profile_sampler == null and !self.is_metal and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap) {
                 return error.EagerDecodeForbidden;
             }
             const ktrace_ve = self.prof_session != null;
@@ -11504,6 +11666,7 @@ pub const Runner = struct {
                 self.prof_session.?.endKernelTraceStep(rk0.dev_idx, true);
                 ktrace_ve_done = true;
             }
+            self.harvestExpertProfile();
         }
         try rk0.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(out_argmax), .{
             .va = rk0.next_tok_s.va,
@@ -12043,6 +12206,7 @@ test "deepseek41 buildMegaRankConfig wires per-rank dspark_taps_va and LAY_DSPAR
     self_rn.steer = null;
     self_rn.act_prog = null;
     self_rn.resid_capture = null;
+    self_rn.expert_profile_sampler = null;
     self_rn.rank_dspark_taps_va = @splat(0);
     self_rn.rank_dspark_taps_va[0] = 0xAAAA0000;
     self_rn.rank_dspark_taps_va[7] = 0x77770000;
@@ -12225,6 +12389,7 @@ test "deepseek41 kv_ring_active resolve slots and enforce_zero_eager_decode guar
     rn.steer = null;
     rn.act_prog = null;
     rn.resid_capture = null;
+    rn.expert_profile_sampler = null;
     rn.mega_mode = .off;
     rn.verify_logits_cap = 8;
     rn.dspark_taps_va = 0;
@@ -12421,6 +12586,7 @@ test "deepseek41 isMegaEnabled keeps megakernel opt-in (.auto => false) and resp
     rn.steer = null;
     rn.act_prog = null;
     rn.resid_capture = null;
+    rn.expert_profile_sampler = null;
 
     // Auto stays off on RDNA2 and non-RDNA2; explicit .on enables only when eligible.
     try std.testing.expect(!rn.isMegaEnabled(&kv));
@@ -12923,6 +13089,7 @@ test "deepseek41 forwardBatchStep rejects multi-slot eager decode under enforce_
     rn.steer = null;
     rn.act_prog = null;
     rn.resid_capture = null;
+    rn.expert_profile_sampler = null;
     var kv0: KvState = undefined;
     var kv1: KvState = undefined;
     const refs = [_]BatchSlotRef{
@@ -12998,6 +13165,7 @@ test "deepseek41 GLP hook suppression, megakernel guard, and all 4 hook dispatch
     rn.steer = null;
     rn.act_prog = null;
     rn.resid_capture = null;
+    rn.expert_profile_sampler = null;
     try std.testing.expect(rn.isMegaEnabled(&kv));
     var mega_st: DeepSeek41SteerRuntime = undefined;
     mega_st.plan.enabled = false;

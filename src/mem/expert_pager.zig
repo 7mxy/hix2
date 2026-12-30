@@ -3753,8 +3753,12 @@ pub const MoeExpertPager = struct {
     }
 
     pub fn beginPrefillColdStage(self: *MoeExpertPager, layer_idx: usize) !void {
-        self.prefill_bank_generation += 1;
+        self.prefill_bank_generation +%= 1;
         return self.core.beginPrefillColdStage(layer_idx);
+    }
+
+    pub fn invalidatePrefillBankLoanCache(self: *MoeExpertPager) void {
+        self.prefill_bank_generation +%= 1;
     }
 
     pub fn waitPrefillColdStage(self: *MoeExpertPager, layer_idx: usize, q_compute: hal.QueueHandle) !void {

@@ -148,6 +148,7 @@ pub const CliConfig = struct {
     kv_o1_mode: kv_o1.KvO1Mode = .off,
     kv_o1_budget_tokens: u32 = 4096,
     host_embed_opt: ?bool = null,
+    host_vision_opt: ?bool = null,
     spill_dir: ?[]const u8 = null,
     moe_ssd_cache: ?[]const u8 = null,
     nvme_offload_dir: ?[]const u8 = null,
@@ -177,6 +178,9 @@ pub const CliConfig = struct {
     steer_layers: ?[]const u8 = null,
     steer_allow_hook_mismatch: bool = false,
     capture_resid_dir: ?[]const u8 = null,
+    // Persistent per-checkpoint MoE expert-activation profile (`hix2-expert-profile/1`)
+    expert_profile: ?[]const u8 = null,
+    expert_profile_save: ?[]const u8 = null,
     // Test-time MoE Top-k Scaling + Token-Alpha Norm Rescaling (Ebing & Glavas, arXiv:2612.13386)
     moe_topk: ?u32 = null,
     moe_token_alpha: model_config.MoeTokenAlphaMode = .auto,
@@ -427,12 +431,13 @@ fn isKnownOption(s: []const u8) bool {
         "--gate-tier",                 "--bootstrap",              "--min-tokens",
         "--steer-file",                "--steer-alpha",            "--steer-layers",
         "--steer-allow-hook-mismatch", "--capture-resid-dir",      "--host-embed",
-        "--no-host-embed",             "--moe-topk",               "--moe-token-alpha",
-        "--moe-adaptive-skip",         "--url",                    "--spotlight-url",
-        "--write",                     "--force",                  "--prompt",
-        "--duration",                  "--steps",                  "--guidance",
-        "--seed",                      "--scheduler",              "--format",
-        "--codec",                     "--encode-backend",
+        "--no-host-embed",             "--host-vision",            "--no-host-vision",
+        "--expert-profile",            "--expert-profile-save",    "--moe-topk",
+        "--moe-token-alpha",           "--moe-adaptive-skip",      "--url",
+        "--spotlight-url",             "--write",                  "--force",
+        "--prompt",                    "--duration",               "--steps",
+        "--guidance",                  "--seed",                   "--scheduler",
+        "--format",                    "--codec",                  "--encode-backend",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -770,6 +775,12 @@ fn parseCommonOption(c: *CliConfig, arg: []const u8, arg_it: anytype, cli_model_
     } else if (std.mem.eql(u8, sp.flag, "--no-host-embed")) {
         if (sp.eq_val != null) return error.InvalidArgs;
         c.host_embed_opt = false;
+    } else if (std.mem.eql(u8, sp.flag, "--host-vision")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
+        c.host_vision_opt = true;
+    } else if (std.mem.eql(u8, sp.flag, "--no-host-vision")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
+        c.host_vision_opt = false;
     } else {
         return false;
     }
@@ -927,6 +938,20 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
             return error.InvalidArgs;
         }
         c.capture_resid_dir = raw_cd;
+    } else if (std.mem.eql(u8, sp.flag, "--expert-profile")) {
+        const raw_ep = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        if (raw_ep.len == 0) {
+            try out.print("Error: --expert-profile requires a non-empty JSON path\n", .{});
+            return error.InvalidArgs;
+        }
+        c.expert_profile = raw_ep;
+    } else if (std.mem.eql(u8, sp.flag, "--expert-profile-save")) {
+        const raw_eps = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        if (raw_eps.len == 0) {
+            try out.print("Error: --expert-profile-save requires a non-empty JSON path\n", .{});
+            return error.InvalidArgs;
+        }
+        c.expert_profile_save = raw_eps;
     } else if (std.mem.eql(u8, sp.flag, "--steer-alpha")) {
         const raw_sa = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         const parsed_f = std.fmt.parseFloat(f32, raw_sa) catch {
@@ -1571,7 +1596,8 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --allow-no-engram                 Allow DeepSeek-V4.1 body-only execution when config sets engram_layer_ids
             \\  --mtp-model <dir|file>            Override/companion MTP weights (safetensors file or dir)
             \\  --dflash2-model <dir|file>        Companion DFlash2 draft model (safetensors file or dir)
-            \\  --host-embed / --no-host-embed    Keep embeddings in host RAM vs VRAM (Muse-Glimmer / Qwen4 / Inkling-2)
+            \\  --host-embed / --no-host-embed    Keep embeddings in host RAM vs VRAM (auto: VRAM if resident, RAM if offloaded on DeepSeek-V4.1)
+            \\  --host-vision / --no-host-vision  Log resolved vision placement policy (DeepSeek-V4.1 only; vision loader wiring pending)
             \\  --solospec-adapter <dir>          NVIDIA SoloSpec LoRA adapter bundle dir (NVlabs/SoloSpec)
             \\  --solospec-lossy-topk <u32>       Cap active MoE experts during SoloSpec Pass 1 draft (0 = full top_k; Pass 2 always exact)
             \\  --solospec-litetree <auto|on|off> Enable LiteTree head re-scoring & tree verification (default: auto)
@@ -1582,6 +1608,8 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\Activation Steering (GLP v1-v5 & ASP by Matt Suiche @msuiche — github.com/msuiche/weightless / weightle.ss):
             \\  --steer-file <path.gguf>          Load GLP v1-v5 & ASP GGUF steering directions (auto-disables megakernel)
             \\  --capture-resid-dir <dir>         Dump per-layer last-prompt-token [hc, H] f32 residuals (DeepSeek-V4.1)
+            \\  --expert-profile <path.json>      Load per-checkpoint MoE expert profile (hix2-expert-profile/1 or legacy [[u32]])
+            \\  --expert-profile-save <path.json> Atomically record & merge live MoE routing counts (per checkpoint)
             \\  --steer-alpha <f32>               Override GLP alpha_default (0.0 = no-op for proj/add, midpoint for set/basis; default: file metadata or 1.0)
             \\  --steer-layers <spec>             Filter active layers (e.g. 12-24 or 10,12,14)
             \\  --steer-allow-hook-mismatch       Opt-in to override glp.hook_point / direction.0 checks
@@ -2754,22 +2782,32 @@ test "applyArgs and applyEnv parse --moe-topk and --moe-token-alpha with CLI ove
         var it = SliceArgIter{ .items = &argv };
         try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
     }
-    // --wmma <auto|on|off|1|0> / --no-wmma and --host-embed / --no-host-embed work across serve, test, and bench
+    // --wmma <auto|on|off|1|0> / --no-wmma, --host-embed/--no-host-embed, and --host-vision/--no-host-vision work across serve, test, and bench
     {
         var c = CliConfig{};
-        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--wmma", "on", "--host-embed" };
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--wmma", "on", "--host-embed", "--host-vision" };
         var it = SliceArgIter{ .items = &argv };
         try applyArgs(&c, &it, &disc.writer);
         try std.testing.expectEqual(util_mod.common.WmmaMode.on, c.wmma_mode);
         try std.testing.expectEqual(@as(?bool, true), c.host_embed_opt);
+        try std.testing.expectEqual(@as(?bool, true), c.host_vision_opt);
     }
     {
         var c = CliConfig{};
-        const argv = [_][]const u8{ "test", "glimmer", "--wmma=0", "--no-host-embed", "--gpus", "0" };
+        const argv = [_][]const u8{ "test", "glimmer", "--wmma=0", "--no-host-embed", "--no-host-vision", "--gpus", "0" };
         var it = SliceArgIter{ .items = &argv };
         try applyArgs(&c, &it, &disc.writer);
         try std.testing.expectEqual(util_mod.common.WmmaMode.off, c.wmma_mode);
         try std.testing.expectEqual(@as(?bool, false), c.host_embed_opt);
+        try std.testing.expectEqual(@as(?bool, false), c.host_vision_opt);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/ds41" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(@as(?bool, null), c.host_embed_opt);
+        try std.testing.expectEqual(@as(?bool, null), c.host_vision_opt);
     }
     {
         var c = CliConfig{};

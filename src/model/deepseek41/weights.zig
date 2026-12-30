@@ -20,6 +20,7 @@ const hi2_v6 = @import("../../loader/hi2_v6.zig");
 const hi2_blob = @import("../../loader/hi2_blob.zig");
 const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const model_config = @import("../../loader/model_config.zig");
+const expert_profile_mod = @import("../../sched/expert_profile.zig");
 const spec = @import("../../spec/spec.zig");
 const tokenizer_mod = @import("../../loader/tokenizer.zig");
 const ds41_cfg = @import("config.zig");
@@ -166,6 +167,8 @@ pub const LoadOptions = struct {
     shared_embed_va: u64 = 0,
     shared_embed_is_bf16: bool = false,
     fitq2_stage_prefill: bool = false,
+    expert_profile: ?[]const u8 = null,
+    expert_profile_save: ?[]const u8 = null,
 };
 
 fn bf16BytesFitFp16(bytes: []const u8) bool {
@@ -1161,6 +1164,7 @@ pub const DeepSeek41Weights = struct {
     engram: ?engram_mod.EngramRuntimeData = null,
     fitq2_pager: ?*expert_pager.MoeExpertPager = null,
     fitq2_copy_queue: ?hal.QueueHandle = null,
+    fitq2_expert_perms: [][]u32 = &.{},
     mtp: ?mtp_mod.MtpWeights = null,
     expert_pager: ?*expert_pager.Ds41MoePager = null,
     total_vram_bytes: u64,
@@ -1179,6 +1183,10 @@ pub const DeepSeek41Weights = struct {
         if (self.fitq2_pager) |pager| {
             pager.deinit();
             self.allocator.destroy(pager);
+        }
+        if (self.fitq2_expert_perms.len > 0) {
+            for (self.fitq2_expert_perms) |p| self.allocator.free(p);
+            self.allocator.free(self.fitq2_expert_perms);
         }
         if (self.fitq2_copy_queue) |queue| self.device.destroyQueue(queue);
         for (self.layers) |*lay| {
@@ -2429,6 +2437,139 @@ fn parseFitq2StatsHeatOrder(
     return .{ .allocator = allocator, .owned_rows = rows, .owned_flat = flat };
 }
 
+const Fitq2LptPerms = struct {
+    allocator: std.mem.Allocator,
+    perms: [][]u32,
+    source_tag: []const u8 = "fitq_stats.json",
+
+    fn deinit(self: Fitq2LptPerms) void {
+        for (self.perms) |p| self.allocator.free(p);
+        self.allocator.free(self.perms);
+    }
+};
+
+fn buildPermsFromCounts(
+    allocator: std.mem.Allocator,
+    counts: []const u64,
+    num_layers: usize,
+    n_routed_experts: usize,
+    tp_world: u32,
+    source_tag: []const u8,
+) !Fitq2LptPerms {
+    const perms = try allocator.alloc([]u32, num_layers);
+    var built: usize = 0;
+    errdefer {
+        for (perms[0..built]) |p| allocator.free(p);
+        allocator.free(perms);
+    }
+    for (0..num_layers) |li| {
+        const layer_counts = counts[li * n_routed_experts ..][0..n_routed_experts];
+        perms[li] = try fitq2_experts.buildLptEpPerm(allocator, layer_counts, tp_world, @intCast(li));
+        built += 1;
+    }
+    return .{ .allocator = allocator, .perms = perms, .source_tag = source_tag };
+}
+
+fn buildPermsFromOrder(
+    allocator: std.mem.Allocator,
+    order: []const []const u32,
+    num_layers: usize,
+    n_routed_experts: usize,
+    tp_world: u32,
+    source_tag: []const u8,
+) !Fitq2LptPerms {
+    if (order.len != num_layers) return error.InvalidFitq2ExpertOrder;
+    const counts = try allocator.alloc(u64, num_layers * n_routed_experts);
+    defer allocator.free(counts);
+    const seen = try allocator.alloc(bool, n_routed_experts);
+    defer allocator.free(seen);
+    for (0..num_layers) |li| {
+        if (order[li].len != n_routed_experts) return error.InvalidFitq2ExpertOrder;
+        @memset(seen, false);
+        const dst = counts[li * n_routed_experts ..][0..n_routed_experts];
+        for (order[li], 0..) |eid, rank_pos| {
+            if (eid >= n_routed_experts or seen[eid]) return error.InvalidFitq2ExpertOrder;
+            seen[eid] = true;
+            dst[eid] = n_routed_experts - rank_pos;
+        }
+    }
+    return buildPermsFromCounts(allocator, counts, num_layers, n_routed_experts, tp_world, source_tag);
+}
+
+test "buildPermsFromOrder rejects duplicate, out-of-range, and short order rows" {
+    const t = std.testing;
+    const dup_rows = [_][]const u32{&.{ 0, 1, 1, 3 }};
+    try t.expectError(error.InvalidFitq2ExpertOrder, buildPermsFromOrder(t.allocator, &dup_rows, 1, 4, 2, "dup"));
+    const oob_rows = [_][]const u32{&.{ 0, 1, 2, 4 }};
+    try t.expectError(error.InvalidFitq2ExpertOrder, buildPermsFromOrder(t.allocator, &oob_rows, 1, 4, 2, "oob"));
+    const short_rows = [_][]const u32{&.{ 0, 1, 2 }};
+    try t.expectError(error.InvalidFitq2ExpertOrder, buildPermsFromOrder(t.allocator, &short_rows, 1, 4, 2, "short"));
+    const valid_rows = [_][]const u32{&.{ 3, 1, 2, 0 }};
+    const perms = try buildPermsFromOrder(t.allocator, &valid_rows, 1, 4, 2, "ok");
+    defer perms.deinit();
+    try t.expectEqual(@as(usize, 4), perms.perms[0].len);
+}
+
+pub fn checkpointIdentity(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    model_path: []const u8,
+    mc: *const model_config.ModelConfig,
+    qmode: QuantMode,
+) !expert_profile_mod.CheckpointIdentity {
+    const fp = try expert_profile_mod.computeCheckpointFingerprint(allocator, io, model_path);
+    const trimmed = std.mem.trimEnd(u8, model_path, "/\\");
+    const base = std.fs.path.basename(trimmed);
+    return .{
+        .model_id = if (base.len > 0) base else "deepseek41",
+        .checkpoint_fingerprint = fp,
+        .arch = "deepseek41",
+        .quant_format = @tagName(qmode),
+        .num_layers = mc.num_hidden_layers,
+        .n_routed_experts = mc.n_routed_experts,
+    };
+}
+
+fn loadFitq2LptPerms(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    model_path: []const u8,
+    mc: *const model_config.ModelConfig,
+    tp_world: u32,
+    expert_profile_path: ?[]const u8,
+    expert_profile_save_path: ?[]const u8,
+) !?Fitq2LptPerms {
+    const num_layers = mc.num_hidden_layers;
+    const n_routed_experts = mc.n_routed_experts;
+    if (tp_world <= 1 or n_routed_experts == 0 or (n_routed_experts % tp_world) != 0) return null;
+
+    if (expert_profile_path) |ep_path| {
+        const id = try checkpointIdentity(allocator, io, model_path, mc, .fitq2);
+        defer allocator.free(id.checkpoint_fingerprint);
+        if (try expert_profile_mod.ExpertProfile.loadWithBootstrapForCheckpoint(allocator, io, ep_path, expert_profile_save_path, id)) |prof_val| {
+            var prof = prof_val;
+            defer prof.deinit();
+            if (prof.has_counts) {
+                const counts = try prof.combinedCountsAlloc(allocator);
+                defer allocator.free(counts);
+                return try buildPermsFromCounts(allocator, counts, num_layers, n_routed_experts, tp_world, "expert-profile");
+            }
+            return try buildPermsFromOrder(allocator, prof.order(), num_layers, n_routed_experts, tp_world, "expert-profile-legacy");
+        }
+        // Missing file with load_path == save_path bootstraps cleanly from fitq_stats.json.
+    } else if (util.env.getSlice("HIX2_DS41_FITQ2_EXPERT_ORDER") != null) {
+        return null;
+    }
+
+    const stats_path = try std.fmt.allocPrint(allocator, "{s}/fitq_stats.json", .{model_path});
+    defer allocator.free(stats_path);
+    const json = std.Io.Dir.cwd().readFileAlloc(io, stats_path, allocator, .limited(32 * 1024 * 1024)) catch return null;
+    defer allocator.free(json);
+    const counts = (try fitq2_experts.parseFitq2StatsCounts(allocator, json, num_layers, n_routed_experts)) orelse return null;
+    defer allocator.free(counts);
+    return try buildPermsFromCounts(allocator, counts, num_layers, n_routed_experts, tp_world, "fitq_stats.json");
+}
+
 fn loadFitq2HeatOrder(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2460,6 +2601,20 @@ pub fn measureModelFootprintIo(
     tp_rank: u32,
     allow_no_engram: bool,
 ) !ModelFootprint {
+    return measureModelFootprintIoEx(allocator, io, model_path, mc_in, tp_world, tp_rank, allow_no_engram, null, null);
+}
+
+pub fn measureModelFootprintIoEx(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    model_path: []const u8,
+    mc_in: model_config.ModelConfig,
+    tp_world: u32,
+    tp_rank: u32,
+    allow_no_engram: bool,
+    expert_profile_path: ?[]const u8,
+    expert_profile_save_path: ?[]const u8,
+) !ModelFootprint {
     const qmode = try QuantMode.fromModelConfig(&mc_in);
     if (qmode != .fitq2) return measureModelFootprintEx(allocator, model_path, mc_in, tp_world, tp_rank, allow_no_engram);
 
@@ -2474,7 +2629,8 @@ pub fn measureModelFootprintIo(
     defer fitq2_load_src = prev;
 
     const mc = try resolveEffectiveModelConfig(src, mc_in);
-    const plan = try planTpShardingEx(&mc, tp_world, tp_rank, sharedShardModeFromEnv(util.env.getDsv41SharedShardMode()));
+    const shard_mode = sharedShardModeFromEnv(util.env.getDsv41SharedShardMode());
+    const plan = try planTpShardingEx(&mc, tp_world, tp_rank, shard_mode);
     const embed_b: usize = @as(usize, mc.vocab_size) * mc.hidden_size * 2;
     const head_b: usize = @as(usize, plan.head_vocab_local) * mc.hidden_size * 2;
     const norm_b: usize = if (plan.head_vocab_local > 0) ((try getTensorMeta(src, "norm.weight")) orelse return error.MissingTensor).byte_len else 0;
@@ -2493,10 +2649,21 @@ pub fn measureModelFootprintIo(
     else
         null;
     defer if (heat_order) |order| order.deinit();
+    const lpt_perms = if (plan.moe_is_ep and tp_world > 1)
+        try loadFitq2LptPerms(allocator, io, model_path, &mc, tp_world, expert_profile_path, expert_profile_save_path)
+    else
+        null;
+    defer if (lpt_perms) |lp| lp.deinit();
     const has_engram_cfg = !allow_no_engram and (mc.engram_layer_mask != 0 or mc.engram_layer_ids_len > 0);
     const hc = @max(mc.hc_count, 4);
     var dense_b: usize = 0;
     var exp_b: usize = 0;
+    const peer_compact_all: []usize = if (compact_enabled and lpt_perms != null and plan.moe_is_ep and tp_world > 1 and plan.n_experts_local > 0)
+        try allocator.alloc(usize, @as(usize, tp_world) * plan.n_experts_local)
+    else
+        &.{};
+    defer if (peer_compact_all.len > 0) allocator.free(peer_compact_all);
+    if (peer_compact_all.len > 0) @memset(peer_compact_all, 0);
     for (0..mc.num_hidden_layers) |li| {
         const l: u32 = @intCast(li);
         dense_b += try measureLayerDenseBytes(src, &mc, qmode, plan, l);
@@ -2508,19 +2675,54 @@ pub fn measureModelFootprintIo(
             dense_b += (try fitq2_dense.matBytes(&fsrc, wkv_pfx, .{ .row_count = if (tp_world > 1) rows else 0 })) +
                 @as(usize, hc) * mc.hidden_size * @sizeOf(f32) + 6 * 256;
         }
-        var lp = try fitq2_experts.LayerPlan.resolve(allocator, fsrc, &mc, plan, l);
+        var lp = try fitq2_experts.LayerPlan.resolveWithPerm(allocator, fsrc, &mc, plan, l, if (lpt_perms) |perms| perms.perms[li] else null);
         defer lp.deinit();
         if (compact_enabled) {
-            if (heat_order) |order| try lp.stageByHeat(order.layers()[li]);
+            if (lpt_perms == null) {
+                if (heat_order) |order| try lp.stageByHeat(order.layers()[li]);
+            }
             if (lp.experts.len != compact_totals.len) return error.InvalidFitq2ExpertPlacement;
-            for (lp.experts, compact_totals) |expert, *total| {
-                total.* = try std.math.add(usize, total.*, try expert_pager.computeFitqExpertSlabBytes(expert.layout()));
+            for (lp.experts, compact_totals, 0..) |expert, *total, ei| {
+                const slab = try expert_pager.computeFitqExpertSlabBytes(expert.layout());
+                total.* = try std.math.add(usize, total.*, slab);
+                if (peer_compact_all.len > 0) {
+                    const idx = @as(usize, tp_rank) * plan.n_experts_local + ei;
+                    peer_compact_all[idx] = try std.math.add(usize, peer_compact_all[idx], slab);
+                }
             }
         }
-        const page = try lp.pageBytes();
+        var max_page: usize = try lp.pageBytes();
+        if (lpt_perms) |perms| {
+            if (plan.moe_is_ep and tp_world > 1) {
+                for (0..tp_world) |pr| {
+                    if (pr == tp_rank) continue;
+                    const peer_plan = try planTpShardingEx(&mc, tp_world, @intCast(pr), shard_mode);
+                    var peer_lp = try fitq2_experts.LayerPlan.resolveWithPerm(allocator, fsrc, &mc, peer_plan, l, perms.perms[li]);
+                    defer peer_lp.deinit();
+                    if (peer_compact_all.len > 0) {
+                        if (peer_lp.experts.len != plan.n_experts_local) return error.InvalidFitq2ExpertPlacement;
+                        for (peer_lp.experts, 0..) |expert, ei| {
+                            const slab = try expert_pager.computeFitqExpertSlabBytes(expert.layout());
+                            const idx = pr * plan.n_experts_local + ei;
+                            peer_compact_all[idx] = try std.math.add(usize, peer_compact_all[idx], slab);
+                        }
+                    }
+                    max_page = @max(max_page, try peer_lp.pageBytes());
+                }
+            }
+        }
+        const page = max_page;
         layer_geoms[li] = .{ .slot_stride_bytes = page, .total_expert_bytes = page * plan.n_experts_local };
         dense_b += lp.bankBytes();
         exp_b += page * plan.n_experts_local + 256 * 1024;
+    }
+    if (peer_compact_all.len > 0) {
+        // Bound every prefix slot conservatively by the worst-case EP rank so no peer rank OOMs.
+        for (0..tp_world) |pr| {
+            for (compact_totals, 0..) |*total, ei| {
+                total.* = @max(total.*, peer_compact_all[pr * plan.n_experts_local + ei]);
+            }
+        }
     }
     return .{
         .mc = mc,
@@ -2985,10 +3187,31 @@ pub fn loadFromPathEx(
         allocator.destroy(pager);
     };
     var fitq2_expert_vram: usize = 0;
+    var fitq2_lpt_perms: ?Fitq2LptPerms = null;
+    defer if (fitq2_lpt_perms) |lp| lp.deinit();
+    var trellismx_perms: ?[][]u32 = null;
+    defer if (trellismx_perms) |tp_perms| {
+        for (tp_perms) |p| {
+            if (p.len > 0) allocator.free(p);
+        }
+        allocator.free(tp_perms);
+    };
+    if (qmode == .trellismx and plan.moe_is_ep and tp_world > 1 and src == .dir and tp_rank == 0) {
+        const tp_perms = try allocator.alloc([]u32, mc.num_hidden_layers);
+        @memset(tp_perms, &.{});
+        trellismx_perms = tp_perms;
+    }
     if (qmode == .fitq2) {
         const heat_order = try loadFitq2HeatOrder(allocator, io, model_path, fitq2_expert_plans.len, mc.n_routed_experts);
         defer if (heat_order) |order| order.deinit();
-        if (heat_order != null and tp_rank == 0) {
+        if (plan.moe_is_ep and tp_world > 1) {
+            fitq2_lpt_perms = try loadFitq2LptPerms(allocator, io, model_path, &mc, tp_world, opts.expert_profile, opts.expert_profile_save);
+        }
+        if (fitq2_lpt_perms) |lp| {
+            if (tp_rank == 0) {
+                try out_log.print("[dsv41-fitq2] enabled 2D LPT EP expert balancing from {s}\n", .{lp.source_tag});
+            }
+        } else if (heat_order != null and tp_rank == 0) {
             try out_log.print("[dsv41-fitq2] preferring hot experts for static VRAM placement\n", .{});
         }
 
@@ -2996,9 +3219,11 @@ pub fn loadFromPathEx(
         defer allocator.free(page_bytes);
         var max_page_bytes: usize = 0;
         for (fitq2_expert_plans, page_bytes, 0..) |*layer, *bytes, li| {
-            layer.* = try fitq2_experts.LayerPlan.resolve(allocator, fitq2_src_store, &mc, plan, @intCast(li));
+            layer.* = try fitq2_experts.LayerPlan.resolveWithPerm(allocator, fitq2_src_store, &mc, plan, @intCast(li), if (fitq2_lpt_perms) |lp| lp.perms[li] else null);
             fitq2_layers_planned += 1;
-            if (heat_order) |order| try layer.stageByHeat(order.layers()[li]);
+            if (fitq2_lpt_perms == null) {
+                if (heat_order) |order| try layer.stageByHeat(order.layers()[li]);
+            }
             bytes.* = try layer.pageBytes();
             max_page_bytes = @max(max_page_bytes, bytes.*);
         }
@@ -3463,12 +3688,17 @@ pub fn loadFromPathEx(
             defer tv.deinit();
             break :blk try uploadNormF16OrBf16(allocator, device, &l_arena, tv);
         };
-        var expert_perm: ?[]u32 = null;
-        defer if (expert_perm) |p| allocator.free(p);
+        var expert_perm_owned: ?[]u32 = null;
+        defer if (expert_perm_owned) |p| allocator.free(p);
+        var expert_perm: ?[]const u32 = if (fitq2_lpt_perms) |lp| lp.perms[li] else null;
         if (qmode == .trellismx and plan.moe_is_ep and tp_world > 1 and src == .dir) {
             const rates = try trellismx_mod.readLayerExpertRates(allocator, model_path, l, mc.n_routed_experts);
             defer allocator.free(rates);
-            expert_perm = try trellismx_mod.buildBalancedExpertPerm(allocator, rates, tp_world, l);
+            expert_perm_owned = try trellismx_mod.buildBalancedExpertPerm(allocator, rates, tp_world, l);
+            expert_perm = expert_perm_owned;
+            if (trellismx_perms) |tp_perms| {
+                tp_perms[li] = try allocator.dupe(u32, expert_perm_owned.?);
+            }
         }
 
         var gate_i8_va: u64 = 0;
@@ -4000,6 +4230,18 @@ pub fn loadFromPathEx(
         .engram = engram_rt_opt,
         .fitq2_pager = fitq2_pager,
         .fitq2_copy_queue = fitq2_copy_queue,
+        .fitq2_expert_perms = blk_perms: {
+            if (fitq2_lpt_perms) |lp| {
+                const owned = lp.perms;
+                fitq2_lpt_perms = null;
+                break :blk_perms owned;
+            }
+            if (trellismx_perms) |tp_perms| {
+                trellismx_perms = null;
+                break :blk_perms tp_perms;
+            }
+            break :blk_perms &.{};
+        },
         .mtp = mtp_opt,
         .expert_pager = pager_opt,
         .total_vram_bytes = total_vram,

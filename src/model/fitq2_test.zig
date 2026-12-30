@@ -2215,7 +2215,7 @@ fn testFitq2OffloadPagerCase(
 // @min with a comptime cap of 16 produces u5. Widen before converting
 // the list index to a byte offset so that 9 and 17 words do not wrap.
 fn firstLoanCopyOffset(bank_slots: usize) usize {
-    const transient: usize = @min(ds41_experts.DecodeStage.max_slots, bank_slots);
+    const transient: usize = @min(ds41_experts.DecodeStage.default_single_slots, bank_slots);
     return (1 + transient) * @sizeOf(u32);
 }
 
@@ -2572,7 +2572,7 @@ fn testDeepSeekFitq2RoutedExpert(
                     var desc: abi.Hix2FitqDesc = undefined;
                     try device.copyD2H(std.mem.asBytes(&desc), scratch.buf, @intCast(staged_bank.gate_up_descs_va - scratch.buf.va));
                     const layer_va = if (hot_loan)
-                        loan.va + (@min(ds41_experts.DecodeStage.max_slots, loan.slots) + li * ds41_experts.hotLoanSlots()) * loan.slot_bytes
+                        loan.va + (@min(ds41_experts.DecodeStage.default_single_slots, loan.slots) + li * ds41_experts.hotLoanSlots()) * loan.slot_bytes
                     else
                         loan.va;
                     if (desc.qdata_va != meta.makeDescFitqW13(layer_va).qdata_va) return error.DecodeStagePageMismatch;

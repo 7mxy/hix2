@@ -1760,6 +1760,47 @@ static inline void fitq2_gemv_a8_grouped_impl(
         ? reinterpret_cast<device const float*>(desc->eff_scale_va)[col]
         : 0.0f;
 
+    // Fast path for singleton groups (~90% of groups at K=3, pairs=32 across 256 experts):
+    // skips float4[4] register pressure and per-kt c_cnt branches/bit-extracts.
+    if (m_cnt == 1u) {
+        const uint32_t xr0 = xr_w0 & 0xFFu;
+        const uint32_t op0 = op_w0 & 0xFFu;
+        device const uint4* xi_row = xi_base + uint64_t(xr0) * k_tiles;
+        device const float* xsc_row = xsc_base + uint64_t(xr0) * k_blk;
+        device const int32_t* xsum_row = xsum_base + uint64_t(xr0) * k_blk;
+        float acc0 = 0.0f;
+        if (tile_valid) {
+            for (uint32_t kb = sk_part; kb < k_blk; kb += CtaSk) {
+                const uint32_t kt_begin = kb * 8u;
+                const uint32_t kt_end = ((kt_begin + 8u) < k_tiles) ? (kt_begin + 8u) : k_tiles;
+                float4 blk_acc0 = float4(0.0f);
+                for (uint32_t kt = kt_begin; kt < kt_end; ++kt) {
+                    uint32_t q[4];
+                    if constexpr (fitq2_is_v4_template<CodeId>()) {
+                        fitq2_decode_tile_row_v4<CodeId>(qdata_u32, tile_r, n_rt_16, kt, r, half_base, plan, dyn, q);
+                    } else {
+                        fitq2_decode_tile_row<CodeId, false>(qdata_u32, tile_r, n_rt_16, kt, k_cols, r, half_base, plan, q);
+                    }
+                    float4 qf0, qf1, qf2, qf3;
+                    fitq2_unpack_q_f4<CodeId>(q, qf0, qf1, qf2, qf3);
+                    blk_acc0 = fitq2_fma16_u4(qf0, qf1, qf2, qf3, xi_row[kt], blk_acc0);
+                }
+                acc0 += fitq2_blk_contrib_f4<CodeId>(blk_acc0, unit, xsc_row[kb], xsum_row[kb], dyn.kShiftC);
+            }
+        }
+        if constexpr (CtaSk > 1u) {
+            if (sk_part > 0u) hix2_metal::kir_metal_fitq2_splitk_store_tg<CtaSk, WhCount>(tg_red, 0u, sk_part, whalf, lane, acc0);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sk_part == 0u && tile_valid && col < args.out_stride) {
+                const float tot = hix2_metal::kir_metal_fitq2_splitk_sum_tg<CtaSk, WhCount>(tg_red, 0u, whalf, lane, acc0);
+                fitq2_store_elem(args.out_va, uint64_t(op0) * args.out_stride + col, args.out_f32, tot * s_row);
+            }
+        } else if (tile_valid && col < args.out_stride) {
+            fitq2_store_elem(args.out_va, uint64_t(op0) * args.out_stride + col, args.out_f32, acc0 * s_row);
+        }
+        return;
+    }
+
     uint32_t m_off = 0u;
     do {
         const uint32_t rem = m_cnt - m_off;

@@ -95,10 +95,11 @@ pub const PrefillTile = enum {
 
     pub fn select(request: []const u8, world: usize, rdna2: bool) PrefillTile {
         if (world != 4 or !rdna2) return .base;
+        if (std.mem.eql(u8, request, "32x64") or std.mem.eql(u8, request, "base")) return .base;
         if (std.mem.eql(u8, request, "16x128")) return .m16;
         if (std.mem.eql(u8, request, "64x64")) return .m64;
         if (std.mem.eql(u8, request, "64x128")) return .wide;
-        return .base;
+        return .wide;
     }
 
     pub fn eligible(self: PrefillTile, m: u32, k: u32, n: u32, wide: bool) PrefillTile {
@@ -137,12 +138,13 @@ pub const PrefillTile = enum {
     }
 };
 
-test "deepseek41 FITQ2 prefill tiles are opt-in for TP4 gfx1030 only" {
+test "deepseek41 FITQ2 prefill tiles default wide on TP4 gfx1030 with explicit overrides" {
     for ([_]usize{ 1, 2, 3, 4, 8, 16 }) |world| {
         const mode = PrefillTile.select("64x128", world, true);
         try std.testing.expectEqual(if (world == 4) PrefillTile.wide else PrefillTile.base, mode);
         try std.testing.expectEqual(PrefillTile.base, PrefillTile.select("64x64", world, false));
-        try std.testing.expectEqual(PrefillTile.base, PrefillTile.select("", world, true));
+        try std.testing.expectEqual(if (world == 4) PrefillTile.wide else PrefillTile.base, PrefillTile.select("", world, true));
+        try std.testing.expectEqual(PrefillTile.base, PrefillTile.select("32x64", world, true));
     }
     for ([_]PrefillTile{ .m16, .m64, .wide }) |tile| {
         try std.testing.expectEqual(PrefillTile.base, tile.eligible(16, 5120, 1280, true));

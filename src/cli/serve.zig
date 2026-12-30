@@ -2542,7 +2542,7 @@ fn resolveFitq2AutoPrefillSpan(
     const mib: u64 = 1024 * 1024;
     // Keep meaningful VRAM residency alongside span scratch (e.g. >= 12 GiB pool when available).
     const pref_pool_floor: u64 = @max(min_pool, @min(@as(u64, 12 * 1024) * mib, budget / 2));
-    for ([_]u32{ 4, 2 }) |cand| {
+    for ([_]u32{ 8, 4, 2 }) |cand| {
         const span_b: u64 = ds41_runner.Runner.estimateSpanScratchBytes(mc, max_chunk, cand);
         const floor = fixed_floor_no_span +| span_b;
         if (off_weights +| floor +| pref_pool_floor > budget) continue;
@@ -2583,7 +2583,7 @@ test "DeepSeek FITQ2 auto prefill span selects largest span fitting VRAM budget"
     }{};
     // Match 4x32 GiB V620 budget: 28.19 GiB budget, ~3.43 GiB non-MoE weights, 2.56 GiB kv+base scratch, 4.86 GiB dual banks.
     const span_default = try resolveFitq2AutoPrefillSpan(&mc, model, 2048, 28866 * mib, 3512 * mib, 2619 * mib, 512 * mib);
-    try std.testing.expectEqual(@as(u32, 4), span_default);
+    try std.testing.expectEqual(@as(u32, 8), span_default);
     // Tighter budget allows span=4 (~642 MiB) but not span=8 (~1284 MiB).
     const min_p = 12 * 1024 * mib;
     const tight_room: u64 = 3512 * mib + 2619 * mib + min_p + 4974 * mib + 800 * mib;

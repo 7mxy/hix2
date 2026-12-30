@@ -927,6 +927,15 @@ const KvVerifyGraphSet = struct {
     }
 };
 
+const Ds41GateNormArgs = extern struct {
+    gates: abi.Hix2Ds41MhcGatesSplitArgs,
+    norm: abi.Hix2Ds41RmsNormArgs,
+
+    comptime {
+        std.debug.assert(@sizeOf(Ds41GateNormArgs) == 136);
+    }
+};
+
 pub const Ds41Kernels = struct {
     // Common DeepSeek-V4.1 kernels (identical symbols on Metal & RDNA)
     embed_gather: hal.KernelDesc,
@@ -937,6 +946,7 @@ pub const Ds41Kernels = struct {
     mhc_gates_p1_m8: ?hal.KernelDesc = null,
     mhc_gates_p1_gemm: ?hal.KernelDesc = null,
     mhc_gates_p1_pre_mix: ?hal.KernelDesc = null,
+    gate_norm: ?hal.KernelDesc = null,
     mhc_gates_p2: hal.KernelDesc,
     mhc_pre_mix: hal.KernelDesc,
     mhc_combine: hal.KernelDesc,
@@ -1165,6 +1175,7 @@ pub const Ds41Kernels = struct {
                 .mhc_gates_p1_m8 = "hix2_ds41_mhc_gates_p1_m8",
                 .mhc_gates_p1_gemm = "hix2_ds41_mhc_gates_p1_gemm",
                 .mhc_gates_p1_pre_mix = "hix2_ds41_mhc_gates_p1_pre_mix",
+                .gate_norm = "hix2_ds41_gate_norm",
             }, .allow_missing);
             try kernel_bundle.loadOptionalInto(&out, device, mla_mod, .{
                 .indexer_score_bm32 = "hix2_ds41_indexer_score_bm32",
@@ -7753,6 +7764,7 @@ pub const Runner = struct {
                         };
                         const attn_fused_norm = (attn_fused_norm_k != null and (need_norm_i8 or trellis_attn_norm_k != null) and res_f32 != 0 and (trellis_attn_norm_k != null or rk.w.mc.hi2_rot_in <= 128) and (h & 127) == 0 and h <= 5120);
                         const attn_p1_pre_mix = (!shard_mhc_attn and !attn_fused_norm and !use_p1_r25 and !(mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) and rk.k.mhc_gates_p1_pre_mix != null);
+                        const attn_gate_norm = (attn_p1_pre_mix and rk.k.gate_norm != null and h == 5120);
                         if (!shard_mhc_attn) {
                             if (mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) {
                                 try self.sub(rk, mtl.?.mhc_gates_pf_nax.?, .{ 1, (sm + 15) / 16, 1 }, .{ 128, 1, 1 }, attn_mhc_args);
@@ -7779,7 +7791,9 @@ pub const Runner = struct {
                                     .has_prev = @intFromBool(has_prev),
                                     .io_flags = if (res_f32 != 0) 3 else 0,
                                 });
-                                try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
+                                if (!attn_gate_norm) {
+                                    try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, attn_mhc_args);
+                                }
                             } else {
                                 try self.submitMhcGatesP1AndP2(rk, sm, attn_mhc_args);
                             }
@@ -7817,7 +7831,7 @@ pub const Runner = struct {
                                     .io_flags = if (res_f32 != 0) 3 else 0,
                                 });
                             }
-                            try self.sub(rk, rk.k.rmsnorm, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
+                            const attn_norm_args = abi.Hix2Ds41RmsNormArgs{
                                 .x_va = sub_layer_in_va,
                                 .w_va = lay.attn_norm_va,
                                 .out_va = sub_norm_va,
@@ -7829,7 +7843,13 @@ pub const Runner = struct {
                                 .in_is_f32 = res_f32,
                                 .out_is_f32 = 0,
                                 .eps = eps,
-                            });
+                            };
+                            if (attn_gate_norm) {
+                                const gn = Ds41GateNormArgs{ .gates = attn_mhc_args, .norm = attn_norm_args };
+                                try self.sub(rk, rk.k.gate_norm.?, .{ sm, 2, 1 }, .{ 256, 1, 1 }, gn);
+                            } else {
+                                try self.sub(rk, rk.k.rmsnorm, .{ sm, 1, 1 }, .{ 256, 1, 1 }, attn_norm_args);
+                            }
                             try self.quantizeAct(rk, sub_norm_va, sm, h, sub_x_i8_va, sub_x_sc_va);
                         }
                     }
@@ -8803,6 +8823,7 @@ pub const Runner = struct {
                             .pad0 = 0,
                         };
                         const ffn_p1_pre_mix = (!shard_mhc_ffn and !ffn_fused_norm and !use_ffn_p1_r25 and !(mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) and rk.k.mhc_gates_p1_pre_mix != null);
+                        const ffn_gate_norm = (ffn_p1_pre_mix and !ffn_fuse_router_i8 and rk.k.gate_norm != null and h == 5120);
                         if (!shard_mhc_ffn) {
                             if (mtl != null and sm >= 64 and mtl.?.mhc_gates_pf_nax != null and mtl.?.mhc_gates_pf_sq_p2 != null) {
                                 try self.sub(rk, mtl.?.mhc_gates_pf_nax.?, .{ 1, (sm + 15) / 16, 1 }, .{ 128, 1, 1 }, ffn_mhc_args);
@@ -8829,7 +8850,9 @@ pub const Runner = struct {
                                     .has_prev = 1,
                                     .io_flags = if (res_f32 != 0) 3 else 0,
                                 });
-                                try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
+                                if (!ffn_gate_norm) {
+                                    try self.sub(rk, rk.k.mhc_gates_p2, .{ sm, 1, 1 }, .{ 32, 1, 1 }, ffn_mhc_args);
+                                }
                             } else {
                                 try self.submitMhcGatesP1AndP2(rk, sm, ffn_mhc_args);
                             }
@@ -8886,7 +8909,7 @@ pub const Runner = struct {
                                     .io_flags = if (res_f32 != 0) 3 else 0,
                                 });
                             }
-                            try self.sub(rk, rk.k.rmsnorm, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
+                            const ffn_norm_args = abi.Hix2Ds41RmsNormArgs{
                                 .x_va = sub_layer_in_va,
                                 .w_va = lay.ffn_norm_va,
                                 .out_va = sub_norm_va,
@@ -8898,7 +8921,13 @@ pub const Runner = struct {
                                 .in_is_f32 = res_f32,
                                 .out_is_f32 = 0,
                                 .eps = eps,
-                            });
+                            };
+                            if (ffn_gate_norm) {
+                                const gn = Ds41GateNormArgs{ .gates = ffn_mhc_args, .norm = ffn_norm_args };
+                                try self.sub(rk, rk.k.gate_norm.?, .{ sm, 2, 1 }, .{ 256, 1, 1 }, gn);
+                            } else {
+                                try self.sub(rk, rk.k.rmsnorm, .{ sm, 1, 1 }, .{ 256, 1, 1 }, ffn_norm_args);
+                            }
                             try self.quantizeAct(rk, sub_norm_va, sm, h, sub_x_i8_va, sub_x_sc_va);
                         }
                     }

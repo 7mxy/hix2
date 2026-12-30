@@ -1552,6 +1552,15 @@ fn buildAllHipModulesForArch(
         });
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/lfm3/lfm3_block.hip", "lfm3_block", isa_audit_step, lfm3_block_specs);
 
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/lfm3/lfm3_rkv_attn.hip", "lfm3_rkv_attn", isa_audit_step, &.{
+        .{ .name = "hix2_lfm3_qk_prep_rkv", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_lfm3_attn_split_rkv_8b", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_lfm3_attn_split_rkv_6b", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_lfm3_attn_split_rkv_5b", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_lfm3_attn_split_rkv_4b", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_lfm3_attn_split_rkv_hi4", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{if (std.mem.startsWith(u8, gpu_arch, "gfx103")) DOT8_I4 else DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/glimmer/glimmer_ops.hip", "glimmer_ops", isa_audit_step, &.{
         .{ .name = "hix2_glimmer_rmsnorm_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_glimmer_post_add_rmsnorm_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },

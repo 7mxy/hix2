@@ -536,7 +536,33 @@ struct Hix2Lfm3SpotlightArgs {
     uint32_t pad;
 };
 
+/* HI2-KV rotated KV-cache wrapper args (kernels/hip/lfm3/lfm3_rkv_attn.hip).
+ * Hix2Lfm3SeqDesc is unchanged; per-sequence side-slot pointers live in batch_side_va. */
+struct Hix2Lfm3QkPrepRkvArgs {
+    struct Hix2Lfm3QkPrepArgs base;
+    uint64_t side_slot_va;   /* 0 or per-seq [n_kv][aligned_stride(n_slots*(2*hd*2+4), 256)] */
+    uint64_t batch_side_va;  /* != 0: batched decode, uint64_t[batch] side_slot_va for this layer */
+    uint32_t side_sink_rows; /* 4 for full_attn, 0 for sliding_attn */
+    uint32_t side_win_cap;   /* 32 */
+    uint32_t kv_mode;        /* HIX2_KV_MODE_HI2_* / HI4_KV */
+    uint32_t pad;
+};
+
+struct Hix2Lfm3AttnRkvArgs {
+    struct Hix2Lfm3AttnArgs base;
+    uint64_t side_slot_va;   /* 0 or per-seq side slot base for this layer */
+    uint64_t batch_side_va;  /* != 0: batched decode, uint64_t[batch] side_slot_va for this layer */
+    uint32_t side_sink_rows; /* 4 for full_attn, 0 for sliding_attn */
+    uint32_t side_win_cap;   /* 32 */
+    uint32_t kv_mode;        /* HIX2_KV_MODE_HI2_* / HI4_KV */
+    uint32_t pad;
+};
+
 #ifdef __cplusplus
+static_assert(sizeof(struct Hix2Lfm3QkPrepArgs) == 120, "Hix2Lfm3QkPrepArgs size");
+static_assert(sizeof(struct Hix2Lfm3AttnArgs) == 104, "Hix2Lfm3AttnArgs size");
+static_assert(sizeof(struct Hix2Lfm3QkPrepRkvArgs) == 152, "Hix2Lfm3QkPrepRkvArgs size");
+static_assert(sizeof(struct Hix2Lfm3AttnRkvArgs) == 136, "Hix2Lfm3AttnRkvArgs size");
 }
 #endif
 

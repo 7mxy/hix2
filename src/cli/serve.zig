@@ -3635,11 +3635,21 @@ fn collectHalDevIndices(topo: hal.TopologyInfo, tp_world: u32, out: *[abi.HIX2_T
 pub const Lfm3ServeOpts = struct {
     common: CommonServeOpts,
     sig: *hal.Signal,
+    kv_cache_mode_opt: ?kv_conv_pager.KvCacheMode = null,
 };
 
 pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectMistral5OnlyServeOpts(false, c.mtp_steps_explicit, out);
+    const lfm3_kv_mode: kv_conv_pager.KvCacheMode = opts.kv_cache_mode_opt orelse .fp16;
+    if (lfm3_kv_mode == .int8_per32) {
+        try out.print("Error: lfm3_omni supports --kv-cache fp16 or hi2-8b|hi2-6b|hi2-5b|hi2-4b|hi4-kv (not int8)\n", .{});
+        return error.InvalidArgs;
+    }
+    if (kv_conv_pager.isHi2Kv(lfm3_kv_mode) and c.active_model_cfg.is_d1) {
+        try out.print("Error: --kv-cache '{s}' is not supported with LFM3 D1 attention\n", .{@tagName(lfm3_kv_mode)});
+        return error.InvalidArgs;
+    }
     const pfp = c.pack_file_path orelse {
         try out.print("Error: lfm3_omni serving requires --model <dir|repo|pack>\n", .{});
         return error.InvalidArgs;
@@ -3724,6 +3734,7 @@ pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
             0,
         .spotlight_head_path = resolved_sh_path,
         .is_d1 = c.active_model_cfg.is_d1,
+        .kv_mode = lfm3_kv_mode,
     };
     var min_lfm_cfg = ecfg;
     min_lfm_cfg.max_active_seqs = 1;

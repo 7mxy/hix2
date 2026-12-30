@@ -547,7 +547,7 @@ pub fn runQsaLayerWorkingSet(
                 const idx_bn: u32 = if (idx_rdna2) 128 else 64;
                 const is_metal_decode = self.k.is_metal and (len_i <= 8 or i_h != 4);
                 const score_grid: [3]u32 = if (is_metal_decode)
-                    .{ (n_vis_max + 255) / 256, len_i, 1 }
+                    .{ if (i_h == 4) @as(u32, 256) else (n_vis_max + 255) / 256, if (i_h == 4) @as(u32, 1) else len_i, 1 }
                 else
                     .{ (n_vis_max + idx_bn - 1) / idx_bn, (len_i + idx_bm - 1) / idx_bm, 1 };
                 const idx_nt: u32 = if (self.k.is_metal) 256 else if (idx_rdna2) 256 else 128;

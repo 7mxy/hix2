@@ -1222,8 +1222,7 @@ pub fn launchMatmulWithScratch(
                 (mat.rows & 63) == 0 and (mat.cols & 63) == 0 and
                 (x_stride & 15) == 0 and
                 (args.x_i8_va & 15) == 0 and (mat.codes_va & 15) == 0;
-            const use_nax_64 = use_nax_p8 and k.gemm_plain8_nax_64x64 != null and
-                mc >= 64 and mat.rows == 4096 and mat.cols == 2048;
+            const use_nax_64 = false; // M5U microbench: 32x64 (14 KiB TG, 2 TG/core) hits 87.7 TOPS vs 64x64 70.3 TOPS on gdn_z.
             kd = if (use_gemv) switch (mat.uniform_cid) {
                 5, 6, 9, 10 => k.gemv_v6_tri,
                 17, 18, 38 => k.gemv_v6_p3sum,

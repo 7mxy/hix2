@@ -3737,6 +3737,74 @@ kernel void hix2_qwen4_qsa_idx_score_gemm_f16(
     const uint32_t lane = tid & 31u;
 
     if (args.m_tokens <= 8u || args.idx_n_heads != 4u) {
+        if (args.idx_n_heads == 4u &&
+            ((args.q_idx_va | args.k_comp_va) & 15ull) == 0ull) {
+            // Single-k_comp-read uint4 16-lane sub-wave path for M=1..8 (idx_n_heads == 4).
+            // Reads k_comp once per 4 query tokens (up to 4x less DRAM traffic at 250K verify).
+            if (bg.y != 0u) return;
+            const uint32_t M = args.m_tokens;
+            const uint32_t sub = tid >> 4;     // 0..15 sub-waves/TG
+            const uint32_t sl = tid & 15u;     // 0..15 -> 8 halfs (uint4) = 128 elems
+            const uint32_t b_start0 = bg.x * 16u;
+            const uint32_t b_stride = max(grid_dim.x, 1u) * 16u;
+            const device uint4* q4_base = reinterpret_cast<const device uint4*>(args.q_idx_va);
+            const device uint4* k4_base = reinterpret_cast<const device uint4*>(k_comp);
+            for (uint32_t m0 = 0u; m0 < M; m0 += 4u) {
+                const uint32_t mc = min(4u, M - m0);
+                uint4 qv[4][4];
+                #pragma unroll
+                for (uint32_t mi = 0u; mi < 4u; ++mi) {
+                    if (mi < mc) {
+                        #pragma unroll
+                        for (uint32_t h = 0u; h < 4u; ++h) {
+                            qv[mi][h] = q4_base[((m0 + mi) * 4u + h) * 16u + sl];
+                        }
+                    }
+                }
+                const uint32_t p_max = (bidir && args.seq_len_total > 0u)
+                    ? (args.seq_len_total - 1u)
+                    : (args.pos_start + m0 + mc - 1u);
+                const uint32_t n_vis_max = min((p_max + 1u) / args.compress_ratio, n_vis_tot);
+                for (uint32_t b = b_start0 + sub; b < n_vis_max; b += b_stride) {
+                    const uint4 kv = k4_base[uint64_t(b) * 16u + sl];
+                    const half2 k0 = as_type<half2>(kv.x), k1 = as_type<half2>(kv.y);
+                    const half2 k2 = as_type<half2>(kv.z), k3 = as_type<half2>(kv.w);
+                    const float kf0 = float(k0.x), kf1 = float(k0.y), kf2 = float(k1.x), kf3 = float(k1.y);
+                    const float kf4 = float(k2.x), kf5 = float(k2.y), kf6 = float(k3.x), kf7 = float(k3.y);
+                    #pragma unroll
+                    for (uint32_t mi = 0u; mi < 4u; ++mi) {
+                        if (mi < mc) {
+                            const uint32_t t = m0 + mi;
+                            const uint32_t p = (bidir && args.seq_len_total > 0u) ? (args.seq_len_total - 1u) : (args.pos_start + t);
+                            const uint32_t nv = min((p + 1u) / args.compress_ratio, n_vis_tot);
+                            if (b < nv) {
+                                float ds[4];
+                                #pragma unroll
+                                for (uint32_t h = 0u; h < 4u; ++h) {
+                                    const uint4 qh = qv[mi][h];
+                                    const half2 q0 = as_type<half2>(qh.x), q1 = as_type<half2>(qh.y);
+                                    const half2 q2 = as_type<half2>(qh.z), q3 = as_type<half2>(qh.w);
+                                    float d = fma(float(q0.x), kf0, float(q0.y) * kf1);
+                                    d = fma(float(q1.x), kf2, fma(float(q1.y), kf3, d));
+                                    d = fma(float(q2.x), kf4, fma(float(q2.y), kf5, d));
+                                    d = fma(float(q3.x), kf6, fma(float(q3.y), kf7, d));
+                                    d += simd_shuffle_xor(d, 8);
+                                    d += simd_shuffle_xor(d, 4);
+                                    d += simd_shuffle_xor(d, 2);
+                                    d += simd_shuffle_xor(d, 1);
+                                    ds[h] = d;
+                                }
+                                if (sl == 0u) {
+                                    const float sr = max(ds[0], 0.0f) + max(ds[1], 0.0f) + max(ds[2], 0.0f) + max(ds[3], 0.0f);
+                                    scores_base[uint64_t(t) * scratch_stride + b] = q4_nonneg_f32_to_u32(sr * args.idx_scale);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
         const uint32_t t = bg.y;
         if (t >= args.m_tokens) return;
         const uint32_t p = (bidir && args.seq_len_total > 0u) ? (args.seq_len_total - 1u) : (args.pos_start + t);
@@ -3748,76 +3816,21 @@ kernel void hix2_qwen4_qsa_idx_score_gemm_f16(
             uint64_t(t) * args.idx_n_heads * 128u;
         device uint32_t* scores_u32 = scores_base + uint64_t(t) * scratch_stride;
 
-        if (args.idx_n_heads == 4u) {
-            float q0[4], q1[4], q2[4], q3[4];
-            const device uint2* q_u2 = reinterpret_cast<const device uint2*>(q_idx);
-            #pragma unroll
-            for (uint32_t h = 0u; h < 4u; ++h) {
-                const uint2 v = q_u2[h * 32u + lane];
-                const half2 lo = as_type<half2>(v.x);
-                const half2 hi = as_type<half2>(v.y);
-                if (h == 0u) { q0[0] = float(lo.x); q0[1] = float(lo.y); q0[2] = float(hi.x); q0[3] = float(hi.y); }
-                else if (h == 1u) { q1[0] = float(lo.x); q1[1] = float(lo.y); q1[2] = float(hi.x); q1[3] = float(hi.y); }
-                else if (h == 2u) { q2[0] = float(lo.x); q2[1] = float(lo.y); q2[2] = float(hi.x); q2[3] = float(hi.y); }
-                else { q3[0] = float(lo.x); q3[1] = float(lo.y); q3[2] = float(hi.x); q3[3] = float(hi.y); }
-            }
-            const device uint2* k_u2 = reinterpret_cast<const device uint2*>(k_comp);
-            for (uint32_t b0 = b_start0; b0 < n_vis; b0 += b_stride) {
-                const uint32_t b_end = min(b0 + 256u, n_vis);
-                uint32_t b = b0 + wave;
-                for (; b + 8u < b_end; b += 16u) {
-                    const uint2 kv_a = k_u2[uint64_t(b) * 32u + lane];
-                    const uint2 kv_b = k_u2[uint64_t(b + 8u) * 32u + lane];
-                    const half2 kla = as_type<half2>(kv_a.x), kha = as_type<half2>(kv_a.y);
-                    const float ka0 = float(kla.x), ka1 = float(kla.y), ka2 = float(kha.x), ka3 = float(kha.y);
-                    const float da0 = hix2_metal::kir_metal_wave_sum_f32(fma(q0[0], ka0, fma(q0[1], ka1, fma(q0[2], ka2, q0[3] * ka3))));
-                    const float da1 = hix2_metal::kir_metal_wave_sum_f32(fma(q1[0], ka0, fma(q1[1], ka1, fma(q1[2], ka2, q1[3] * ka3))));
-                    const float da2 = hix2_metal::kir_metal_wave_sum_f32(fma(q2[0], ka0, fma(q2[1], ka1, fma(q2[2], ka2, q2[3] * ka3))));
-                    const float da3 = hix2_metal::kir_metal_wave_sum_f32(fma(q3[0], ka0, fma(q3[1], ka1, fma(q3[2], ka2, q3[3] * ka3))));
-                    const half2 klb = as_type<half2>(kv_b.x), khb = as_type<half2>(kv_b.y);
-                    const float kb0 = float(klb.x), kb1 = float(klb.y), kb2 = float(khb.x), kb3 = float(khb.y);
-                    const float db0 = hix2_metal::kir_metal_wave_sum_f32(fma(q0[0], kb0, fma(q0[1], kb1, fma(q0[2], kb2, q0[3] * kb3))));
-                    const float db1 = hix2_metal::kir_metal_wave_sum_f32(fma(q1[0], kb0, fma(q1[1], kb1, fma(q1[2], kb2, q1[3] * kb3))));
-                    const float db2 = hix2_metal::kir_metal_wave_sum_f32(fma(q2[0], kb0, fma(q2[1], kb1, fma(q2[2], kb2, q2[3] * kb3))));
-                    const float db3 = hix2_metal::kir_metal_wave_sum_f32(fma(q3[0], kb0, fma(q3[1], kb1, fma(q3[2], kb2, q3[3] * kb3))));
-                    if (lane == 0u) {
-                        const float sa = max(da0, 0.0f) + max(da1, 0.0f) + max(da2, 0.0f) + max(da3, 0.0f);
-                        const float sb = max(db0, 0.0f) + max(db1, 0.0f) + max(db2, 0.0f) + max(db3, 0.0f);
-                        scores_u32[b] = q4_nonneg_f32_to_u32(sa * args.idx_scale);
-                        scores_u32[b + 8u] = q4_nonneg_f32_to_u32(sb * args.idx_scale);
+        for (uint32_t b0 = b_start0; b0 < n_vis; b0 += b_stride) {
+            const uint32_t b_end = min(b0 + 256u, n_vis);
+            for (uint32_t b = b0 + wave; b < b_end; b += 8u) {
+                const device uint16_t* k_row = k_comp + uint64_t(b) * 128u;
+                float sum_relu = 0.0f;
+                for (uint32_t h = 0u; h < args.idx_n_heads; ++h) {
+                    const device uint16_t* q_row = q_idx + uint64_t(h) * 128u;
+                    float dot = 0.0f;
+                    for (uint32_t i = lane; i < 128u; i += 32u) {
+                        dot = fma(hix2_h_bits2f(q_row[i]), hix2_h_bits2f(k_row[i]), dot);
                     }
+                    dot = hix2_metal::kir_metal_wave_sum_f32(dot);
+                    if (dot > 0.0f) sum_relu += dot;
                 }
-                for (; b < b_end; b += 8u) {
-                    const uint2 kv = k_u2[uint64_t(b) * 32u + lane];
-                    const half2 klo = as_type<half2>(kv.x), khi = as_type<half2>(kv.y);
-                    const float k0 = float(klo.x), k1 = float(klo.y), k2 = float(khi.x), k3 = float(khi.y);
-                    const float d0 = hix2_metal::kir_metal_wave_sum_f32(fma(q0[0], k0, fma(q0[1], k1, fma(q0[2], k2, q0[3] * k3))));
-                    const float d1 = hix2_metal::kir_metal_wave_sum_f32(fma(q1[0], k0, fma(q1[1], k1, fma(q1[2], k2, q1[3] * k3))));
-                    const float d2 = hix2_metal::kir_metal_wave_sum_f32(fma(q2[0], k0, fma(q2[1], k1, fma(q2[2], k2, q2[3] * k3))));
-                    const float d3 = hix2_metal::kir_metal_wave_sum_f32(fma(q3[0], k0, fma(q3[1], k1, fma(q3[2], k2, q3[3] * k3))));
-                    if (lane == 0u) {
-                        const float sum_relu = max(d0, 0.0f) + max(d1, 0.0f) + max(d2, 0.0f) + max(d3, 0.0f);
-                        scores_u32[b] = q4_nonneg_f32_to_u32(sum_relu * args.idx_scale);
-                    }
-                }
-            }
-        } else {
-            for (uint32_t b0 = b_start0; b0 < n_vis; b0 += b_stride) {
-                const uint32_t b_end = min(b0 + 256u, n_vis);
-                for (uint32_t b = b0 + wave; b < b_end; b += 8u) {
-                    const device uint16_t* k_row = k_comp + uint64_t(b) * 128u;
-                    float sum_relu = 0.0f;
-                    for (uint32_t h = 0u; h < args.idx_n_heads; ++h) {
-                        const device uint16_t* q_row = q_idx + uint64_t(h) * 128u;
-                        float dot = 0.0f;
-                        for (uint32_t i = lane; i < 128u; i += 32u) {
-                            dot = fma(hix2_h_bits2f(q_row[i]), hix2_h_bits2f(k_row[i]), dot);
-                        }
-                        dot = hix2_metal::kir_metal_wave_sum_f32(dot);
-                        if (dot > 0.0f) sum_relu += dot;
-                    }
-                    if (lane == 0u) scores_u32[b] = q4_nonneg_f32_to_u32(sum_relu * args.idx_scale);
-                }
+                if (lane == 0u) scores_u32[b] = q4_nonneg_f32_to_u32(sum_relu * args.idx_scale);
             }
         }
         return;

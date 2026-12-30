@@ -4022,6 +4022,18 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const dflash2_core_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/spec/dflash2_core.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "abi", .module = abi_mod },
+                .{ .name = "util", .module = util_mod },
+            },
+        }),
+    });
     const hi2_v6_twopass_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/model/hi2_v6_twopass.zig"),
@@ -4329,6 +4341,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(solospec_adapter_tests).step);
     test_step.dependOn(&b.addRunArtifact(solospec_core_tests).step);
     test_step.dependOn(&b.addRunArtifact(mtp_core_tests).step);
+    test_step.dependOn(&b.addRunArtifact(dflash2_core_tests).step);
     test_step.dependOn(&b.addRunArtifact(model_config_tests).step);
     test_step.dependOn(&b.addRunArtifact(glp_tests).step);
     if (target.result.os.tag == .linux) {

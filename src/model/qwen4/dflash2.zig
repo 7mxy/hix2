@@ -1,3 +1,9 @@
+//! Native DFlash-2 speculative drafter runtime for Qwen4 (TP=1 and TP>1, optional verify megakernel
+//! and fused conv+GEMM / conv+add+RMSNorm).
+//!
+//! Shared draft-backbone, context-KV, top-k, selector, and stochastic draft-sampling logic
+//! lives in `src/spec/dflash2_core.zig`.
+
 const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
@@ -9,6 +15,7 @@ const RadixMod = @import("../../mem/radix_tree.zig");
 const df_weights = @import("../../loader/dflash2_weights.zig");
 const api = @import("../../server/openai_anthropic.zig");
 const spec = @import("../../spec/spec.zig");
+const dflash2_core = @import("../../spec/dflash2_core.zig");
 const spec_common = @import("spec_common.zig");
 const types = @import("types.zig");
 const forward = @import("forward.zig");
@@ -18,10 +25,12 @@ const prof_mod = @import("../../sched/prof.zig");
 
 const q_pipe = types.q_pipe;
 const q_par = types.q_par;
+const DraftLogits = dflash2_core.DraftLogitsScratch(arena_mod.VramSlice);
+const Backbone = dflash2_core.BackboneScratch(arena_mod.VramSlice);
 
 pub const MAX_DFLASH2_DRAFT: usize = 7;
 pub const MAX_DFLASH2_VERIFY: usize = MAX_DFLASH2_DRAFT + 1;
-pub const MAX_TOPK: usize = 16;
+pub const MAX_TOPK: usize = dflash2_core.MAX_TOPK;
 const NUM_VERIFY_BANKS: usize = MAX_DFLASH2_VERIFY;
 const NUM_BANK_POOLS: usize = NUM_VERIFY_BANKS - 1;
 const SNAP_COPY_CHUNK_BYTES: usize = 256 * 1024;
@@ -86,38 +95,12 @@ pub const DFlash2RankRuntime = struct {
     verify_preds_host: hal.GpuBuf,
 
     // Draft logits & top-k per rank (for TP=1 and TP>1 lm_head sharding)
-    draft_logits_f32: arena_mod.VramSlice,
-    topk_part_val: arena_mod.VramSlice,
-    topk_part_idx: arena_mod.VramSlice,
-    cand_ids: arena_mod.VramSlice,
-    unary_logits: arena_mod.VramSlice,
+    dl: DraftLogits,
     draft_h_masks: arena_mod.VramSlice,
 
     // Rank 0 draft backbone & selector buffers (zero size on peer ranks)
     kv_pager: ?KvPagerMod.KvPager = null,
-    ctx_states: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
-    ctx_normed: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
-    ctx_k: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
-    ctx_v: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
-    q_tok_ids: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
-    q_embed: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
-    q_resid_f32: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
-    q_h: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
-    q_conv_delta: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
-    q_conv_in: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
-    q_conv_out_f32: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
-    q_q: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
-    q_k: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
-    q_v: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
-    q_q_prep: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
-    q_attn_out: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
-    q_proj_out: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
-    q_gate: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
-    q_up: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
-    q_swiglu: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
-    sel_hidden: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
-    edge_scores: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
-    draft_tokens_dev: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    bb: Backbone = .{},
     realized_scores_dev: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
     draft_toks_host: ?hal.GpuBuf = null,
 
@@ -133,15 +116,9 @@ pub const DFlash2RankRuntime = struct {
         is_rank0: bool,
     ) !DFlash2RankRuntime {
         const H: usize = df_cfg.hidden_size;
-        const I: usize = df_cfg.intermediate_size;
         const L: usize = df_cfg.num_hidden_layers;
         const M: usize = df_cfg.block_size;
         const K: usize = df_cfg.numDraftTokens();
-        const q_rows: usize = @as(usize, df_cfg.num_attention_heads) * df_cfg.head_dim;
-        const kv_rows: usize = @as(usize, df_cfg.num_key_value_heads) * df_cfg.head_dim;
-        const conv_proj_dim: usize = df_cfg.convProjOutDim();
-        const top_k: usize = df_cfg.selector_top_k;
-        const rank: usize = df_cfg.selector_rank;
         const max_chunk: usize = @max(@as(usize, MAX_DFLASH2_VERIFY), @as(usize, eng_cfg.max_chunk));
         const max_slots: usize = @max(@as(usize, 1), eng_cfg.max_active_seqs);
         const v_loc: usize = @intCast(sh.vocab_local);
@@ -169,10 +146,8 @@ pub const DFlash2RankRuntime = struct {
         const sz_vlogits = MAX_DFLASH2_VERIFY * v_loc * 4;
         const sz_vpreds = MAX_DFLASH2_VERIFY * 4;
         const sz_vargmax = MAX_DFLASH2_VERIFY * 64 * 4;
-        const sz_dlogits = K * v_loc * 4;
-        const sz_tpart = K * 256 * MAX_TOPK * 4;
-        const sz_cand = K * MAX_TOPK * 4;
         const sz_dmasks = K * H * 2;
+        const sz_rscores = K * @as(usize, df_cfg.selector_top_k) * 4;
 
         var kv_specs_buf: [16]KvPagerMod.KvLayerSpec = undefined;
         std.debug.assert(L <= kv_specs_buf.len);
@@ -192,50 +167,27 @@ pub const DFlash2RankRuntime = struct {
         else
             0;
 
-        var arena_bytes: usize = 64 * 1024 + kv_arena_bytes +
-            NUM_BANK_POOLS * (std.mem.alignForward(usize, @max(fixed_snap_stride, 64), 256) + 256);
-        const common_sz = [_]usize{
-            sz_aux,
-            sz_vfh,
-            sz_vlogits,
-            sz_vpreds,
-            sz_vpreds,
-            sz_vpreds,
-            sz_vargmax,
-            sz_vargmax,
-            sz_dlogits,
-            sz_tpart,
-            sz_tpart,
-            sz_cand,
-            sz_cand,
-            sz_dmasks,
+        const bb_dims: Backbone.Dims = .{
+            .max_chunk = max_chunk,
+            .block_size = M,
+            .k_draft = K,
+            .hidden_size = H,
+            .intermediate_size = df_cfg.intermediate_size,
+            .q_rows = @as(usize, df_cfg.num_attention_heads) * df_cfg.head_dim,
+            .kv_rows = @as(usize, df_cfg.num_key_value_heads) * df_cfg.head_dim,
+            .conv_proj_dim = df_cfg.convProjOutDim(),
+            .selector_top_k = df_cfg.selector_top_k,
+            .selector_rank = df_cfg.selector_rank,
         };
-        for (common_sz) |sz| arena_bytes += std.mem.alignForward(usize, @max(sz, 64), 256) + 256;
 
-        const sz_ctx_h = max_chunk * H * 2;
-        const sz_ctx_kv = max_chunk * kv_rows * 2;
-        const sz_q_tok = M * 4;
-        const sz_q_h = M * H * 2;
-        const sz_q_f32 = M * H * 4;
-        const sz_q_delta = M * conv_proj_dim * 2;
-        const sz_q_q = M * q_rows * 2;
-        const sz_q_kv = M * kv_rows * 2;
-        const sz_q_mlp = M * I * 2;
-        const sz_sel_h = K * rank * 2;
-        const sz_edge = K * top_k * top_k * 4;
-        const sz_dtok = K * 4;
-        const sz_rscores = K * top_k * 4;
-
+        var arena_bytes: usize = 64 * 1024 + kv_arena_bytes +
+            NUM_BANK_POOLS * dflash2_core.alignedScratchBytes(fixed_snap_stride) +
+            DraftLogits.requiredBytes(K, v_loc);
+        for ([_]usize{ sz_aux, sz_vfh, sz_vlogits, sz_vpreds, sz_vpreds, sz_vpreds, sz_vargmax, sz_vargmax, sz_dmasks }) |sz| {
+            arena_bytes += dflash2_core.alignedScratchBytes(sz);
+        }
         if (is_rank0) {
-            const r0_sz = [_]usize{
-                sz_ctx_h, sz_ctx_h, sz_ctx_kv, sz_ctx_kv,
-                sz_q_tok, sz_q_h,   sz_q_f32,  sz_q_h,
-                sz_q_delta, sz_q_h, sz_q_f32,
-                sz_q_q,   sz_q_kv,  sz_q_kv,   sz_q_q, sz_q_q, sz_q_h,
-                sz_q_mlp, sz_q_mlp, sz_q_mlp,
-                sz_sel_h, sz_edge,  sz_dtok,   sz_rscores,
-            };
-            for (r0_sz) |sz| arena_bytes += std.mem.alignForward(usize, @max(sz, 64), 256) + 256;
+            arena_bytes += Backbone.requiredBytes(bb_dims) + dflash2_core.alignedScratchBytes(sz_rscores);
         }
 
         const arena = try arena_mod.VramArena.init(device, dev_idx, arena_bytes, mem_kind);
@@ -253,11 +205,7 @@ pub const DFlash2RankRuntime = struct {
             .snap_descs_buf = undefined,
             .snap_descs_host = undefined,
             .verify_preds_host = undefined,
-            .draft_logits_f32 = undefined,
-            .topk_part_val = undefined,
-            .topk_part_idx = undefined,
-            .cand_ids = undefined,
-            .unary_logits = undefined,
+            .dl = undefined,
             .draft_h_masks = undefined,
         };
         errdefer self.arena.deinit(device);
@@ -273,11 +221,7 @@ pub const DFlash2RankRuntime = struct {
         for (0..NUM_BANK_POOLS) |bi| {
             self.snap_pools[bi] = try self.arena.alloc(@max(fixed_snap_stride, 64), 256);
         }
-        self.draft_logits_f32 = try self.arena.alloc(@max(sz_dlogits, 64), 256);
-        self.topk_part_val = try self.arena.alloc(@max(sz_tpart, 64), 256);
-        self.topk_part_idx = try self.arena.alloc(@max(sz_tpart, 64), 256);
-        self.cand_ids = try self.arena.alloc(@max(sz_cand, 64), 256);
-        self.unary_logits = try self.arena.alloc(@max(sz_cand, 64), 256);
+        self.dl = try DraftLogits.alloc(&self.arena, K, v_loc);
         self.draft_h_masks = try self.arena.alloc(@max(sz_dmasks, 64), 256);
 
         if (is_rank0) {
@@ -295,29 +239,7 @@ pub const DFlash2RankRuntime = struct {
             );
             errdefer if (self.kv_pager) |*kp| kp.deinit();
 
-            self.ctx_states = try self.arena.alloc(@max(sz_ctx_h, 64), 256);
-            self.ctx_normed = try self.arena.alloc(@max(sz_ctx_h, 64), 256);
-            self.ctx_k = try self.arena.alloc(@max(sz_ctx_kv, 64), 256);
-            self.ctx_v = try self.arena.alloc(@max(sz_ctx_kv, 64), 256);
-            self.q_tok_ids = try self.arena.alloc(@max(sz_q_tok, 64), 256);
-            self.q_embed = try self.arena.alloc(@max(sz_q_h, 64), 256);
-            self.q_resid_f32 = try self.arena.alloc(@max(sz_q_f32, 64), 256);
-            self.q_h = try self.arena.alloc(@max(sz_q_h, 64), 256);
-            self.q_conv_delta = try self.arena.alloc(@max(sz_q_delta, 64), 256);
-            self.q_conv_in = try self.arena.alloc(@max(sz_q_h, 64), 256);
-            self.q_conv_out_f32 = try self.arena.alloc(@max(sz_q_f32, 64), 256);
-            self.q_q = try self.arena.alloc(@max(sz_q_q, 64), 256);
-            self.q_k = try self.arena.alloc(@max(sz_q_kv, 64), 256);
-            self.q_v = try self.arena.alloc(@max(sz_q_kv, 64), 256);
-            self.q_q_prep = try self.arena.alloc(@max(sz_q_q, 64), 256);
-            self.q_attn_out = try self.arena.alloc(@max(sz_q_q, 64), 256);
-            self.q_proj_out = try self.arena.alloc(@max(sz_q_h, 64), 256);
-            self.q_gate = try self.arena.alloc(@max(sz_q_mlp, 64), 256);
-            self.q_up = try self.arena.alloc(@max(sz_q_mlp, 64), 256);
-            self.q_swiglu = try self.arena.alloc(@max(sz_q_mlp, 64), 256);
-            self.sel_hidden = try self.arena.alloc(@max(sz_sel_h, 64), 256);
-            self.edge_scores = try self.arena.alloc(@max(sz_edge, 64), 256);
-            self.draft_tokens_dev = try self.arena.alloc(@max(sz_dtok, 64), 256);
+            self.bb = try Backbone.alloc(&self.arena, bb_dims);
             self.realized_scores_dev = try self.arena.alloc(@max(sz_rscores, 64), 256);
             self.draft_toks_host = device.allocMem(dev_idx, 256, .host_pinned) catch null;
         }
@@ -562,125 +484,107 @@ pub const DFlash2Runtime = struct {
         return out;
     }
 
-    fn submitMatrix(
-        engine: anytype,
-        rk: anytype,
-        mat: df_weights.DFlash2Matrix,
-        x_va: u64,
-        out_va: u64,
-        m_tokens: u32,
-        out_is_f32: bool,
-        opts: hal.DispatchOpts,
-    ) !void {
-        const gx = (mat.rows + 3) / 4;
-        const gy = (m_tokens + 7) / 8;
-        switch (mat.data) {
-            .w8 => |w8| {
-                const args = abi.Hix2Dflash2W8GemmArgs{
-                    .x_va = x_va,
-                    .w_u8_va = w8.q_u8.va,
-                    .w_scale_va = w8.row_scale.va,
-                    .out_va = out_va,
-                    .m_tokens = m_tokens,
-                    .n_rows = mat.rows,
-                    .k_cols = mat.cols,
-                    .ldx = mat.cols,
-                    .ldo = mat.rows,
-                    .out_is_f32 = if (out_is_f32) 1 else 0,
-                };
-                try engine.device.submitKernelEx(rk.q, rk.k.dflash2.w8_gemm, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, chainOpts(opts, rk.k.dflash2.w8_gemm_chain, m_tokens));
-            },
-            .f16 => |w16| {
-                const args = abi.Hix2Dflash2F16GemmArgs{
-                    .x_va = x_va,
-                    .w_va = w16.va,
-                    .out_va = out_va,
-                    .m_tokens = m_tokens,
-                    .n_rows = mat.rows,
-                    .k_cols = mat.cols,
-                    .ldx = mat.cols,
-                    .ldo = mat.rows,
-                    .out_is_f32 = if (out_is_f32) 1 else 0,
-                    .pad = 0,
-                };
-                try engine.device.submitKernelEx(rk.q, rk.k.dflash2.f16_gemm, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, chainOpts(opts, rk.k.dflash2.f16_gemm_chain, m_tokens));
-            },
-            .fq4, .fitq, .ggml => return error.UnsupportedDFlash2QuantFormat,
-        }
+    fn makeHooks(comptime EngineT: type, comptime RankT: type) type {
+        return struct {
+            const Self = @This();
+            rt: *DFlash2Runtime,
+            engine: EngineT,
+            rk: RankT,
+            graph: ?*hal.AqlGraph,
+
+            pub fn pipeOpts(_: *const Self) hal.DispatchOpts {
+                return q_pipe;
+            }
+
+            pub fn submitKernel(self: *const Self, comptime name: []const u8, grid: [3]u32, block: [3]u32, arg_bytes: []const u8, opts: hal.DispatchOpts, m_tokens: u32) !void {
+                const kern = @field(self.rk.k.dflash2, name);
+                const chain_k = @field(self.rk.k.dflash2, name ++ "_chain");
+                try self.engine.device.submitKernelEx(self.rk.q, kern, grid, block, 0, arg_bytes, null, chainOpts(opts, chain_k, m_tokens));
+            }
+
+            pub fn submitKernelNoChain(self: *const Self, comptime name: []const u8, grid: [3]u32, block: [3]u32, arg_bytes: []const u8, opts: hal.DispatchOpts) !void {
+                const kern = @field(self.rk.k.dflash2, name);
+                try self.engine.device.submitKernelEx(self.rk.q, kern, grid, block, 0, arg_bytes, null, opts);
+            }
+
+            pub fn recordPatch(self: *const Self, off: usize, kind: aql_graph.PatchKind) !void {
+                if (self.graph) |g| try g.recordPatch(0, off, kind);
+            }
+
+            fn submitMat(self: *const Self, mat: df_weights.DFlash2Matrix, x_va: u64, out_va: u64, m: u32, opts: hal.DispatchOpts) !void {
+                if (!try dflash2_core.submitDenseMatrix(self, mat, x_va, out_va, m, false, opts)) {
+                    return error.UnsupportedDFlash2QuantFormat;
+                }
+            }
+
+            fn submitConvMat(
+                self: *const Self,
+                mat: df_weights.DFlash2Matrix,
+                x_va: u64,
+                delta_va: u64,
+                base_va: u64,
+                out_va: u64,
+                m: u32,
+                group_size: u32,
+                conv_proj_dim: u32,
+                opts: hal.DispatchOpts,
+            ) !void {
+                if (!try dflash2_core.submitConvDenseMatrix(self, mat, x_va, delta_va, base_va, out_va, m, m, group_size, conv_proj_dim, 0, false, opts)) {
+                    return error.UnsupportedDFlash2QuantFormat;
+                }
+            }
+
+            pub fn submitCtxKv(self: *const Self, l: usize, x_va: u64, k_va: u64, v_va: u64, m: u32) !void {
+                const lw = self.rt.weights.layers[l];
+                try self.submitMat(lw.k_proj, x_va, k_va, m, q_pipe);
+                try self.submitMat(lw.v_proj, x_va, v_va, m, q_par);
+            }
+
+            pub fn submitConvProj(self: *const Self, l: usize, is_mlp: bool, x_va: u64, out_va: u64, m: u32) !void {
+                const lw = self.rt.weights.layers[l];
+                try self.submitMat(if (is_mlp) lw.mlp_conv_proj else lw.attn_conv_proj, x_va, out_va, m, q_pipe);
+            }
+
+            pub fn submitQkv(self: *const Self, l: usize, x_va: u64, q_va: u64, k_va: u64, v_va: u64, m: u32) !void {
+                const lw = self.rt.weights.layers[l];
+                try self.submitMat(lw.q_proj, x_va, q_va, m, q_pipe);
+                try self.submitMat(lw.k_proj, x_va, k_va, m, q_par);
+                try self.submitMat(lw.v_proj, x_va, v_va, m, q_par);
+            }
+
+            pub fn submitFusedQkv(self: *const Self, l: usize, x_va: u64, delta_va: u64, base_va: u64, q_va: u64, k_va: u64, v_va: u64, m: u32, conv_proj_dim: u32) !void {
+                const lw = self.rt.weights.layers[l];
+                const gs = self.rt.weights.cfg.conv_group_size;
+                try self.submitConvMat(lw.q_proj, x_va, delta_va, base_va, q_va, m, gs, conv_proj_dim, q_pipe);
+                try self.submitConvMat(lw.k_proj, x_va, delta_va, base_va, k_va, m, gs, conv_proj_dim, q_par);
+                try self.submitConvMat(lw.v_proj, x_va, delta_va, base_va, v_va, m, gs, conv_proj_dim, q_par);
+            }
+
+            pub fn submitOProj(self: *const Self, l: usize, x_va: u64, out_va: u64, m: u32) !void {
+                try self.submitMat(self.rt.weights.layers[l].o_proj, x_va, out_va, m, q_pipe);
+            }
+
+            pub fn submitGateUp(self: *const Self, l: usize, x_va: u64, gate_va: u64, up_va: u64, m: u32) !void {
+                const lw = self.rt.weights.layers[l];
+                try self.submitMat(lw.gate_proj, x_va, gate_va, m, q_pipe);
+                try self.submitMat(lw.up_proj, x_va, up_va, m, q_par);
+            }
+
+            pub fn submitFusedGateUp(self: *const Self, l: usize, x_va: u64, delta_va: u64, base_va: u64, gate_va: u64, up_va: u64, m: u32, conv_proj_dim: u32) !void {
+                const lw = self.rt.weights.layers[l];
+                const gs = self.rt.weights.cfg.conv_group_size;
+                try self.submitConvMat(lw.gate_proj, x_va, delta_va, base_va, gate_va, m, gs, conv_proj_dim, q_pipe);
+                try self.submitConvMat(lw.up_proj, x_va, delta_va, base_va, up_va, m, gs, conv_proj_dim, q_par);
+            }
+
+            pub fn submitDownProj(self: *const Self, l: usize, x_va: u64, out_va: u64, m: u32) !void {
+                try self.submitMat(self.rt.weights.layers[l].down_proj, x_va, out_va, m, q_pipe);
+            }
+        };
     }
 
     pub fn canUseFusedConv(cfg: *const df_weights.DFlash2Config) bool {
-        return util.env.getDFlash2FusedConvEnabled() and
-            cfg.conv_kernel_size == 2 and
-            cfg.conv_group_size > 0 and
-            cfg.block_size > 0 and
-            (cfg.hidden_size % cfg.conv_group_size) == 0;
-    }
-
-    fn submitConvMatrix(
-        engine: anytype,
-        rk: anytype,
-        mat: df_weights.DFlash2Matrix,
-        x_va: u64,
-        delta_va: u64,
-        base_va: u64,
-        out_va: u64,
-        m_tokens: u32,
-        block_size: u32,
-        group_size: u32,
-        delta_stride: u32,
-        delta_side_off: u32,
-        out_is_f32: bool,
-        opts: hal.DispatchOpts,
-    ) !void {
-        const gx = (mat.rows + 3) / 4;
-        const gy = (m_tokens + 7) / 8;
-        switch (mat.data) {
-            .w8 => |w8| {
-                const args = abi.Hix2Dflash2ConvW8GemmArgs{
-                    .x_va = x_va,
-                    .delta_va = delta_va,
-                    .base_va = base_va,
-                    .w_u8_va = w8.q_u8.va,
-                    .w_scale_va = w8.row_scale.va,
-                    .out_va = out_va,
-                    .m_tokens = m_tokens,
-                    .n_rows = mat.rows,
-                    .k_cols = mat.cols,
-                    .ldx = mat.cols,
-                    .ldo = mat.rows,
-                    .block_size = block_size,
-                    .group_size = group_size,
-                    .delta_stride = delta_stride,
-                    .delta_side_off = delta_side_off,
-                    .out_is_f32 = if (out_is_f32) 1 else 0,
-                };
-                try engine.device.submitKernelEx(rk.q, rk.k.dflash2.conv_w8_gemm, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
-            },
-            .f16 => |w16| {
-                const args = abi.Hix2Dflash2ConvF16GemmArgs{
-                    .x_va = x_va,
-                    .delta_va = delta_va,
-                    .base_va = base_va,
-                    .w_va = w16.va,
-                    .out_va = out_va,
-                    .m_tokens = m_tokens,
-                    .n_rows = mat.rows,
-                    .k_cols = mat.cols,
-                    .ldx = mat.cols,
-                    .ldo = mat.rows,
-                    .block_size = block_size,
-                    .group_size = group_size,
-                    .delta_stride = delta_stride,
-                    .delta_side_off = delta_side_off,
-                    .out_is_f32 = if (out_is_f32) 1 else 0,
-                    .pad0 = 0,
-                    .pad1 = 0,
-                };
-                try engine.device.submitKernelEx(rk.q, rk.k.dflash2.conv_f16_gemm, .{ gx, gy, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
-            },
-            .fq4, .fitq, .ggml => return error.UnsupportedDFlash2QuantFormat,
-        }
+        return dflash2_core.canUseFusedConv(cfg);
     }
 
     pub fn drainAsyncCtxKv(self: *DFlash2Runtime, engine: anytype) !void {
@@ -730,40 +634,22 @@ pub const DFlash2Runtime = struct {
         try kp.ensureRangeAllLayers(sl_idx, pos_start, count);
         try kp.syncTablesToDevice(engine.device, &rr0.arena);
 
+        const Hooks = makeHooks(@TypeOf(engine), @TypeOf(rk0));
+        const hooks = Hooks{ .rt = self, .engine = engine, .rk = rk0, .graph = null };
         const aux_va = rr0.aux_hidden_buf.va + @as(u64, src_tok_off) * @as(u64, num_aux) * @as(u64, H) * 2;
-        try submitMatrix(engine, rk0, self.weights.fc, aux_va, rr0.ctx_states.va, m, false, q_pipe);
-
-        const rn_args = abi.Hix2Dflash2RmsNormArgs{
-            .x_va = rr0.ctx_states.va,
-            .norm_w_va = self.weights.hidden_norm.va,
-            .out_f16_va = rr0.ctx_normed.va,
-            .m_tokens = m,
-            .hidden_size = H,
-            .x_is_f32 = 0,
-            .eps = cfg.rms_norm_eps,
-        };
-        try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.rmsnorm, .{ m, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rn_args), null, q_pipe);
-
-        for (self.weights.layers, 0..) |lw, l| {
-            try submitMatrix(engine, rk0, lw.k_proj, rr0.ctx_normed.va, rr0.ctx_k.va, m, false, q_pipe);
-            try submitMatrix(engine, rk0, lw.v_proj, rr0.ctx_normed.va, rr0.ctx_v.va, m, false, q_par);
-            const kv_prep = abi.Hix2Dflash2CtxKvPrepArgs{
-                .k_in_va = rr0.ctx_k.va,
-                .v_in_va = rr0.ctx_v.va,
-                .k_norm_w_va = lw.k_norm.va,
-                .kv_pool_va = kp.kv_pool_slices[l].va,
-                .block_table_va = kp.blockTableVaForSeq(l, sl_idx),
-                .m_tokens = m,
-                .pos_start = pos_start,
-                .num_kv_heads = cfg.num_key_value_heads,
-                .head_dim = cfg.head_dim,
-                .block_size = RadixMod.BLOCK_SIZE,
-                .window_size = cfg.sliding_window,
-                .rope_theta = cfg.rope_theta,
-                .eps = cfg.rms_norm_eps,
-            };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.ctx_kv_prep, .{ m, cfg.num_key_value_heads, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&kv_prep), null, q_pipe);
-        }
+        try hooks.submitMat(self.weights.fc, aux_va, rr0.bb.ctx_states.va, m, q_pipe);
+        try dflash2_core.submitContextKvProjection(
+            &hooks,
+            cfg,
+            self.weights.hidden_norm.va,
+            self.weights.layers,
+            kp,
+            &rr0.bb,
+            sl_idx,
+            pos_start,
+            m,
+            RadixMod.BLOCK_SIZE,
+        );
         const sig = if (self.ctx_kv_sig) |*cs| cs else rk0.sig;
         try engine.device.submitBarrier(rk0.q, &.{}, sig);
         self.ctx_kv_inflight = true;
@@ -817,19 +703,14 @@ pub const DFlash2Runtime = struct {
         const rr0 = &self.ranks[0];
         const cfg = &self.weights.cfg;
         const H: u32 = cfg.hidden_size;
-        const I: u32 = cfg.intermediate_size;
         const M: u32 = cfg.block_size;
         const K: u32 = cfg.numDraftTokens();
-        const L: usize = cfg.num_hidden_layers;
-        const conv_proj_dim: u32 = cfg.convProjOutDim();
         const top_k: u32 = cfg.selector_top_k;
-        const rank: u32 = cfg.selector_rank;
         const kp = &(rr0.kv_pager.?);
 
         var q_toks: [MAX_DFLASH2_VERIFY]u32 = undefined;
-        q_toks[0] = anchor_tok;
-        for (1..M) |qi| q_toks[qi] = cfg.mask_token_id;
-        try rr0.arena.copyIn(engine.device, rr0.q_tok_ids, std.mem.sliceAsBytes(q_toks[0..M]));
+        dflash2_core.fillQueryTokens(&q_toks, anchor_tok, M, cfg.mask_token_id);
+        try rr0.arena.copyIn(engine.device, rr0.bb.q_tok_ids, std.mem.sliceAsBytes(q_toks[0..M]));
 
         try kp.ensureRangeAllLayers(sl_idx, pos_start, M);
         try kp.syncTablesToDevice(engine.device, &rr0.arena);
@@ -908,463 +789,173 @@ pub const DFlash2Runtime = struct {
         }
 
         if (!replayed_graph) {
-        const em_args = abi.Hix2Qwen4EmbedInt8Args{
-            .tok_ids_va = rr0.q_tok_ids.va,
-            .row_i8_va = rk0.w.embed_row_i8.va,
-            .row_scale_va = rk0.w.embed_row_scale.va,
-            .out_f16_va = rr0.q_embed.va,
-            .m_tokens = M,
-            .hidden_size = H,
-            .vocab_size = engine.w.mc.vocab_size,
-            .pad = 0,
-        };
-        try engine.device.submitKernelEx(rk0.q, rk0.k.embed_int8, .{ M, H / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&em_args), null, chainOpts(q_pipe, rk0.k.embed_int8_chain, M));
-
-        const er_args = abi.Hix2Dflash2EmbedRmsNormArgs{
-            .embed_va = rr0.q_embed.va,
-            .norm_w_va = self.weights.layers[0].input_layernorm.va,
-            .resid_f32_va = rr0.q_resid_f32.va,
-            .out_f16_va = rr0.q_h.va,
-            .m_tokens = M,
-            .hidden_size = H,
-            .eps = cfg.rms_norm_eps,
-            .scale = cfg.input_embedding_scale,
-        };
-        try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.embed_rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&er_args), null, chainOpts(q_pipe, rk0.k.dflash2.embed_rmsnorm_chain, M));
-
-        const attn_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(cfg.head_dim))));
-        const use_fused_conv = canUseFusedConv(cfg);
-        for (self.weights.layers, 0..) |lw, l| {
-            // Attention conv prepare
-            try submitMatrix(engine, rk0, lw.attn_conv_proj, rr0.q_h.va, rr0.q_conv_delta.va, M, false, q_pipe);
-            if (use_fused_conv) {
-                try submitConvMatrix(engine, rk0, lw.q_proj, rr0.q_h.va, rr0.q_conv_delta.va, lw.attn_conv_base.va, rr0.q_q.va, M, M, cfg.conv_group_size, conv_proj_dim, 0, false, q_pipe);
-                try submitConvMatrix(engine, rk0, lw.k_proj, rr0.q_h.va, rr0.q_conv_delta.va, lw.attn_conv_base.va, rr0.q_k.va, M, M, cfg.conv_group_size, conv_proj_dim, 0, false, q_par);
-                try submitConvMatrix(engine, rk0, lw.v_proj, rr0.q_h.va, rr0.q_conv_delta.va, lw.attn_conv_base.va, rr0.q_v.va, M, M, cfg.conv_group_size, conv_proj_dim, 0, false, q_par);
-            } else {
-                const ac_prep = abi.Hix2Dflash2GroupedConvArgs{
-                    .x_va = rr0.q_h.va,
-                    .delta_va = rr0.q_conv_delta.va,
-                    .base_va = lw.attn_conv_base.va,
-                    .out_va = rr0.q_conv_in.va,
-                    .m_tokens = M,
-                    .hidden_size = H,
-                    .block_size = M,
-                    .group_size = cfg.conv_group_size,
-                    .delta_stride = conv_proj_dim,
-                    .delta_side_off = 0,
-                    .out_is_f32 = 0,
-                    .pad = 0,
-                };
-                try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.grouped_conv, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ac_prep), null, chainOpts(q_pipe, rk0.k.dflash2.grouped_conv_chain, M));
-
-                // QKV projections + norm + RoPE + KV write
-                try submitMatrix(engine, rk0, lw.q_proj, rr0.q_conv_in.va, rr0.q_q.va, M, false, q_pipe);
-                try submitMatrix(engine, rk0, lw.k_proj, rr0.q_conv_in.va, rr0.q_k.va, M, false, q_par);
-                try submitMatrix(engine, rk0, lw.v_proj, rr0.q_conv_in.va, rr0.q_v.va, M, false, q_par);
-            }
-
-            const qkp = abi.Hix2Dflash2QkPrepArgs{
-                .q_in_va = rr0.q_q.va,
-                .k_in_va = rr0.q_k.va,
-                .v_in_va = rr0.q_v.va,
-                .q_norm_w_va = lw.q_norm.va,
-                .k_norm_w_va = lw.k_norm.va,
-                .q_out_va = rr0.q_q_prep.va,
-                .kv_pool_va = kp.kv_pool_slices[l].va,
-                .block_table_va = kp.blockTableVaForSeq(l, sl_idx),
+            const em_args = abi.Hix2Qwen4EmbedInt8Args{
+                .tok_ids_va = rr0.bb.q_tok_ids.va,
+                .row_i8_va = rk0.w.embed_row_i8.va,
+                .row_scale_va = rk0.w.embed_row_scale.va,
+                .out_f16_va = rr0.bb.q_embed.va,
                 .m_tokens = M,
-                .pos_start = pos_start,
-                .num_q_heads = cfg.num_attention_heads,
-                .num_kv_heads = cfg.num_key_value_heads,
-                .head_dim = cfg.head_dim,
-                .block_size = RadixMod.BLOCK_SIZE,
-                .window_size = cfg.sliding_window,
-                .rope_theta = cfg.rope_theta,
-                .eps = cfg.rms_norm_eps,
+                .hidden_size = H,
+                .vocab_size = engine.w.mc.vocab_size,
                 .pad = 0,
             };
-            try engine.device.submitKernelEx(
-                rk0.q,
-                rk0.k.dflash2.qk_prep,
-                .{ M, cfg.num_attention_heads + cfg.num_key_value_heads, 1 },
-                .{ 64, 1, 1 },
-                0,
-                std.mem.asBytes(&qkp),
-                null,
-                chainOpts(q_pipe, rk0.k.dflash2.qk_prep_chain, M),
+            try engine.device.submitKernelEx(rk0.q, rk0.k.embed_int8, .{ M, H / 256, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&em_args), null, chainOpts(q_pipe, rk0.k.embed_int8_chain, M));
+
+            const Hooks = makeHooks(@TypeOf(engine), @TypeOf(rk0));
+            const graph_ptr: ?*hal.AqlGraph = if (capturing_graph) (if (ds.draft_graph) |*g| g else null) else null;
+            const hooks0 = Hooks{ .rt = self, .engine = engine, .rk = rk0, .graph = graph_ptr };
+            try dflash2_core.submitDraftBackbone(
+                &hooks0,
+                cfg,
+                self.weights.layers,
+                self.weights.norm.va,
+                kp,
+                &rr0.bb,
+                sl_idx,
+                pos_start,
+                RadixMod.BLOCK_SIZE,
+                canUseFusedConv(cfg),
             );
-            if (capturing_graph) {
-                if (ds.draft_graph) |*g| {
-                    try g.recordPatch(0, @offsetOf(abi.Hix2Dflash2QkPrepArgs, "pos_start"), .pos_u32);
-                }
-            }
 
-            // GQA Attention
-            const attn_args = abi.Hix2Dflash2AttnArgs{
-                .q_va = rr0.q_q_prep.va,
-                .kv_pool_va = kp.kv_pool_slices[l].va,
-                .block_table_va = kp.blockTableVaForSeq(l, sl_idx),
-                .out_va = rr0.q_attn_out.va,
-                .m_tokens = M,
-                .pos_start = pos_start,
-                .num_q_heads = cfg.num_attention_heads,
-                .num_kv_heads = cfg.num_key_value_heads,
-                .head_dim = cfg.head_dim,
-                .block_size = RadixMod.BLOCK_SIZE,
-                .window_size = cfg.sliding_window,
-                .is_causal = if (cfg.is_causal) 1 else 0,
-                .attn_scale = attn_scale,
-                .pad = 0,
-            };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.attn, .{ M, cfg.num_attention_heads, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&attn_args), null, chainOpts(q_pipe, rk0.k.dflash2.attn_chain, M));
-            if (capturing_graph) {
-                if (ds.draft_graph) |*g| {
-                    try g.recordPatch(0, @offsetOf(abi.Hix2Dflash2AttnArgs, "pos_start"), .pos_u32);
-                }
-            }
-
-            // O proj + attention conv finish + fused FP32 add & post_attention_layernorm
-            try submitMatrix(engine, rk0, lw.o_proj, rr0.q_attn_out.va, rr0.q_proj_out.va, M, false, q_pipe);
-            if (use_fused_conv) {
-                const pan_fused = abi.Hix2Dflash2ConvAddRmsNormArgs{
-                    .x_va = rr0.q_proj_out.va,
-                    .delta_va = rr0.q_conv_delta.va,
-                    .base_va = lw.attn_conv_base.va + @as(u64, cfg.conv_kernel_size) * @as(u64, H) * 2,
-                    .resid_f32_va = rr0.q_resid_f32.va,
-                    .norm_w_va = lw.post_attention_layernorm.va,
-                    .out_f16_va = rr0.q_h.va,
-                    .m_tokens = M,
-                    .hidden_size = H,
-                    .block_size = M,
-                    .group_size = cfg.conv_group_size,
-                    .delta_stride = conv_proj_dim,
-                    .delta_side_off = conv_proj_dim / 2,
-                    .eps = cfg.rms_norm_eps,
-                    .pad = 0,
-                };
-                try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.conv_add_rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pan_fused), null, q_pipe);
+            // Mask slot hidden states: rows 1..M-1 (`K` tokens)
+            const q_h_masks_va: u64 = rr0.bb.q_h.va + @as(u64, H) * 2;
+            if (w == 1) {
+                const v_loc: u32 = rk0.w.sh.vocab_local;
+                const eff_vocab: u32 = @min(cfg.vocab_size, v_loc);
+                try forward.submitLmHead(engine, rk0, q_h_masks_va, rr0.dl.draft_logits_f32.va, K, v_loc, true);
+                try dflash2_core.submitTopk16(&hooks0, &rr0.dl, eff_vocab, K, top_k, cfg.output_multiplier, cfg.final_logit_softcapping);
             } else {
-                const ac_fin = abi.Hix2Dflash2GroupedConvArgs{
-                    .x_va = rr0.q_proj_out.va,
-                    .delta_va = rr0.q_conv_delta.va,
-                    .base_va = lw.attn_conv_base.va + @as(u64, cfg.conv_kernel_size) * @as(u64, H) * 2,
-                    .out_va = rr0.q_conv_out_f32.va,
-                    .m_tokens = M,
-                    .hidden_size = H,
-                    .block_size = M,
-                    .group_size = cfg.conv_group_size,
-                    .delta_stride = conv_proj_dim,
-                    .delta_side_off = conv_proj_dim / 2,
-                    .out_is_f32 = 1,
-                    .pad = 0,
-                };
-                try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.grouped_conv, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ac_fin), null, chainOpts(q_pipe, rk0.k.dflash2.grouped_conv_chain, M));
+                // TP > 1: P2P-broadcast mask hidden states on GPU, compute local top-16 per rank, P2P-push & merge on rank 0.
+                const tg = &(engine.tp_group.?);
+                const mask_bytes: u32 = K * H * 2;
 
-                const pan_args = abi.Hix2Dflash2AddRmsNormArgs{
-                    .delta_f32_va = rr0.q_conv_out_f32.va,
-                    .resid_f32_va = rr0.q_resid_f32.va,
-                    .norm_w_va = lw.post_attention_layernorm.va,
-                    .out_f16_va = rr0.q_h.va,
-                    .m_tokens = M,
-                    .hidden_size = H,
-                    .eps = cfg.rms_norm_eps,
-                    .pad = 0,
-                };
-                try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.add_rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&pan_args), null, chainOpts(q_pipe, rk0.k.dflash2.add_rmsnorm_chain, M));
-            }
-
-            // MLP conv prepare
-            try submitMatrix(engine, rk0, lw.mlp_conv_proj, rr0.q_h.va, rr0.q_conv_delta.va, M, false, q_pipe);
-            if (use_fused_conv) {
-                try submitConvMatrix(engine, rk0, lw.gate_proj, rr0.q_h.va, rr0.q_conv_delta.va, lw.mlp_conv_base.va, rr0.q_gate.va, M, M, cfg.conv_group_size, conv_proj_dim, 0, false, q_pipe);
-                try submitConvMatrix(engine, rk0, lw.up_proj, rr0.q_h.va, rr0.q_conv_delta.va, lw.mlp_conv_base.va, rr0.q_up.va, M, M, cfg.conv_group_size, conv_proj_dim, 0, false, q_par);
-            } else {
-                const mc_prep = abi.Hix2Dflash2GroupedConvArgs{
-                    .x_va = rr0.q_h.va,
-                    .delta_va = rr0.q_conv_delta.va,
-                    .base_va = lw.mlp_conv_base.va,
-                    .out_va = rr0.q_conv_in.va,
-                    .m_tokens = M,
-                    .hidden_size = H,
-                    .block_size = M,
-                    .group_size = cfg.conv_group_size,
-                    .delta_stride = conv_proj_dim,
-                    .delta_side_off = 0,
-                    .out_is_f32 = 0,
-                    .pad = 0,
-                };
-                try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.grouped_conv, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mc_prep), null, chainOpts(q_pipe, rk0.k.dflash2.grouped_conv_chain, M));
-
-                // SwiGLU MLP
-                try submitMatrix(engine, rk0, lw.gate_proj, rr0.q_conv_in.va, rr0.q_gate.va, M, false, q_pipe);
-                try submitMatrix(engine, rk0, lw.up_proj, rr0.q_conv_in.va, rr0.q_up.va, M, false, q_par);
-            }
-            const sw_args = abi.Hix2Dflash2SwigluArgs{
-                .gate_va = rr0.q_gate.va,
-                .up_va = rr0.q_up.va,
-                .out_va = rr0.q_swiglu.va,
-                .n_elems = M * I,
-                .pad = 0,
-            };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.swiglu, .{ (M * I + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, chainOpts(q_pipe, rk0.k.dflash2.swiglu_chain, M));
-            try submitMatrix(engine, rk0, lw.down_proj, rr0.q_swiglu.va, rr0.q_proj_out.va, M, false, q_pipe);
-
-            // MLP conv finish + fused FP32 add & next layer input_layernorm (or final norm)
-            const next_nw_va: u64 = if (l + 1 < L) self.weights.layers[l + 1].input_layernorm.va else self.weights.norm.va;
-            if (use_fused_conv) {
-                const nxt_fused = abi.Hix2Dflash2ConvAddRmsNormArgs{
-                    .x_va = rr0.q_proj_out.va,
-                    .delta_va = rr0.q_conv_delta.va,
-                    .base_va = lw.mlp_conv_base.va + @as(u64, cfg.conv_kernel_size) * @as(u64, H) * 2,
-                    .resid_f32_va = rr0.q_resid_f32.va,
-                    .norm_w_va = next_nw_va,
-                    .out_f16_va = rr0.q_h.va,
-                    .m_tokens = M,
-                    .hidden_size = H,
-                    .block_size = M,
-                    .group_size = cfg.conv_group_size,
-                    .delta_stride = conv_proj_dim,
-                    .delta_side_off = conv_proj_dim / 2,
-                    .eps = cfg.rms_norm_eps,
-                    .pad = 0,
-                };
-                try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.conv_add_rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&nxt_fused), null, q_pipe);
-            } else {
-                const mc_fin = abi.Hix2Dflash2GroupedConvArgs{
-                    .x_va = rr0.q_proj_out.va,
-                    .delta_va = rr0.q_conv_delta.va,
-                    .base_va = lw.mlp_conv_base.va + @as(u64, cfg.conv_kernel_size) * @as(u64, H) * 2,
-                    .out_va = rr0.q_conv_out_f32.va,
-                    .m_tokens = M,
-                    .hidden_size = H,
-                    .block_size = M,
-                    .group_size = cfg.conv_group_size,
-                    .delta_stride = conv_proj_dim,
-                    .delta_side_off = conv_proj_dim / 2,
-                    .out_is_f32 = 1,
-                    .pad = 0,
-                };
-                try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.grouped_conv, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mc_fin), null, chainOpts(q_pipe, rk0.k.dflash2.grouped_conv_chain, M));
-
-                const nxt_args = abi.Hix2Dflash2AddRmsNormArgs{
-                    .delta_f32_va = rr0.q_conv_out_f32.va,
-                    .resid_f32_va = rr0.q_resid_f32.va,
-                    .norm_w_va = next_nw_va,
-                    .out_f16_va = rr0.q_h.va,
-                    .m_tokens = M,
-                    .hidden_size = H,
-                    .eps = cfg.rms_norm_eps,
-                    .pad = 0,
-                };
-                try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.add_rmsnorm, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&nxt_args), null, chainOpts(q_pipe, rk0.k.dflash2.add_rmsnorm_chain, M));
-            }
-        }
-
-        // Mask slot hidden states: rows 1..M-1 (`K` tokens)
-        const q_h_masks_va: u64 = rr0.q_h.va + @as(u64, H) * 2;
-        if (w == 1) {
-            const v_loc: u32 = rk0.w.sh.vocab_local;
-            const eff_vocab: u32 = @min(cfg.vocab_size, v_loc);
-            try forward.submitLmHead(engine, rk0, q_h_masks_va, rr0.draft_logits_f32.va, K, v_loc, true);
-            const num_parts: u32 = @min(@as(u32, 256), @max(@as(u32, 1), (eff_vocab + 1023) / 1024));
-            const tk_args = abi.Hix2Dflash2TopkArgs{
-                .logits_va = rr0.draft_logits_f32.va,
-                .part_val_va = rr0.topk_part_val.va,
-                .part_idx_va = rr0.topk_part_idx.va,
-                .out_ids_va = rr0.cand_ids.va,
-                .out_vals_va = rr0.unary_logits.va,
-                .vocab_size = eff_vocab,
-                .num_steps = K,
-                .num_parts = num_parts,
-                .top_k = top_k,
-                .output_multiplier = cfg.output_multiplier,
-                .softcap = cfg.final_logit_softcapping,
-            };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.topk16_part, .{ num_parts, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args), null, chainOpts(q_pipe, rk0.k.dflash2.topk16_part_chain, K));
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.topk16_final, .{ 1, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args), null, chainOpts(q_pipe, rk0.k.dflash2.topk16_final_chain, K));
-        } else {
-            // TP > 1: P2P-broadcast mask hidden states on GPU, compute local top-16 per rank, P2P-push & merge on rank 0.
-            const tg = &(engine.tp_group.?);
-            const mask_bytes: u32 = K * H * 2;
-            const n_parts_0: u32 = @min(@as(u32, 256), @max(@as(u32, 1), (rk0.w.sh.vocab_local + 1023) / 1024));
-
-            // Rank 0 branch (already in ds.draft_graph if capturing_graph)
-            const bc0_args = abi.Hix2Dflash2TpBcastArgs{
-                .p2p_state_va = tg.state_vas[0],
-                .src_va = q_h_masks_va,
-                .dst_va = q_h_masks_va,
-                .n_bytes = mask_bytes,
-                .pad = 0,
-            };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.tp_bcast, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&bc0_args), null, q_pipe);
-            try forward.submitLmHead(engine, rk0, q_h_masks_va, rr0.draft_logits_f32.va, K, rk0.w.sh.vocab_local, true);
-            const tk0_args = abi.Hix2Dflash2TopkArgs{
-                .logits_va = rr0.draft_logits_f32.va,
-                .part_val_va = rr0.topk_part_val.va,
-                .part_idx_va = rr0.topk_part_idx.va,
-                .out_ids_va = rr0.cand_ids.va,
-                .out_vals_va = rr0.unary_logits.va,
-                .vocab_size = rk0.w.sh.vocab_local,
-                .num_steps = K,
-                .num_parts = n_parts_0,
-                .top_k = top_k,
-                .output_multiplier = cfg.output_multiplier,
-                .softcap = cfg.final_logit_softcapping,
-            };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.topk16_part, .{ n_parts_0, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk0_args), null, chainOpts(q_pipe, rk0.k.dflash2.topk16_part_chain, K));
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.topk16_final, .{ 1, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk0_args), null, chainOpts(q_pipe, rk0.k.dflash2.topk16_final_chain, K));
-            const mg0_args = abi.Hix2Dflash2TpTopkMergeArgs{
-                .p2p_state_va = tg.state_vas[0],
-                .in_ids_va = rr0.cand_ids.va,
-                .in_vals_va = rr0.unary_logits.va,
-                .out_ids_va = rr0.cand_ids.va,
-                .out_vals_va = rr0.unary_logits.va,
-                .vocab_start = rk0.w.sh.vocab_start,
-                .vocab_size = cfg.vocab_size,
-                .num_steps = K,
-                .top_k = top_k,
-            };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.tp_topk16_merge, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mg0_args), null, q_pipe);
-
-            // Peer ranks 1..w-1
-            for (1..w) |r| {
-                const rk = engine.rankAt(r);
-                const rr = &self.ranks[r];
-                if (capturing_graph) {
-                    ds.peer_draft_graphs[r - 1] = try hal.AqlGraph.init(self.allocator, engine.device, rk.dev_idx, 16 * 1024);
-                    try engine.device.beginGraphCapture(rk.q, &(ds.peer_draft_graphs[r - 1].?));
-                    capturing_peer_graphs[r - 1] = true;
-                    if (util.env.getAqlChainEnabled() and (M <= hal.MAX_AQL_CHAIN_M)) {
-                        try ds.peer_draft_graphs[r - 1].?.enableChain(engine.device.gpuInfo(rk.dev_idx));
-                    }
-                }
-                const bc_args = abi.Hix2Dflash2TpBcastArgs{
-                    .p2p_state_va = tg.state_vas[r],
-                    .src_va = 0,
-                    .dst_va = rr.draft_h_masks.va,
+                const bc0_args = abi.Hix2Dflash2TpBcastArgs{
+                    .p2p_state_va = tg.state_vas[0],
+                    .src_va = q_h_masks_va,
+                    .dst_va = q_h_masks_va,
                     .n_bytes = mask_bytes,
                     .pad = 0,
                 };
-                try engine.device.submitKernelEx(rk.q, rk.k.dflash2.tp_bcast, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&bc_args), null, q_pipe);
-                const v_loc: u32 = rk.w.sh.vocab_local;
-                try forward.submitLmHead(engine, rk, rr.draft_h_masks.va, rr.draft_logits_f32.va, K, v_loc, true);
-                const num_parts: u32 = @min(@as(u32, 256), @max(@as(u32, 1), (v_loc + 1023) / 1024));
-                const tk_args = abi.Hix2Dflash2TopkArgs{
-                    .logits_va = rr.draft_logits_f32.va,
-                    .part_val_va = rr.topk_part_val.va,
-                    .part_idx_va = rr.topk_part_idx.va,
-                    .out_ids_va = rr.cand_ids.va,
-                    .out_vals_va = rr.unary_logits.va,
-                    .vocab_size = v_loc,
-                    .num_steps = K,
-                    .num_parts = num_parts,
-                    .top_k = top_k,
-                    .output_multiplier = cfg.output_multiplier,
-                    .softcap = cfg.final_logit_softcapping,
-                };
-                try engine.device.submitKernelEx(rk.q, rk.k.dflash2.topk16_part, .{ num_parts, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args), null, chainOpts(q_pipe, rk.k.dflash2.topk16_part_chain, K));
-                try engine.device.submitKernelEx(rk.q, rk.k.dflash2.topk16_final, .{ 1, K, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tk_args), null, chainOpts(q_pipe, rk.k.dflash2.topk16_final_chain, K));
-                const mg_args = abi.Hix2Dflash2TpTopkMergeArgs{
-                    .p2p_state_va = tg.state_vas[r],
-                    .in_ids_va = rr.cand_ids.va,
-                    .in_vals_va = rr.unary_logits.va,
-                    .out_ids_va = 0,
-                    .out_vals_va = 0,
-                    .vocab_start = rk.w.sh.vocab_start,
+                try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.tp_bcast, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&bc0_args), null, q_pipe);
+                try forward.submitLmHead(engine, rk0, q_h_masks_va, rr0.dl.draft_logits_f32.va, K, rk0.w.sh.vocab_local, true);
+                try dflash2_core.submitTopk16(&hooks0, &rr0.dl, rk0.w.sh.vocab_local, K, top_k, cfg.output_multiplier, cfg.final_logit_softcapping);
+                const mg0_args = abi.Hix2Dflash2TpTopkMergeArgs{
+                    .p2p_state_va = tg.state_vas[0],
+                    .in_ids_va = rr0.dl.cand_ids.va,
+                    .in_vals_va = rr0.dl.unary_logits.va,
+                    .out_ids_va = rr0.dl.cand_ids.va,
+                    .out_vals_va = rr0.dl.unary_logits.va,
+                    .vocab_start = rk0.w.sh.vocab_start,
                     .vocab_size = cfg.vocab_size,
                     .num_steps = K,
                     .top_k = top_k,
                 };
-                try engine.device.submitKernelEx(rk.q, rk.k.dflash2.tp_topk16_merge, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mg_args), null, q_pipe);
-                if (capturing_graph) {
-                    try engine.device.endGraphCapture(rk.q);
-                    capturing_peer_graphs[r - 1] = false;
-                } else {
-                    try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
-                }
-            }
-        }
+                try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.tp_topk16_merge, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mg0_args), null, q_pipe);
 
-        // Candidate selector projection & edge scoring
-        try submitMatrix(engine, rk0, self.weights.selector_hidden_proj, q_h_masks_va, rr0.sel_hidden.va, K, false, q_pipe);
-        const pred_parts = try self.weights.selector_pred_cb.w8Parts();
-        const succ_parts = try self.weights.selector_succ_cb.w8Parts();
-        const se_args = abi.Hix2Dflash2ScoreEdgesArgs{
-            .pred_cb_va = pred_parts.data_va,
-            .pred_scale_va = pred_parts.scale_va,
-            .succ_cb_va = succ_parts.data_va,
-            .succ_scale_va = succ_parts.scale_va,
-            .cand_ids_va = rr0.cand_ids.va,
-            .unary_va = rr0.unary_logits.va,
-            .hidden_va = rr0.sel_hidden.va,
-            .out_scores_va = rr0.edge_scores.va,
-            .vocab_size = cfg.vocab_size,
-            .num_steps = K,
-            .top_k = top_k,
-            .rank = rank,
-            .anchor_tok = anchor_tok,
-            .pad = 0,
-        };
-        try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.score_edges, .{ K, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&se_args), null, chainOpts(q_pipe, rk0.k.dflash2.score_edges_chain, K));
-        if (capturing_graph) {
-            if (ds.draft_graph) |*g| {
-                try g.recordPatch(0, @offsetOf(abi.Hix2Dflash2ScoreEdgesArgs, "anchor_tok"), .tok_u32);
-            }
-        }
-
-        if (!is_stoch) {
-            const walk_out_va = if (rr0.draft_toks_host) |b| b.va else rr0.draft_tokens_dev.va;
-            const sw_args = abi.Hix2Dflash2SelectorWalkArgs{
-                .scores_va = rr0.edge_scores.va,
-                .cand_ids_va = rr0.cand_ids.va,
-                .out_tokens_va = walk_out_va,
-                .out_realized_va = 0,
-                .num_steps = K,
-                .top_k = top_k,
-                .pad0 = 0,
-                .pad1 = 0,
-            };
-            try engine.device.submitKernelEx(rk0.q, rk0.k.dflash2.selector_walk, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, chainOpts(q_pipe, rk0.k.dflash2.selector_walk_chain, K));
-        }
-        if (capturing_graph) {
-            try engine.device.endGraphCapture(rk0.q);
-            capturing_graph = false;
-            const dg = &(ds.draft_graph.?);
-            try graph_sink.validateBeforeReplay(dg);
-            if (w > 1) {
-                for (1..w) |r| {
-                    try graph_sink.validateBeforeReplay(&(ds.peer_draft_graphs[r - 1].?));
-                }
-            }
-            dg.prepareChainReplay();
-            try engine.device.replayGraph(rk0.q, dg, rk0.sig);
-            _ = try graph_sink.markReplayed(dg, true);
-            if (w > 1) {
                 for (1..w) |r| {
                     const rk = engine.rankAt(r);
-                    const pg = &(ds.peer_draft_graphs[r - 1].?);
-                    pg.prepareChainReplay();
-                    try engine.device.replayGraph(rk.q, pg, rk.sig);
+                    const rr = &self.ranks[r];
+                    if (capturing_graph) {
+                        ds.peer_draft_graphs[r - 1] = try hal.AqlGraph.init(self.allocator, engine.device, rk.dev_idx, 16 * 1024);
+                        try engine.device.beginGraphCapture(rk.q, &(ds.peer_draft_graphs[r - 1].?));
+                        capturing_peer_graphs[r - 1] = true;
+                        if (util.env.getAqlChainEnabled() and (M <= hal.MAX_AQL_CHAIN_M)) {
+                            try ds.peer_draft_graphs[r - 1].?.enableChain(engine.device.gpuInfo(rk.dev_idx));
+                        }
+                    }
+                    const bc_args = abi.Hix2Dflash2TpBcastArgs{
+                        .p2p_state_va = tg.state_vas[r],
+                        .src_va = 0,
+                        .dst_va = rr.draft_h_masks.va,
+                        .n_bytes = mask_bytes,
+                        .pad = 0,
+                    };
+                    try engine.device.submitKernelEx(rk.q, rk.k.dflash2.tp_bcast, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&bc_args), null, q_pipe);
+                    try forward.submitLmHead(engine, rk, rr.draft_h_masks.va, rr.dl.draft_logits_f32.va, K, rk.w.sh.vocab_local, true);
+                    const peer_hooks = Hooks{ .rt = self, .engine = engine, .rk = rk, .graph = null };
+                    try dflash2_core.submitTopk16(&peer_hooks, &rr.dl, rk.w.sh.vocab_local, K, top_k, cfg.output_multiplier, cfg.final_logit_softcapping);
+                    const mg_args = abi.Hix2Dflash2TpTopkMergeArgs{
+                        .p2p_state_va = tg.state_vas[r],
+                        .in_ids_va = rr.dl.cand_ids.va,
+                        .in_vals_va = rr.dl.unary_logits.va,
+                        .out_ids_va = 0,
+                        .out_vals_va = 0,
+                        .vocab_start = rk.w.sh.vocab_start,
+                        .vocab_size = cfg.vocab_size,
+                        .num_steps = K,
+                        .top_k = top_k,
+                    };
+                    try engine.device.submitKernelEx(rk.q, rk.k.dflash2.tp_topk16_merge, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mg_args), null, q_pipe);
+                    if (capturing_graph) {
+                        try engine.device.endGraphCapture(rk.q);
+                        capturing_peer_graphs[r - 1] = false;
+                    } else {
+                        try engine.device.submitBarrier(rk.q, &.{}, rk.sig);
+                    }
                 }
             }
-            for (0..w) |r| {
-                const rk = engine.rankAt(r);
-                try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+
+            // Candidate selector projection, edge scoring, and greedy walk
+            try hooks0.submitMat(self.weights.selector_hidden_proj, q_h_masks_va, rr0.bb.sel_hidden.va, K, q_pipe);
+            const pred_parts = try self.weights.selector_pred_cb.w8Parts();
+            const succ_parts = try self.weights.selector_succ_cb.w8Parts();
+            const walk_out_va = if (rr0.draft_toks_host) |b| b.va else rr0.bb.draft_tokens_dev.va;
+            try dflash2_core.submitSelectorEdgesAndWalk(
+                &hooks0,
+                pred_parts.data_va,
+                pred_parts.scale_va,
+                succ_parts.data_va,
+                succ_parts.scale_va,
+                rr0.dl.cand_ids.va,
+                rr0.dl.unary_logits.va,
+                rr0.bb.sel_hidden.va,
+                rr0.bb.edge_scores.va,
+                walk_out_va,
+                cfg.vocab_size,
+                K,
+                top_k,
+                cfg.selector_rank,
+                anchor_tok,
+                is_stoch,
+            );
+            if (capturing_graph) {
+                try engine.device.endGraphCapture(rk0.q);
+                capturing_graph = false;
+                const dg = &(ds.draft_graph.?);
+                try graph_sink.validateBeforeReplay(dg);
+                if (w > 1) {
+                    for (1..w) |r| {
+                        try graph_sink.validateBeforeReplay(&(ds.peer_draft_graphs[r - 1].?));
+                    }
+                }
+                dg.prepareChainReplay();
+                try engine.device.replayGraph(rk0.q, dg, rk0.sig);
+                _ = try graph_sink.markReplayed(dg, true);
+                if (w > 1) {
+                    for (1..w) |r| {
+                        const rk = engine.rankAt(r);
+                        const pg = &(ds.peer_draft_graphs[r - 1].?);
+                        pg.prepareChainReplay();
+                        try engine.device.replayGraph(rk.q, pg, rk.sig);
+                    }
+                }
+                for (0..w) |r| {
+                    const rk = engine.rankAt(r);
+                    try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                }
+                if (w > 1) {
+                    if (engine.tp_group) |*tg| try tg.checkAbort();
+                }
+            } else {
+                try engine.device.submitBarrier(rk0.q, &.{}, rk0.sig);
+                for (0..w) |r| {
+                    const rk = engine.rankAt(r);
+                    try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+                }
+                if (w > 1) {
+                    if (engine.tp_group) |*tg| try tg.checkAbort();
+                }
             }
-            if (w > 1) {
-                if (engine.tp_group) |*tg| try tg.checkAbort();
-            }
-        } else {
-            try engine.device.submitBarrier(rk0.q, &.{}, rk0.sig);
-            for (0..w) |r| {
-                const rk = engine.rankAt(r);
-                try engine.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
-            }
-            if (w > 1) {
-                if (engine.tp_group) |*tg| try tg.checkAbort();
-            }
-        }
         } // end if (!replayed_graph)
 
         if (!is_stoch) {
@@ -1374,8 +965,8 @@ pub const DFlash2Runtime = struct {
                 @memcpy(out_draft_toks[0..K], ptr[0..K]);
             } else {
                 try rr0.arena.copyOut(engine.device, std.mem.sliceAsBytes(out_draft_toks[0..K]), .{
-                    .va = rr0.draft_tokens_dev.va,
-                    .offset = rr0.draft_tokens_dev.offset,
+                    .va = rr0.bb.draft_tokens_dev.va,
+                    .offset = rr0.bb.draft_tokens_dev.offset,
                     .size = @as(usize, K) * 4,
                 });
             }
@@ -1384,29 +975,63 @@ pub const DFlash2Runtime = struct {
             const n_cands = @as(usize, K) * @as(usize, top_k);
             const n_scores = n_cands * @as(usize, top_k);
             try rr0.arena.copyOut(engine.device, std.mem.sliceAsBytes(host_scores[0..n_scores]), .{
-                .va = rr0.edge_scores.va,
-                .offset = rr0.edge_scores.offset,
+                .va = rr0.bb.edge_scores.va,
+                .offset = rr0.bb.edge_scores.offset,
                 .size = n_scores * 4,
             });
             try rr0.arena.copyOut(engine.device, std.mem.sliceAsBytes(out_cand_ids[0..n_cands]), .{
-                .va = rr0.cand_ids.va,
-                .offset = rr0.cand_ids.offset,
+                .va = rr0.dl.cand_ids.va,
+                .offset = rr0.dl.cand_ids.offset,
                 .size = n_cands * 4,
             });
-
-            var q_probs: [MAX_TOPK]f64 = undefined;
-            var q_tmp_idx: [MAX_TOPK]usize = undefined;
-            var prev_idx: usize = 0;
-            for (0..K) |s| {
-                const s_row = host_scores[(s * top_k + prev_idx) * top_k ..][0..top_k];
-                @memcpy(out_realized_scores[s * top_k ..][0..top_k], s_row);
-                spec.softmaxTempF64(s_row, @floatCast(sampling.temperature), q_probs[0..top_k]);
-                spec.applyTopKTopP(q_probs[0..top_k], sampling.top_k, @floatCast(sampling.top_p), q_tmp_idx[0..top_k]);
-                const picked = spec.sampleCategorical(q_probs[0..top_k], &self.prng_state);
-                out_draft_toks[s] = out_cand_ids[s * top_k + picked];
-                prev_idx = picked;
-            }
+            dflash2_core.sampleDraftFromHostScores(
+                host_scores[0..n_scores],
+                out_cand_ids[0..n_cands],
+                K,
+                top_k,
+                sampling.temperature,
+                sampling.top_k,
+                sampling.top_p,
+                &self.prng_state,
+                out_draft_toks[0..K],
+                out_realized_scores[0..n_cands],
+            );
         }
+    }
+
+    fn verifyDraftOutcome(
+        self: *DFlash2Runtime,
+        engine: anytype,
+        is_stoch: bool,
+        draft_toks: []const u32,
+        ver_preds: []const u32,
+        cand_ids_host: []const u32,
+        realized_scores_host: []const f32,
+        ver_n: usize,
+        vocab_size: usize,
+        sampling: api.SamplingParams,
+    ) !spec.VerifyResult {
+        if (!is_stoch) {
+            return spec.driver.verifyGreedyPreds(draft_toks, ver_preds[0..ver_n]);
+        }
+        const top_k: usize = self.weights.cfg.selector_top_k;
+        const t_logits = self.target_logits_host[0 .. ver_n * vocab_size];
+        try self.copyVerifyLogits(engine, t_logits, ver_n);
+        return try spec.verifyStochasticSparseTopKWithScratch(
+            self.allocator,
+            &self.verify_scratch,
+            draft_toks,
+            cand_ids_host[0 .. draft_toks.len * top_k],
+            realized_scores_host[0 .. draft_toks.len * top_k],
+            top_k,
+            t_logits,
+            vocab_size,
+            engine.w.mc.final_logit_softcapping,
+            @floatCast(sampling.temperature),
+            sampling.top_k,
+            @floatCast(sampling.top_p),
+            &self.prng_state,
+        );
     }
 
     pub fn runDecodeSpecStep(
@@ -1628,31 +1253,10 @@ pub const DFlash2Runtime = struct {
 
             if (!is_stoch) {
                 for (0..ver_n) |ti| ver_preds[ti] = vres_mega.preds[ti];
-                const vr = spec.driver.verifyGreedyPreds(draft_toks[0..k_draft], ver_preds[0..ver_n]);
-                n_accepted = vr.n_accepted;
-                bonus_or_fix_tok = vr.bonus_or_fix_tok;
-            } else {
-                const top_k: usize = self.weights.cfg.selector_top_k;
-                const t_logits = self.target_logits_host[0 .. ver_n * vocab_size];
-                try self.copyVerifyLogits(engine, t_logits, ver_n);
-                const vres = try spec.verifyStochasticSparseTopKWithScratch(
-                    self.allocator,
-                    &self.verify_scratch,
-                    draft_toks[0..k_draft],
-                    cand_ids_host[0 .. k_draft * top_k],
-                    realized_scores_host[0 .. k_draft * top_k],
-                    top_k,
-                    t_logits,
-                    vocab_size,
-                    mc.final_logit_softcapping,
-                    @floatCast(sl.sampling.temperature),
-                    sl.sampling.top_k,
-                    @floatCast(sl.sampling.top_p),
-                    &self.prng_state,
-                );
-                n_accepted = vres.n_accepted;
-                bonus_or_fix_tok = vres.bonus_or_fix_tok;
             }
+            const vres = try self.verifyDraftOutcome(engine, is_stoch, draft_toks[0..k_draft], &ver_preds, &cand_ids_host, &realized_scores_host, ver_n, vocab_size, sl.sampling);
+            n_accepted = vres.n_accepted;
+            bonus_or_fix_tok = vres.bonus_or_fix_tok;
 
             commit_n = n_accepted + 1;
             spec.driver.recordSpecStep(engine, sl.req_id, k_draft, n_accepted);
@@ -1723,31 +1327,10 @@ pub const DFlash2Runtime = struct {
 
             if (!is_stoch) {
                 try spec.driver.readVerifyPreds(engine.device, &self.ranks[0], ver_preds[0..ver_n]);
-                const vr = spec.driver.verifyGreedyPreds(draft_toks[0..k_draft], ver_preds[0..ver_n]);
-                n_accepted = vr.n_accepted;
-                bonus_or_fix_tok = vr.bonus_or_fix_tok;
-            } else {
-                const top_k: usize = self.weights.cfg.selector_top_k;
-                const t_logits = self.target_logits_host[0 .. ver_n * vocab_size];
-                try self.copyVerifyLogits(engine, t_logits, ver_n);
-                const vres = try spec.verifyStochasticSparseTopKWithScratch(
-                    self.allocator,
-                    &self.verify_scratch,
-                    draft_toks[0..k_draft],
-                    cand_ids_host[0 .. k_draft * top_k],
-                    realized_scores_host[0 .. k_draft * top_k],
-                    top_k,
-                    t_logits,
-                    vocab_size,
-                    engine.w.mc.final_logit_softcapping,
-                    @floatCast(sl.sampling.temperature),
-                    sl.sampling.top_k,
-                    @floatCast(sl.sampling.top_p),
-                    &self.prng_state,
-                );
-                n_accepted = vres.n_accepted;
-                bonus_or_fix_tok = vres.bonus_or_fix_tok;
             }
+            const vres = try self.verifyDraftOutcome(engine, is_stoch, draft_toks[0..k_draft], &ver_preds, &cand_ids_host, &realized_scores_host, ver_n, vocab_size, sl.sampling);
+            n_accepted = vres.n_accepted;
+            bonus_or_fix_tok = vres.bonus_or_fix_tok;
 
             commit_n = n_accepted + 1;
             spec.driver.recordSpecStep(engine, sl.req_id, k_draft, n_accepted);

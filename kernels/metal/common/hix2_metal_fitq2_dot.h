@@ -84,6 +84,21 @@ static inline int32_t kir_metal_fitq2_dot16_s16_u4(
     return (int32_t(s.x) + int32_t(s.y)) + (int32_t(s.z) + int32_t(s.w));
 }
 
+// Same exact 16-bit integer dot-product reading pre-unpacked threadgroup short4 activations
+// (eliminates redundant per-row char4->short4 unpacks when 16 row threads share xi[kt]).
+static inline int32_t kir_metal_fitq2_dot16_s16_tgx(
+    short4 qs0,
+    short4 qs1,
+    short4 qs2,
+    short4 qs3,
+    threadgroup const short4* x_tg4) {
+    short4 s = qs0 * x_tg4[0];
+    s += qs1 * x_tg4[1];
+    s += qs2 * x_tg4[2];
+    s += qs3 * x_tg4[3];
+    return (int32_t(s.x) + int32_t(s.y)) + (int32_t(s.z) + int32_t(s.w));
+}
+
 static inline float kir_metal_fitq2_blk_contrib_i32(
     int32_t dot_i,
     float shift_c,

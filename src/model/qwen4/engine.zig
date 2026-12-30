@@ -3548,9 +3548,11 @@ pub const Qwen4Engine = struct {
     }
 
     fn shouldCapturePrefillCheckpoint(self: *const Qwen4Engine, sl: *const types.Qwen4SeqSlot, is_last: bool) bool {
+        if (!self.allRanksHaveVramSnap()) return false;
         if (sl.vis_emb.len > 0 or sl.mrope_pos.len > 0 or sl.rope_delta != 0) return false;
         if (sl.processed_pos <= sl.cached_prefix_len) return false;
         if (sl.processed_pos % RadixMod.BLOCK_SIZE != 0) return false;
+        if (weights.Qwen4PrefixSnapshot.compBytesForPrefix(&self.w.mc, sl.processed_pos) > self.effectiveMaxCompBytes()) return false;
         if (is_last) return true;
         if (sl.prompt_len > RadixMod.BLOCK_SIZE) {
             const end_boundary = ((sl.prompt_len - 1) / RadixMod.BLOCK_SIZE) * RadixMod.BLOCK_SIZE;
@@ -4347,11 +4349,10 @@ pub const Qwen4Engine = struct {
             if (budget == 0) break;
             if (sl.mrope_pos.len > 0) has_mm_prefill = true;
             var target_end: usize = sl.prompt_len;
-            if (self.radix != null and (self.allRanksHaveVramSnap() or sl.prompt_len <= 512)) {
+            if (self.radix != null and self.allRanksHaveVramSnap()) {
                 if (self.nextPrefillCheckpoint(sl, n_decode > 0)) |cp| {
-                    const cp_in_vram = self.allRanksHaveVramSnap() and
-                        weights.Qwen4PrefixSnapshot.compBytesForPrefix(&self.w.mc, cp) <= self.effectiveMaxCompBytes();
-                    if ((cp_in_vram or sl.prompt_len <= 512) and cp > sl.processed_pos and cp < target_end) {
+                    const cp_in_vram = weights.Qwen4PrefixSnapshot.compBytesForPrefix(&self.w.mc, cp) <= self.effectiveMaxCompBytes();
+                    if (cp_in_vram and cp > sl.processed_pos and cp < target_end) {
                         target_end = cp;
                     }
                 }
@@ -4957,7 +4958,7 @@ pub const Qwen4Engine = struct {
         prof_mod.usdtProbe2("hix2", "req_token", sl.req_id, tok);
         if (self.prof) |p| p.onToken(sl.req_id, tok, finished);
         if (finished) {
-            if (sl.processed_pos % RadixMod.BLOCK_SIZE == 0 and sl.processed_pos > sl.cached_prefix_len) {
+            if (self.allRanksHaveVramSnap() and sl.processed_pos % RadixMod.BLOCK_SIZE == 0 and sl.processed_pos > sl.cached_prefix_len) {
                 self.captureRadixPrefix(sl) catch {};
             }
             self.retireSequenceAllRanks(sl.slot_idx);
@@ -7227,6 +7228,47 @@ test "Qwen4Engine.nextPrefillCheckpoint preserves t256/end_boundary and avoids m
     try std.testing.expectEqual(@as(?usize, 3984), eng.nextPrefillCheckpoint(&sl, false));
     sl.processed_pos = 3984;
     try std.testing.expectEqual(@as(?usize, null), eng.nextPrefillCheckpoint(&sl, false));
+}
+
+test "Qwen4Engine.shouldCapturePrefillCheckpoint skips synchronous host D2H snaps when vram_snap is unavailable" {
+    var eng: Qwen4Engine = undefined;
+    eng.cfg = .{ .max_chunk = 1088 };
+    eng.vram_snap = null;
+    eng.peer_ranks = &.{};
+    eng.w = undefined;
+    eng.w.mc = .{};
+
+    var sl: types.Qwen4SeqSlot = .{
+        .slot_idx = 0,
+        .in_use = true,
+        .prompt_len = 26,
+        .processed_pos = 16,
+        .cached_prefix_len = 0,
+        .ple_conv_state = &.{},
+        .gdn_conv_state = &.{},
+        .gdn_rec_state = &.{},
+        .qsa_idx_k_ring = &.{},
+        .qsa_idx_k_comp = &.{},
+    };
+    try std.testing.expect(!eng.shouldCapturePrefillCheckpoint(&sl, false));
+    try std.testing.expect(!eng.shouldCapturePrefillCheckpoint(&sl, true));
+    sl.prompt_len = 32;
+    sl.processed_pos = 32;
+    try std.testing.expect(!eng.shouldCapturePrefillCheckpoint(&sl, true));
+    eng.vram_snap = .{
+        .pool_buf = undefined,
+        .descs_buf = undefined,
+        .slot_stride = 0,
+        .descs_per_slot = 0,
+        .num_slots = 4,
+        .max_comp_bytes = weights.Qwen4PrefixSnapshot.compBytesForPrefix(&eng.w.mc, sl.processed_pos),
+        .ring_cap = 0,
+    };
+    try std.testing.expect(eng.shouldCapturePrefillCheckpoint(&sl, true));
+    if (eng.vram_snap.?.max_comp_bytes > 0) {
+        eng.vram_snap.?.max_comp_bytes -= 1;
+        try std.testing.expect(!eng.shouldCapturePrefillCheckpoint(&sl, true));
+    }
 }
 
 test "Qwen4Engine capability gates respect comptime TP and HI2 v6 ABI flags" {

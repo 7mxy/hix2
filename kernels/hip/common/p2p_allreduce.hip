@@ -2074,6 +2074,7 @@ __device__ __forceinline__ void hier_mhc_combine_elem(
     }
 }
 
+template <bool RoundFp32 = false>
 __device__ __forceinline__ void hier_mhc_combine_vec8(
     uint64_t res_va,
     uint64_t gates_va,
@@ -2158,6 +2159,9 @@ __device__ __forceinline__ void hier_mhc_combine_vec8(
                 float o1 = fmaf(c3, r[3][1], fmaf(c2, r[2][1], fmaf(c1, r[1][1], fmaf(c0, r[0][1], gp * d1v))));
                 float o2 = fmaf(c3, r[3][2], fmaf(c2, r[2][2], fmaf(c1, r[1][2], fmaf(c0, r[0][2], gp * d2v))));
                 float o3 = fmaf(c3, r[3][3], fmaf(c2, r[2][3], fmaf(c1, r[1][3], fmaf(c0, r[0][3], gp * d3v))));
+                if constexpr (RoundFp32) {
+                    kir_mhc_f32_boundary(o0, o1, o2, o3);
+                }
                 res2[static_cast<uint64_t>(j) * h4 + half] = make_uint2(hix2_pack_h2_bits(o0, o1), hix2_pack_h2_bits(o2, o3));
             }
         }
@@ -4319,3 +4323,49 @@ void hix2_p2p_island_host_gather_u32(Hix2P2pAllReduceArgs args) {
 }
 
 #include "p2p_allreduce_emit.hip"
+
+// Six-row FITQ2 verifier only. Same barrier, peer order and intermediate
+// FP16 rounding as the flat vector reduction followed by standalone mHC.
+extern "C" __global__ __launch_bounds__(256)
+void hix2_p2p_tp4_oneshot_mhc_f16(Hix2P2pAllReduceMhcArgs a) {
+    using Elem = KirElemTraits<0>;
+    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(a.p2p_state_va);
+    G_CPTR(uint16_t) input = reinterpret_cast<G_CPTR(uint16_t)>(a.in_va);
+    uint32_t parity = 0u;
+    const bool local = p2p_exchange_barrier<uint16_t>(
+        ps, DirectLoad<uint16_t>{input}, a.n_elems, a.n_blocks, parity);
+    const uint32_t rank = ps->rank;
+    const bool host = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
+    const uint64_t pitch = ps->max_bytes / sizeof(uint4);
+    G_CPTR(uint4) src[4];
+    #pragma unroll
+    for (uint32_t j = 0; j < 4u; ++j) {
+        // Mailboxes are read from the sender. P2P writes land on the receiver.
+        G_CPTR(uint4) stage = reinterpret_cast<G_CPTR(uint4)>(ps->peer_stage_va[host ? j : rank]);
+        src[j] = j == rank ? reinterpret_cast<G_CPTR(uint4)>(input)
+                            : stage + (4u * parity + j) * pitch;
+    }
+    const HierFastDiv fd = make_hier_fast_div(5120u);
+    for (uint32_t i = blockIdx.x * kP2pThreads + threadIdx.x;
+         i < a.n_elems / Elem::kVec; i += a.n_blocks * kP2pThreads) {
+        float v[Elem::kVec] = {};
+        if (local) {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) v[k] = Elem::to_f32(input[8*i+k]);
+        } else {
+            uint4 x[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) x[j] = src[j][i];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint16_t* lanes = reinterpret_cast<const uint16_t*>(&x[j]);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) v[k] += Elem::to_f32(lanes[k]);
+            }
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) v[k] = Elem::to_f32(Elem::from_f32(v[k]));
+        }
+        hier_mhc_combine_vec8<true>(a.res_va, a.gates_va, fd, a.res_is_f32, i * 8u,
+                              v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+    }
+}

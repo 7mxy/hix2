@@ -36,6 +36,35 @@ The optional request field `hix2_tp4_case` accepts `c1`, `c2`, `c4` or `off`. Th
 
 The preset is independent of `--profile`, which selects diagnostic instrumentation. Check the startup line for the mode, TP degree, draft depth, slots, context, chunk and offload. For the example run, check for four layer-slot lines and the actual KV capacity reported by the engine. The preset does not change power limits.
 
+## Optional verifier experiments
+
+These switches default to off. Rebuild both the host and the gfx1030 kernels. To test the single-sequence verifier, export the following before starting the server.
+
+```sh
+export HIX2_DS41_FITQ2_REFERENCE_SPLIT=1
+export HIX2_DS41_FITQ2_SOLO9=1
+```
+
+The first switch uses the six-row MLA reduction order for eligible seven, eight and nine row windows with FP16 KV. The second enables grouped verification, narrow indexing when requested and a batched head for eligible nine-row calls. It also enables the matching split on that path. It requires TP4, a 24-row scratch allocation, adaptive LRU expert staging and the tiled verifier. Ring KV and joint requests are excluded.
+
+A window includes the anchor. A D5 server normally verifies six rows. Seven drafts use eight rows. Testing the nine-row path requires a caller that submits eight drafts. These flags do not change the draft limit. Compare the common rows of identical token windows at the same positions and check logits before timing.
+
+### Expert cache and reduction options
+
+With the example placement above and four FP16 contexts, run a separate comparison with these settings.
+
+```sh
+export HIX2_DS41_FITQ2_KV_LOAN=3
+export HIX2_DS41_FITQ2_KV_PAGES_0=4234432222324444344401140123121124444041
+export HIX2_DS41_FITQ2_KV_PAGES_3=3414032140424414333440340302144434331320
+export HIX2_DS41_FITQ2_FUSE_ONESHOT=1
+export HIX2_DS41_FITQ2_FUSE_WIDE=1
+```
+
+**Lending a context discards its cached conversation.** Set the loan limit to 0 to preserve idle sessions. Values 1 through 3 allow the adaptive expert cache to borrow history rows from up to that many idle contexts. Reuse waits for outstanding reads and clears the borrowed range. The optional page maps specify one digit per layer and must fit the computed budget. Omit both to use automatic plans.
+
+The fusion switches combine FP16 all-reduce with the mHC residual update on eligible TP4 paths. The second switch extends the first to compatible two-piece host mailbox reductions. Check the flags independently on the same prompt and verify output, acceptance, evictions and verifier time.
+
 ## Validation still needed
 
 Compare the rebased build with and without the preset on the same host. Include cold long-context retrieval, sustained C1 and C4 decode, mixed arrivals, repeated ABBA ordering, eviction and map checks. Assess quality separately against full-depth prefill before considering any deployment.

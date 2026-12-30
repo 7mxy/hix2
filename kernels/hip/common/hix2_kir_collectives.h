@@ -844,3 +844,9 @@ __device__ __forceinline__ void kir_p2p_wht6_body(const Hix2P2pAllReducePipeArgs
         }
     }
 }
+
+// Standalone mHC executes four FP32 FMAs, then rounds the result to
+// half. Prevent LLVM selecting a directly half-rounded v_fma_mixlo.
+__device__ __forceinline__ void kir_mhc_f32_boundary(float& a, float& b, float& c, float& d) {
+    asm volatile("" : "+v"(a), "+v"(b), "+v"(c), "+v"(d));
+}

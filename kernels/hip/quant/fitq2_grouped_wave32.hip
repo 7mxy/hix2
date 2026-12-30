@@ -45,15 +45,24 @@ __device__ __forceinline__ void fitq2_v4_lo_grouped_wave32(const Hix2FitqGemvA8G
             for (uint32_t start = 0; start < nk; start += 4u) {
                 const uint32_t begin = (start + wave) * 8u;
                 int32_t sum[4] = {};
-                // Each nonempty part has a first row. Issue its activation
-                // and the V4 fine words before the coarse weight shuffles.
+                // Prime one tile per live wave. Keep the last iteration
+                // inside this K block, including a partial final wave.
                 const uint32_t end = begin + 8u < tiles ? begin + 8u : tiles;
-                if (col < n) {
-                #pragma unroll 1
+                if (col < n && begin < end) {
+                    const uint64_t stride = static_cast<uint64_t>(n >> 4u) * dyn.w();
+                    G_CPTR(uint32_t) ptr = weights + begin * stride + (col >> 4u) * dyn.w();
+                    Fitq2LoWords next = fitq2_next_lo(ptr, r, dyn);
+                    #pragma unroll 1
                     for (uint32_t kt = begin; kt < end; ++kt) {
                         const uint4 x0 = x[(xr & 255u) * tiles + kt];
+                        const Fitq2LoWords current = next;
+                        if (kt + 1u < end) {
+                            ptr += stride;
+                            next = fitq2_next_lo(ptr, r, dyn);
+                        }
                         uint32_t q[4];
-                        fitq2_decode_tile_row_v4<id, false, false, true>(weights, col >> 4u, n >> 4u, kt, r, half, plan, dyn, 0u, q);
+                        fitq2_decode_tile_row_v4<id, false, false, true, true>(
+                            weights, col >> 4u, n >> 4u, kt, r, half, plan, dyn, 0u, q, current);
                         sum[0] += fitq_dot16_u4(q, x0);
                     #pragma unroll
                         for (uint32_t m = 1; m < 4u; ++m) {

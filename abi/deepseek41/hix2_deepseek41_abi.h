@@ -17,6 +17,15 @@ struct Hix2Ds41Fitq2DecodePage {
     uint32_t pad;
 };
 
+struct Hix2Ds41Fitq2PartitionArgs {
+    uint64_t routes_va;
+    uint64_t pages_va;
+    uint64_t resident_va;
+    uint64_t cold_va;
+    uint32_t pairs;
+    uint32_t experts;
+};
+
 struct Hix2Ds41Fitq2DecodeStageArgs {
     uint64_t routes_va;
     uint64_t pages_va;
@@ -33,8 +42,12 @@ struct Hix2Ds41Fitq2DecodeStageArgs {
 };
 
 enum {
-    HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS = 8,
-    HIX2_DS41_FITQ2_STAGE_MAX_PAIRS = 128
+    HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS = 24,
+    HIX2_DS41_FITQ2_STAGE_MAX_SLOTS = 32,
+    HIX2_DS41_FITQ2_STAGE_MAX_PAIRS = 128,
+    HIX2_DS41_FITQ2_STAGE_PROFILE_FLAG = 256,
+    HIX2_DS41_FITQ2_STAGE_PROFILE_BYTES_INDEX = 1 + HIX2_DS41_FITQ2_STAGE_MAX_SLOTS + HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS,
+    HIX2_DS41_FITQ2_STAGE_PROFILE_WORDS = 64
 };
 
 struct Hix2Ds41Fitq2DecodeLoanArgs {
@@ -43,6 +56,7 @@ struct Hix2Ds41Fitq2DecodeLoanArgs {
     uint64_t generation;
     uint32_t hot_ids[HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS];
     uint32_t slot_base;
+    uint32_t control; /* minimum transient uses, stage switches and copy width */
     uint32_t hot_slots;
 };
 
@@ -1098,8 +1112,9 @@ struct Hix2Ds41IdxTopkMergeArgs {
 
 #if !defined(__METAL_VERSION__) && defined(__cplusplus)
 static_assert(sizeof(struct Hix2Ds41Fitq2DecodePage) == 16, "Hix2Ds41Fitq2DecodePage size");
+static_assert(sizeof(struct Hix2Ds41Fitq2PartitionArgs) == 40, "Hix2Ds41Fitq2PartitionArgs size");
 static_assert(sizeof(struct Hix2Ds41Fitq2DecodeStageArgs) == 80, "Hix2Ds41Fitq2DecodeStageArgs size");
-static_assert(sizeof(struct Hix2Ds41Fitq2DecodeLoanArgs) == 136, "Hix2Ds41Fitq2DecodeLoanArgs size");
+static_assert(sizeof(struct Hix2Ds41Fitq2DecodeLoanArgs) == 208, "Hix2Ds41Fitq2DecodeLoanArgs size");
 static_assert(sizeof(struct Hix2Ds41TrellisDesc) == 88, "Hix2Ds41TrellisDesc size");
 static_assert(sizeof(struct Hix2Ds41TrellisInputArgs) == 40, "Hix2Ds41TrellisInputArgs size");
 static_assert(sizeof(struct Hix2Ds41TrellisInterArgs) == 88, "Hix2Ds41TrellisInterArgs size");

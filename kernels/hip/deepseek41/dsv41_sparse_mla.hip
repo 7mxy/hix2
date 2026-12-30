@@ -5,6 +5,7 @@
 #include "hix2_kir_dsv41_comm.h"
 #include "hix2_kir_mma.h"
 #include "hix2_kir_sched.h"
+#include "hix2_kir_ds41_indexer_narrow.h"
 
 namespace {
 constexpr uint32_t kDs41WaveSize = static_cast<uint32_t>(hix2_kir::kTargetArch.wave_size);
@@ -1637,6 +1638,14 @@ void hix2_ds41_indexer_quant_i8(Hix2Ds41IndexerQuantI8Args a) {
         dst[d >> 2] = hix2_pack_i8x4_from_f(v0, v1, v2, v3, inv);
     }
     if (lane == 0u) reinterpret_cast<G_PTR(float)>(a.dst_sc_va)[row] = sc;
+}
+
+// Short dense verification. One lane owns a key and reuses it for every
+// active query. The integer dot and the order of FP32 head FMAs match BM64.
+// Grid (ceil(kv_len/256), 1, 1), block (256, 1, 1). No candidate mask.
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_indexer_score_i8_narrow(Hix2Ds41IndexerScoreI8Args a) {
+    hix2_kir::ds41_indexer_score_i8_narrow(a);
 }
 
 // 64x128 tiled INT8 sdot4 Indexer Score (Wave32, 2x4 warps, 4x8 register tile, K_i8 reused across all heads).

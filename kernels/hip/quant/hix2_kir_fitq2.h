@@ -522,7 +522,24 @@ __device__ __forceinline__ uint32_t fitq2_v4_fine_f3(
     return fitq2_v4_fine_f3_t<3u>(wf_a, wf_b, wf_c, r_odd);
 }
 
-template <uint32_t CodeId, bool UseSlc = false, bool RuntimeSlc = false, bool HoistFineLoads = false>
+// One lane's packed input before KIR unpacks a V4 low tile.
+struct Fitq2LoWords {
+    uint32_t coarse0;
+    uint32_t coarse1;
+    uint32_t fine;
+};
+__device__ __forceinline__ Fitq2LoWords fitq2_next_lo(
+    G_CPTR(uint32_t) tile, uint32_t r, const Fitq2V4Dyn& dyn) {
+    const uint32_t wc = dyn.wc();
+    Fitq2LoWords words = {};
+    if (r < wc) words.coarse0 = fitq2_load_u32_slc_ex<false, false>(tile + r, 0u);
+    if (r + 16u < wc) words.coarse1 = fitq2_load_u32_slc_ex<false, false>(tile + 16u + r, 0u);
+    if (dyn.fbits() == 2u || (dyn.fbits() == 1u && r < 8u))
+        words.fine = fitq2_load_u32_slc_ex<false, false>(tile + wc + r, 0u);
+    return words;
+}
+
+template <uint32_t CodeId, bool UseSlc = false, bool RuntimeSlc = false, bool HoistFineLoads = false, bool Preloaded = false>
 __device__ __forceinline__ void fitq2_decode_tile_row_v4(
     G_CPTR(uint32_t) qdata_u32,
     uint32_t tile_r,
@@ -533,15 +550,15 @@ __device__ __forceinline__ void fitq2_decode_tile_row_v4(
     const Fitq2LanePlan& plan,
     const Fitq2V4Dyn& dyn,
     uint32_t use_slc,
-    uint32_t (&q)[4]) {
+    uint32_t (&q)[4], Fitq2LoWords loaded = {}) {
     const uint32_t W = dyn.w();
     const uint32_t Wc = dyn.wc();
     const uint32_t fb = dyn.fbits();
     G_CPTR(uint32_t) tile_ptr = qdata_u32 + (static_cast<uint64_t>(kt) * n_rt_16 + tile_r) * W;
 
-    const uint32_t wc0 = (r < Wc) ? fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + r, use_slc) : 0u;
-    uint32_t wc1 = 0u;
-    if constexpr (CodeId != kFitq2V4HiId) {
+    const uint32_t wc0 = Preloaded ? loaded.coarse0 : (r < Wc) ? fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + r, use_slc) : 0u;
+    uint32_t wc1 = Preloaded ? loaded.coarse1 : 0u;
+    if constexpr (!Preloaded && CodeId != kFitq2V4HiId) {
         if (Wc > 16u && r < (Wc - 16u)) {
             wc1 = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + 16u + r, use_slc);
         }
@@ -552,7 +569,10 @@ __device__ __forceinline__ void fitq2_decode_tile_row_v4(
     uint32_t wf_hi_0 = 0u;
     uint32_t wf_hi_1 = 0u;
     uint2 wf_hi_2 = make_uint2(0u, 0u);
-    if constexpr (HoistFineLoads) {
+    if constexpr (Preloaded) {
+        static_assert(HoistFineLoads && CodeId == kFitq2V4LoId);
+        wf_lo_w = loaded.fine;
+    } else if constexpr (HoistFineLoads) {
         if constexpr (CodeId == kFitq2V4LoId) {
             if (fb == 1u) {
                 if (r < 8u) wf_lo_w = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile_ptr + Wc + r, use_slc);

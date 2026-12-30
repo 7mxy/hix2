@@ -4,6 +4,7 @@
 #include "hix2_kir_math.h"
 #include "hix2_kir_reduce.h"
 #include "hix2_kir_sched.h"
+#include "hix2_kir_ds41_gate_norm.h"
 
 __device__ __forceinline__ float ds41_exp_f32(float x) {
     return (x < -88.0f) ? 0.0f : hw_exp2_f32(x * HIX2_LOG2E);
@@ -980,4 +981,11 @@ void hix2_ds41_mhc_collapse(Hix2Ds41MhcCollapseArgs a) {
         const float wv = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(nw[d]) : hix2_h_bits2f(nw[d]);
         out[d] = hix2_f2h_bits(v * inv * wv);
     }
+}
+
+// After the pre-mix pass, gate finalization and normalization are independent.
+using hix2_kir::Ds41GateNorm;
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_gate_norm(Ds41GateNorm args) {
+    hix2_kir::ds41_gate_norm(args, ds41_mhc_finish_gates_wave32);
 }

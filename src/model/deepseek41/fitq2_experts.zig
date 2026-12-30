@@ -99,9 +99,11 @@ pub fn compactResidencyEnabled() bool {
     return util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_compact_residency) orelse "1");
 }
 
+pub const legacy_wide_loan_hot_experts: u32 = 8;
+
 pub fn hotLoanSlots() u32 {
     const env = util.env;
-    return if (env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_wide_loan) orelse "1")) abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS else 2;
+    return if (env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_wide_loan) orelse "1")) legacy_wide_loan_hot_experts else 2;
 }
 
 pub fn prefillBankSlots(cold: usize, layers: usize) usize {
@@ -111,7 +113,8 @@ pub fn prefillBankSlots(cold: usize, layers: usize) usize {
 
 fn slotsForLoan(cold: usize, layers: usize) usize {
     // The two prefill banks form one contiguous scratch region during decode.
-    const slots = DecodeStage.max_slots + layers * abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS;
+    // Preserve the existing 8-slot wide-loan budget until Phase C2 opts into wider banks.
+    const slots = DecodeStage.max_slots + layers * legacy_wide_loan_hot_experts;
     return @max(cold, (slots + 1) / 2);
 }
 
@@ -271,12 +274,19 @@ pub fn decodeStageTableBytes(experts: usize) usize {
 
 pub const DecodeStage = struct {
     pub const max_slots = 16;
+    pub const copy_list_words: usize = abi.HIX2_DS41_FITQ2_STAGE_PROFILE_WORDS;
     pub const max_pairs = abi.HIX2_DS41_FITQ2_STAGE_MAX_PAIRS;
+    comptime {
+        std.debug.assert(abi.HIX2_DS41_FITQ2_STAGE_PROFILE_BYTES_INDEX >= 1 + abi.HIX2_DS41_FITQ2_STAGE_MAX_SLOTS + abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS);
+        std.debug.assert(copy_list_words > abi.HIX2_DS41_FITQ2_STAGE_PROFILE_BYTES_INDEX);
+        std.debug.assert(copy_list_words >= 1 + max_slots + abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS);
+    }
     const opts: hal.DispatchOpts = .{ .flush_doorbell = false };
     const LoanCache = struct {
         prepare_kernel: hal.KernelDesc,
         copy_kernel: hal.KernelDesc,
         tags_va: u64,
+        tag_stride: usize,
         layers: usize,
     };
 
@@ -287,10 +297,16 @@ pub const DecodeStage = struct {
     copy_list_va: u64,
     loan_cache: ?LoanCache = null,
 
+    /// Per-layer u64 stride in the loan tag/history buffer: 24 tag slots
+    /// followed by one frequency-history entry per local expert.
+    pub fn tagStride(experts: usize) usize {
+        return abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS + experts;
+    }
+
     pub fn scratchBytes(experts: usize, layers: usize) usize {
-        const cache_bytes = if (hotLoanEnabled()) layers * abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS * @sizeOf(u64) + 64 else 0;
+        const cache_bytes = if (hotLoanEnabled()) layers * tagStride(experts) * @sizeOf(u64) + 64 else 0;
         return 2 * experts * @sizeOf(abi.Hix2FitqDesc) +
-            (1 + max_slots + abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS) * @sizeOf(u32) + 3 * 64 + cache_bytes;
+            copy_list_words * @sizeOf(u32) + 3 * 64 + cache_bytes;
     }
 
     pub fn init(
@@ -305,13 +321,15 @@ pub const DecodeStage = struct {
     ) !DecodeStage {
         const module = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_fitq2_decode_stage.hsaco");
         const cache: ?LoanCache = if (hotLoanEnabled()) cache: {
-            const tags = try allocator.alloc(u64, layers * abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS);
+            const stride = tagStride(experts);
+            const tags = try allocator.alloc(u64, layers * stride);
             defer allocator.free(tags);
             @memset(tags, 0);
             break :cache .{
                 .prepare_kernel = try device.getKernel(module, "hix2_ds41_fitq2_decode_loan_prepare"),
                 .copy_kernel = try device.getKernel(module, "hix2_ds41_fitq2_decode_loan_copy"),
                 .tags_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(tags), 64)).va,
+                .tag_stride = stride,
                 .layers = layers,
             };
         } else null;
@@ -320,7 +338,7 @@ pub const DecodeStage = struct {
             .copy_kernel = try device.getKernel(module, "hix2_ds41_fitq2_decode_stage_copy"),
             .gate_up_descs_va = (try arena.alloc(experts * @sizeOf(abi.Hix2FitqDesc), 64)).va,
             .down_descs_va = (try arena.alloc(experts * @sizeOf(abi.Hix2FitqDesc), 64)).va,
-            .copy_list_va = (try arena.alloc((1 + max_slots + abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS) * @sizeOf(u32), 64)).va,
+            .copy_list_va = (try arena.alloc(copy_list_words * @sizeOf(u32), 64)).va,
             .loan_cache = cache,
         };
     }
@@ -351,18 +369,21 @@ pub const DecodeStage = struct {
         };
         const n_hot = hotLoanSlots();
         const use_cache = if (self.loan_cache) |cache|
-            bank.loan_cache_layer < cache.layers and args.stage_slots + cache.layers * n_hot <= 2 * loan.slots
+            bank.loan_cache_layer < cache.layers and
+                bank.n_experts_local <= cache.tag_stride - abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS and
+                args.stage_slots + cache.layers * n_hot <= 2 * loan.slots
         else
             false;
         if (use_cache) {
             const cache = self.loan_cache.?;
-            const tag_offset: u64 = @as(u64, bank.loan_cache_layer) * n_hot;
+            const tag_offset: u64 = @as(u64, bank.loan_cache_layer) * cache.tag_stride;
+            const slot_offset: u64 = @as(u64, bank.loan_cache_layer) * n_hot;
             const cache_args: abi.Hix2Ds41Fitq2DecodeLoanArgs = .{
                 .stage = args,
                 .tags_va = cache.tags_va + tag_offset * @sizeOf(u64),
                 .generation = loan.generation,
                 .hot_ids = bank.loan_hot_ids,
-                .slot_base = args.stage_slots + @as(u32, @intCast(tag_offset)),
+                .slot_base = args.stage_slots + @as(u32, @intCast(slot_offset)),
                 .hot_slots = n_hot,
             };
             try device.submitKernelEx(q, cache.prepare_kernel, .{ 1, 1, 1 }, .{ max_pairs, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);
@@ -1101,6 +1122,26 @@ test "CompactPlacement.fromTotals increases resident slots within fixed budget" 
     try t.expectEqual(@as(usize, 200), got.ram_bytes);
     // Already fits everything -> null.
     try t.expectEqual(@as(?StaticPlacement, null), try CompactPlacement.fromTotals(&.{ 80, 100 }, 200, baseline));
+}
+
+test "DecodeStage.tagStride keeps per-layer tags and frequency history disjoint" {
+    const t = std.testing;
+    const experts: usize = 96;
+    const layers: usize = 40;
+    const stride = DecodeStage.tagStride(experts);
+    try t.expectEqual(abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS + experts, stride);
+    // Layer l owns [l*stride, l*stride + 24) for tags and [l*stride + 24, l*stride + 24 + experts) for history.
+    for (0..layers - 1) |l| {
+        const hist_end = l * stride + abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS + experts;
+        const next_tags = (l + 1) * stride;
+        try t.expect(hist_end <= next_tags);
+    }
+    const min_cache_bytes = layers * stride * @sizeOf(u64) + 64;
+    try t.expect(DecodeStage.copy_list_words > abi.HIX2_DS41_FITQ2_STAGE_PROFILE_BYTES_INDEX);
+    try t.expect(DecodeStage.copy_list_words >= 1 + DecodeStage.max_slots + abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS);
+    const desc_and_list = 2 * experts * @sizeOf(abi.Hix2FitqDesc) +
+        DecodeStage.copy_list_words * @sizeOf(u32) + 3 * 64;
+    try t.expectEqual(desc_and_list + min_cache_bytes, DecodeStage.scratchBytes(experts, layers));
 }
 
 test "GroupedTiles.selectRows picks BM16/BM32/BM64 for DSv4.1 TP4 shapes" {

@@ -17,6 +17,7 @@ pub const lint_sched = @import("lint_sched.zig");
 pub const gen_harness = @import("gen_harness.zig");
 pub const sim_mega = @import("sim_mega.zig");
 pub const probe_hw = @import("probe_hw.zig");
+pub const vulkan_bundle = @import("ir/vulkan_bundle.zig");
 
 fn writeJsonStr(w: anytype, s: []const u8) !void {
     try w.writeByte('"');
@@ -46,6 +47,7 @@ fn printUsage(w: anytype) !void {
         \\Subcommands:
         \\  emit          Emit or --check generated KIR artifacts (arch specs, dense/quant wrapper .hip files)
         \\  emit-abi      Emit or --check declarative single-source ABI headers (C/HIP, Metal 4.0 MSL, Zig) & KernelBundle metadata
+        \\  emit-vulkan   Emit the 43-kernel zero-ROCm Tier 1 SPIR-V 1.6 bundle and BDA PushConstant JSON manifest
         \\  check-isa     Audit .hsaco ELF64 metadata, .kd VGPRs, occupancy cliffs, and required/forbidden ISA patterns
         \\  verify-isa    Run Tier-1 static AMDGCN CFG / divergent barrier / LDS / P2P happens-before verifier
         \\  verify-graph  Verify structural zero-eager decode & VCN vision AQL graph contracts across HIX2-KIR and serve
@@ -130,6 +132,82 @@ fn cmdEmit(
     } else {
         try out.writeAll("Generated KIR artifacts successfully\n");
     }
+    return 0;
+}
+
+fn cmdEmitVulkan(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    it: *std.process.Args.Iterator,
+    out: anytype,
+    err_w: anytype,
+) !u8 {
+    var out_dir: ?[]const u8 = null;
+    var verify = false;
+
+    while (it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--out")) {
+            out_dir = try nextArgVal(it, arg, err_w);
+        } else if (std.mem.eql(u8, arg, "--verify")) {
+            verify = true;
+        } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            try out.writeAll("Usage: kir emit-vulkan --out <dir> [--verify]\n");
+            return 0;
+        } else {
+            try err_w.print("Unknown emit-vulkan flag: {s}\n", .{arg});
+            return 2;
+        }
+    }
+
+    const dir_path = out_dir orelse {
+        try err_w.writeAll("Missing required --out <dir>\n");
+        return 2;
+    };
+
+    var kernels = try vulkan_bundle.buildAllTier1Kernels(allocator);
+    defer vulkan_bundle.deinitAllTier1Kernels(&kernels, allocator);
+    const manifest = vulkan_bundle.buildManifest(&kernels);
+    const json = try vulkan_bundle.emitManifestJson(&manifest, allocator);
+    defer allocator.free(json);
+    const spv = try vulkan_bundle.emitCombinedSpirvBundle(allocator);
+    defer allocator.free(spv);
+
+    var max_pc: u32 = 0;
+    var max_lds: u32 = 0;
+    for (manifest, 0..) |e, i| {
+        if (verify) {
+            if (e.block_threads == 0 or e.block_threads % 32 != 0) return error.InvalidVulkanBundle;
+            if (e.num_params != e.num_bda_ptr_params + e.num_scalar_params) return error.InvalidVulkanBundle;
+            if (e.push_const_bytes < e.num_bda_ptr_params * 8 + e.num_scalar_params * 2) return error.InvalidVulkanBundle;
+            if (e.push_const_bytes > std.math.maxInt(u32) - 3) return error.InvalidVulkanBundle;
+            if (e.push_const_range_bytes != std.mem.alignForward(u32, e.push_const_bytes, 4)) return error.InvalidVulkanBundle;
+            for (manifest[i + 1 ..]) |other| {
+                if (std.mem.eql(u8, e.name, other.name)) return error.InvalidVulkanBundle;
+            }
+        }
+        max_pc = @max(max_pc, e.push_const_range_bytes);
+        max_lds = @max(max_lds, e.lds_bytes);
+    }
+    if (verify) {
+        if (spv.len < 20 or (spv.len & 3) != 0) return error.InvalidVulkanBundle;
+        if (std.mem.readInt(u32, spv[0..4], .little) != 0x0723_0203) return error.InvalidVulkanBundle;
+        if (std.mem.readInt(u32, spv[4..8], .little) != 0x0001_0600) return error.InvalidVulkanBundle;
+        if (std.mem.indexOf(u8, json, "\"format\":\"hix2-kir-vulkan-bundle/1\"") == null) return error.InvalidVulkanBundle;
+    }
+
+    try std.Io.Dir.cwd().createDirPath(io, dir_path);
+    const spv_path = try std.fs.path.join(allocator, &.{ dir_path, "tier1_bundle_43.spv" });
+    defer allocator.free(spv_path);
+    const json_path = try std.fs.path.join(allocator, &.{ dir_path, "manifest_43.json" });
+    defer allocator.free(json_path);
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = spv_path, .data = spv });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = json_path, .data = json });
+
+    try out.print(
+        "Emitted {d}-kernel Vulkan Tier 1 bundle: {s} ({d}B), {s} ({d}B) [max_pc={d}B, max_lds={d}B{s}]\n",
+        .{ manifest.len, spv_path, spv.len, json_path, json.len, max_pc, max_lds, if (verify) ", verified" else "" },
+    );
     return 0;
 }
 
@@ -750,6 +828,8 @@ pub fn main(init: std.process.Init) !u8 {
         return cmdEmit(allocator, io, &arg_it, out, err_w);
     } else if (std.mem.eql(u8, sub, "emit-abi")) {
         return abi_emit.runCli(allocator, io, &arg_it, out, err_w);
+    } else if (std.mem.eql(u8, sub, "emit-vulkan")) {
+        return cmdEmitVulkan(allocator, io, &arg_it, out, err_w);
     } else if (std.mem.eql(u8, sub, "check-isa")) {
         return cmdCheckIsa(allocator, io, &arg_it, out, err_w);
     } else if (std.mem.eql(u8, sub, "verify-isa")) {

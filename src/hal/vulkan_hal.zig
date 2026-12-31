@@ -3697,7 +3697,7 @@ pub fn parseKirBundleManifest(
         const ptr_min = std.math.mul(u32, bda_ptr_params, 8) catch return error.InvalidKirPushConstLayout;
         const sc_min = std.math.mul(u32, scalar_params, 2) catch return error.InvalidKirPushConstLayout;
         const min_bytes = std.math.add(u32, ptr_min, sc_min) catch return error.InvalidKirPushConstLayout;
-        if (push_const_bytes < min_bytes) return error.InvalidKirPushConstLayout;
+        if (push_const_bytes < min_bytes or push_const_bytes > std.math.maxInt(u32) - 3) return error.InvalidKirPushConstLayout;
         const aligned_pc = std.mem.alignForward(u32, push_const_bytes, 4);
         if (push_const_range_bytes != aligned_pc) return error.InvalidKirPushConstLayout;
 
@@ -4054,6 +4054,10 @@ test "KirTier1Bundle manifest parsing, BDA PushConstant validation, and device l
     ));
     try std.testing.expectError(error.InvalidKirPushConstLayout, parseKirBundleManifest(allocator,
         \\{"format":"hix2-kir-vulkan-bundle/1","wave_size":32,"kernel_count":1,"kernels":[{"name":"a","group":"g","block_threads":32,"lds_bytes":0,"num_params":2,"bda_pointer_params":1,"scalar_params":1,"push_const_bytes":10,"push_const_range_bytes":10}]}
+    ));
+    // Reject values that would overflow alignForward(u32, push_const_bytes, 4).
+    try std.testing.expectError(error.InvalidKirPushConstLayout, parseKirBundleManifest(allocator,
+        \\{"format":"hix2-kir-vulkan-bundle/1","wave_size":32,"kernel_count":1,"kernels":[{"name":"a","group":"g","block_threads":32,"lds_bytes":0,"num_params":2,"bda_pointer_params":1,"scalar_params":1,"push_const_bytes":4294967294,"push_const_range_bytes":4294967294}]}
     ));
 
     // Smoke helper handles CPU-only hosts without a Vulkan ICD cleanly.

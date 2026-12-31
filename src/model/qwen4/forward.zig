@@ -3492,8 +3492,13 @@ fn submitRoutedMoeHi2V7Grouped(
         }
         if (sorted_ok and uniform_w13_fwht and has_ref and ref_rot_in > 0 and (H % ref_rot_in) == 0) {
             const can_bm128 = (want_sorted_wmma and bm128_codecs_ok and pairs >= 24576 and kv7.moe_gemm_sorted_wmma_bm128 != null and kv7.moe_gemm_sorted_wmma_bm128_unrot128 != null);
+            const can_sdot4_bm64 = (!want_sorted_wmma and p3tri_w13_ok and p3tri_w2_ok and n_exp > 0 and
+                @as(u64, pairs) >= @as(u64, n_exp) * 24 and
+                kv7.moe_gemm_sorted_sdot4_bm64_p3tri != null and kv7.moe_gemm_sorted_sdot4_bm64_unrot128_p3tri != null);
             const tile_bm: u32 = if (want_sorted_wmma)
                 (if (can_bm128) 128 else if (pairs >= 12288) 64 else 32)
+            else if (can_sdot4_bm64)
+                64
             else
                 32;
             const is_ep = rk.w.sh.moe_ep;
@@ -3544,6 +3549,8 @@ fn submitRoutedMoeHi2V7Grouped(
             const moe_grid_y: u32 = types.moeMaxCtas(pairs, eff_exp, tile_bm);
             const k_w13_sorted = if (want_sorted_wmma)
                 (if (tile_bm == 128) kv7.moe_gemm_sorted_wmma_bm128.? else if (tile_bm == 64) kv7.moe_gemm_sorted_wmma_bm64.? else kv7.moe_gemm_sorted_wmma_bm32.?)
+            else if (tile_bm == 64)
+                kv7.moe_gemm_sorted_sdot4_bm64_p3tri.?
             else if (p3tri_w13_ok and kv7.moe_gemm_sorted_sdot4_bm32_p3tri != null)
                 kv7.moe_gemm_sorted_sdot4_bm32_p3tri.?
             else
@@ -3605,6 +3612,8 @@ fn submitRoutedMoeHi2V7Grouped(
             };
             const k_w2_sorted = if (want_sorted_wmma)
                 (if (tile_bm == 128) kv7.moe_gemm_sorted_wmma_bm128_unrot128.? else if (tile_bm == 64) kv7.moe_gemm_sorted_wmma_bm64_unrot128.? else kv7.moe_gemm_sorted_wmma_bm32_unrot128.?)
+            else if (tile_bm == 64)
+                kv7.moe_gemm_sorted_sdot4_bm64_unrot128_p3tri.?
             else if (p3tri_w2_ok and kv7.moe_gemm_sorted_sdot4_bm32_unrot128_p3tri != null)
                 kv7.moe_gemm_sorted_sdot4_bm32_unrot128_p3tri.?
             else

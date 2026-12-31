@@ -3255,8 +3255,9 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_load_generic_ki(
 // buffer_gl0_inv + s_waitcnt_vscnt on RDNA1/2, stalling every K-tile iteration).
 __device__ __forceinline__ void v7_bm32_lds_barrier() { hix2_kir::kir_lds_barrier(); }
 
-template <bool FusedUnrot128, bool P3TriOnly = false>
+template <bool FusedUnrot128, bool P3TriOnly = false, bool Bm64 = false>
 __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGemmArgs args) {
+    constexpr uint32_t kTileM = Bm64 ? 64u : 32u;
     const uint32_t nb = blockIdx.x;
     const uint32_t mb = blockIdx.y;
     const uint32_t n_ctas = hix2_readfirst_u32(*reinterpret_cast<G_CPTR(uint32_t)>(args.num_ctas_va));
@@ -3309,15 +3310,15 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
         alignas(16) float s_unrot[FusedUnrot128 ? 16 : 1][FusedUnrot128 ? 128 : 1];
     };
     __shared__ SmemBuf smem;
-    __shared__ uint32_t s_pid[32];
-    __shared__ uint32_t s_xrow[32];
-    __shared__ float s_xsc[32];
+    __shared__ uint32_t s_pid[kTileM];
+    __shared__ uint32_t s_xrow[kTileM];
+    __shared__ float s_xsc[kTileM];
 
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
 
-    if (tid < 32u) {
+    if (tid < kTileM) {
         uint32_t pid_u = 0xFFFFFFFFu;
         uint32_t xrow = 0xFFFFFFFFu;
         float xs = 0.0f;
@@ -3336,10 +3337,14 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
     v7_bm32_lds_barrier();
 
     int32_t acc[4][4];
+    int32_t acc1[Bm64 ? 4 : 1][Bm64 ? 4 : 1];
     #pragma unroll
     for (int mi = 0; mi < 4; ++mi) {
         #pragma unroll
-        for (int ni = 0; ni < 4; ++ni) acc[mi][ni] = 0;
+        for (int ni = 0; ni < 4; ++ni) {
+            acc[mi][ni] = 0;
+            if constexpr (Bm64) acc1[mi][ni] = 0;
+        }
     }
 
     const uint32_t ty = wave << 2;
@@ -3353,21 +3358,29 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
     const bool fast_tri10 = (cid == 10u);
 
     const uint32_t active_m_wave = hix2_readfirst_u32((ty < ci_count) ? 1u : 0u);
+    const uint32_t active_m_wave1 = Bm64 ? hix2_readfirst_u32(((ty + 32u) < ci_count) ? 1u : 0u) : 0u;
     const uint32_t x_row_u4_u = hix2_readfirst_u32(x_row_u4);
     const uint64_t x_base_va = static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(args.x_i8_va))) |
                                (static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(args.x_i8_va >> 32))) << 32);
     uint32_t xrow_u[4];
+    uint32_t xrow_u1[Bm64 ? 4 : 1];
     #pragma unroll
     for (int mi = 0; mi < 4; ++mi) {
         const uint32_t r = ty + static_cast<uint32_t>(mi);
         xrow_u[mi] = hix2_readfirst_u32((r < ci_count) ? s_xrow[r] : 0xFFFFFFFFu);
+        if constexpr (Bm64) {
+            const uint32_t r1 = ty + 32u + static_cast<uint32_t>(mi);
+            xrow_u1[mi] = hix2_readfirst_u32((r1 < ci_count) ? s_xrow[r1] : 0xFFFFFFFFu);
+        }
     }
     using c_u4_ptr = const uint4 __attribute__((address_space(4)))*;
-    auto sload_a_u4 = [&](int mi, uint32_t kt) __attribute__((always_inline)) -> uint4 {
-        const uint32_t xr = xrow_u[mi];
+    auto sload_a_u4_sel = [&](uint32_t xr, uint32_t kt) __attribute__((always_inline)) -> uint4 {
         if (xr == 0xFFFFFFFFu || kt >= n_kt) return make_uint4(0u, 0u, 0u, 0u);
         const uint64_t off = (static_cast<uint64_t>(xr) * x_row_u4_u + kt) * 16ull;
         return *reinterpret_cast<c_u4_ptr>(x_base_va + off);
+    };
+    auto sload_a_u4 = [&](int mi, uint32_t kt) __attribute__((always_inline)) -> uint4 {
+        return sload_a_u4_sel(xrow_u[mi], kt);
     };
     auto run_kt_loop = [&](auto mode_tag) {
         constexpr int kMode = decltype(mode_tag)::value;
@@ -3533,6 +3546,34 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                     }
                 }
             }
+            if constexpr (Bm64) {
+                if (active_m_wave1 != 0u) {
+                    #pragma unroll 1
+                    for (uint32_t k4 = 0u; k4 < 4u; ++k4) {
+                        const uint32_t kt = kt0 + k4;
+                        const uint32_t kw0 = k4 << 2;
+                        uint4 av[4];
+                        #pragma unroll
+                        for (int mi = 0; mi < 4; ++mi) av[mi] = sload_a_u4_sel(xrow_u1[mi], kt);
+                        uint4 bc_cur = smem.gemm.sB.load_vec4(kw0, tx);
+                        #pragma unroll
+                        for (uint32_t k = 0u; k < 4u; ++k) {
+                            uint4 bc_nxt{};
+                            if (k < 3u) bc_nxt = smem.gemm.sB.load_vec4(kw0 + k + 1u, tx);
+                            #pragma unroll
+                            for (int mi = 0; mi < 4; ++mi) {
+                                const uint32_t av_r = (k == 0u) ? av[mi].x : ((k == 1u) ? av[mi].y : ((k == 2u) ? av[mi].z : av[mi].w));
+                                acc1[mi][0] = hix2_kir::kir_dot4_i8(bc_cur.x, av_r, acc1[mi][0]);
+                                acc1[mi][1] = hix2_kir::kir_dot4_i8(bc_cur.y, av_r, acc1[mi][1]);
+                                acc1[mi][2] = hix2_kir::kir_dot4_i8(bc_cur.z, av_r, acc1[mi][2]);
+                                acc1[mi][3] = hix2_kir::kir_dot4_i8(bc_cur.w, av_r, acc1[mi][3]);
+                            }
+                            hix2_kir::kir_sched_barrier<0>();
+                            bc_cur = bc_nxt;
+                        }
+                    }
+                }
+            }
 
             v7_bm32_lds_barrier();
         }
@@ -3596,45 +3637,57 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                     o_sc[ni] = 0.0f;
                 }
             }
-            #pragma unroll
-            for (int mi = 0; mi < 4; ++mi) {
-                const uint32_t m_loc = ty + static_cast<uint32_t>(mi);
-                const uint32_t pid_u = s_pid[m_loc];
-                if (pid_u == 0xFFFFFFFFu) continue;
-                const uint32_t xrow = s_xrow[m_loc];
-                const float xs = s_xsc[m_loc];
-                const float xr0 = v7_load_x_raw_elem(args.x_raw_va, xrow, x_raw_stride, c0, x_raw_f32);
-                const float xr1 = v7_load_x_raw_elem(args.x_raw_va, xrow, x_raw_stride, c1, x_raw_f32);
-                const float xr2 = v7_load_x_raw_elem(args.x_raw_va, xrow, x_raw_stride, c2, x_raw_f32);
-                const float xr3 = v7_load_x_raw_elem(args.x_raw_va, xrow, x_raw_stride, c3, x_raw_f32);
+            auto store_rows = [&](uint32_t ty_off, const auto& a_tile) __attribute__((always_inline)) {
                 #pragma unroll
-                for (int ni = 0; ni < 4; ++ni) {
-                    const uint32_t r = n0 + tx + static_cast<uint32_t>(ni);
-                    if (r >= r_total) continue;
-                    const float od = (static_cast<float>(o_w[ni].x) * xr0 +
-                                      static_cast<float>(o_w[ni].y) * xr1 +
-                                      static_cast<float>(o_w[ni].z) * xr2 +
-                                      static_cast<float>(o_w[ni].w) * xr3) * o_sc[ni];
-                    const float val = static_cast<float>(acc[mi][ni]) * (xs * rscales[ni]) + od;
-                    v7_store_out_elem(args.out_va, static_cast<size_t>(pid_u) * out_stride + r, val, out_f32);
+                for (int mi = 0; mi < 4; ++mi) {
+                    const uint32_t m_loc = ty + ty_off + static_cast<uint32_t>(mi);
+                    const uint32_t pid_u = s_pid[m_loc];
+                    if (pid_u == 0xFFFFFFFFu) continue;
+                    const uint32_t xrow = s_xrow[m_loc];
+                    const float xs = s_xsc[m_loc];
+                    const float xr0 = v7_load_x_raw_elem(args.x_raw_va, xrow, x_raw_stride, c0, x_raw_f32);
+                    const float xr1 = v7_load_x_raw_elem(args.x_raw_va, xrow, x_raw_stride, c1, x_raw_f32);
+                    const float xr2 = v7_load_x_raw_elem(args.x_raw_va, xrow, x_raw_stride, c2, x_raw_f32);
+                    const float xr3 = v7_load_x_raw_elem(args.x_raw_va, xrow, x_raw_stride, c3, x_raw_f32);
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        const uint32_t r = n0 + tx + static_cast<uint32_t>(ni);
+                        if (r >= r_total) continue;
+                        const float od = (static_cast<float>(o_w[ni].x) * xr0 +
+                                          static_cast<float>(o_w[ni].y) * xr1 +
+                                          static_cast<float>(o_w[ni].z) * xr2 +
+                                          static_cast<float>(o_w[ni].w) * xr3) * o_sc[ni];
+                        const float val = static_cast<float>(a_tile[mi][ni]) * (xs * rscales[ni]) + od;
+                        v7_store_out_elem(args.out_va, static_cast<size_t>(pid_u) * out_stride + r, val, out_f32);
+                    }
                 }
+            };
+            store_rows(0u, acc);
+            if constexpr (Bm64) {
+                if (ci_count > 32u) store_rows(32u, acc1);
             }
         } else {
-            #pragma unroll
-            for (int mi = 0; mi < 4; ++mi) {
-                const uint32_t m_loc = ty + static_cast<uint32_t>(mi);
-                const uint32_t pid_u = s_pid[m_loc];
-                if (pid_u == 0xFFFFFFFFu) continue;
-                const uint32_t xrow = s_xrow[m_loc];
-                const float xs = s_xsc[m_loc];
+            auto store_rows_gen = [&](uint32_t ty_off, const auto& a_tile) __attribute__((always_inline)) {
                 #pragma unroll
-                for (int ni = 0; ni < 4; ++ni) {
-                    const uint32_t r = n0 + tx + static_cast<uint32_t>(ni);
-                    if (r >= r_total) continue;
-                    float val = static_cast<float>(acc[mi][ni]) * (xs * rscales[ni]);
-                    if (has_out) val += v7_outlier_dot_f32(desc, args.x_raw_va, xrow, r, x_raw_stride, x_raw_f32);
-                    v7_store_out_elem(args.out_va, static_cast<size_t>(pid_u) * out_stride + r, val, out_f32);
+                for (int mi = 0; mi < 4; ++mi) {
+                    const uint32_t m_loc = ty + ty_off + static_cast<uint32_t>(mi);
+                    const uint32_t pid_u = s_pid[m_loc];
+                    if (pid_u == 0xFFFFFFFFu) continue;
+                    const uint32_t xrow = s_xrow[m_loc];
+                    const float xs = s_xsc[m_loc];
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        const uint32_t r = n0 + tx + static_cast<uint32_t>(ni);
+                        if (r >= r_total) continue;
+                        float val = static_cast<float>(a_tile[mi][ni]) * (xs * rscales[ni]);
+                        if (has_out) val += v7_outlier_dot_f32(desc, args.x_raw_va, xrow, r, x_raw_stride, x_raw_f32);
+                        v7_store_out_elem(args.out_va, static_cast<size_t>(pid_u) * out_stride + r, val, out_f32);
+                    }
                 }
+            };
+            store_rows_gen(0u, acc);
+            if constexpr (Bm64) {
+                if (ci_count > 32u) store_rows_gen(32u, acc1);
             }
         }
         return;
@@ -3657,20 +3710,27 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
             }
             mults[q] = mult;
         }
+        constexpr uint32_t kNumHalfM = Bm64 ? 4u : 2u;
         #pragma unroll 1
-        for (uint32_t half_m = 0u; half_m < 2u; ++half_m) {
+        for (uint32_t half_m = 0u; half_m < kNumHalfM; ++half_m) {
             const uint32_t m_start = half_m * 16u;
             if (m_start >= ci_count) break;
             const uint32_t m_hi = ((ci_count - m_start) < 16u) ? (ci_count - m_start) : 16u;
-            if ((wave >> 2) == half_m) {
+            const uint32_t m_blk = half_m >> 1;
+            const uint32_t sub_half = half_m & 1u;
+            if ((wave >> 2) == sub_half) {
                 #pragma unroll
                 for (int mi = 0; mi < 4; ++mi) {
-                    const uint32_t m_loc = ty + static_cast<uint32_t>(mi);
+                    const uint32_t m_loc = m_blk * 32u + ty + static_cast<uint32_t>(mi);
                     const uint32_t rm = m_loc - m_start;
                     const float xs = s_xsc[m_loc];
                     #pragma unroll
                     for (int ni = 0; ni < 4; ++ni) {
-                        float val = static_cast<float>(acc[mi][ni]) * xs;
+                        int32_t a_val = acc[mi][ni];
+                        if constexpr (Bm64) {
+                            if (m_blk != 0u) a_val = acc1[mi][ni];
+                        }
+                        float val = static_cast<float>(a_val) * xs;
                         if (!outer_svh) val *= rscales[ni];
                         smem.s_unrot[rm][tx + static_cast<uint32_t>(ni)] = val;
                     }
@@ -3695,7 +3755,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                     }
                 }
             }
-            if (half_m == 0u && ci_count > 16u) v7_bm32_lds_barrier();
+            if (half_m + 1u < kNumHalfM && ci_count > m_start + 16u) v7_bm32_lds_barrier();
         }
     }
 }
@@ -3725,6 +3785,16 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(kV7Bm32P3triMinWaves, 16))) void hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32_unrot128_p3tri(
     Hix2Qwen4Hi2V7MoeGemmArgs args) {
     v7_moe_sorted_sdot4_bm32_run<true, true>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 16))) void hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm64_p3tri(
+    Hix2Qwen4Hi2V7MoeGemmArgs args) {
+    v7_moe_sorted_sdot4_bm32_run<false, true, true>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 16))) void hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm64_unrot128_p3tri(
+    Hix2Qwen4Hi2V7MoeGemmArgs args) {
+    v7_moe_sorted_sdot4_bm32_run<true, true, true>(args);
 }
 
 // ---------------------------------------------------------------------------

@@ -1319,6 +1319,20 @@ fn buildAllHipModulesForArch(
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
         .{
+            .name = "hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm64_p3tri",
+            .max_vgprs = "128",
+            .max_sgprs = "104",
+            .require_insns = &.{ "v_perm_b32", "ds_read_b128|ds_load_b128", DOT4_I8 },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm64_unrot128_p3tri",
+            .max_vgprs = "128",
+            .max_sgprs = "104",
+            .require_insns = &.{ "v_perm_b32", "ds_read_b128|ds_load_b128", DOT4_I8 },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
             .name = "hix2_qwen4_hi2v7_moe_gemv_pair_sk4_p3tri",
             .max_vgprs = if (is_rdna3) "72" else "64",
             .max_sgprs = "80",

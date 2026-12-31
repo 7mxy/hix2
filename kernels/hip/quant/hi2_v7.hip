@@ -3272,11 +3272,12 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
             }
 
             const bool rt_ok = (b_rt < n_rt);
-            if constexpr (kMode == 17 || kMode == 18 || kMode == 38 || kMode == 0 || kMode == 1) {
+            if constexpr (kMode == 17 || kMode == 18 || kMode == 38 || kMode == 9 || kMode == 0 || kMode == 1) {
                 auto decode_lo = [&](uint32_t w, uint32_t& q03, uint32_t& q47) __attribute__((always_inline)) {
                     if constexpr (kMode == 17) hix2_v6_decode_cid17_pre(lane, w, q03, q47);
                     else if constexpr (kMode == 18) hix2_v6_decode_cid18_pre(lane, w, q03, q47);
                     else if constexpr (kMode == 38) v7_decode_cid38_pre(lane, w, q03, q47);
+                    else if constexpr (kMode == 9) hix2_v6_decode_cid9_pre(lane, w, q03, q47);
                     else if constexpr (kMode == 0) v7_decode_v6_p3sum_from_w(cid, lane, w, q03, q47);
                     else v7_decode_v6_tri_from_w(cid, lane, w, 0u, q03, q47);
                 };
@@ -3367,6 +3368,26 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                         smem.gemm.sB.store_col_pair(kk, b_row, q03, q47);
                     }
                 }
+            } else if constexpr (kMode == 23) {
+                #pragma unroll
+                for (uint32_t kb = 0u; kb < 4u; kb += 2u) {
+                    uint32_t q0[2], q1[2];
+                    #pragma unroll
+                    for (uint32_t j = 0u; j < 2u; ++j) {
+                        const uint32_t kt = kt0 + kb + j;
+                        if (rt_ok && kt < n_kt) {
+                            v7_load_plain8_pair(codes, view, is_soa, use_slc, kt, b_rt, n_rt, lane, q0[j], q1[j]);
+                        } else {
+                            q0[j] = 0u;
+                            q1[j] = 0u;
+                        }
+                    }
+                    #pragma unroll
+                    for (uint32_t j = 0u; j < 2u; ++j) {
+                        const uint32_t kk = ((kb + j) << 2) + (b_kh << 1);
+                        smem.gemm.sB.store_col_pair(kk, b_row, q0[j], q1[j]);
+                    }
+                }
             } else {
                 #pragma unroll 1
                 for (uint32_t ki = 0u; ki < 4u; ++ki) {
@@ -3419,17 +3440,22 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
     struct Tag1 { enum { value = 1 }; };
     struct Tag2 { enum { value = 2 }; };
     struct Tag3 { enum { value = 3 }; };
+    struct Tag9 { enum { value = 9 }; };
     struct Tag17 { enum { value = 17 }; };
     struct Tag18 { enum { value = 18 }; };
+    struct Tag23 { enum { value = 23 }; };
     struct Tag38 { enum { value = 38 }; };
     if (fast_p3) {
         if (cid == 17u) run_kt_loop(Tag17{});
         else if (cid == 18u) run_kt_loop(Tag18{});
         else run_kt_loop(Tag38{});
     } else if (fast_tri) {
-        run_kt_loop(Tag1{});
+        if (cid == 9u) run_kt_loop(Tag9{});
+        else run_kt_loop(Tag1{});
     } else if (fast_tri10) {
         run_kt_loop(Tag2{});
+    } else if (cid == HIX2_HI2V7_CID_PLAIN8) {
+        run_kt_loop(Tag23{});
     } else {
         run_kt_loop(Tag3{});
     }

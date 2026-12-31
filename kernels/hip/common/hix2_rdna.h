@@ -107,3 +107,15 @@ __device__ __forceinline__ float hw_exp2_f32(float x) {
     return exp2f(x);
 #endif
 }
+
+namespace hix2_kir {
+// LDS-only workgroup barrier without global L0 invalidate (__syncthreads emits
+// buffer_gl0_inv + s_waitcnt_vscnt on RDNA1/2, stalling pure-LDS K-loops).
+__device__ __forceinline__ void kir_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+} // namespace hix2_kir

@@ -331,13 +331,13 @@ __device__ __forceinline__ float block_sum_f32(float v, uint32_t tid, float* s_r
     if (lane == 0u) {
         s_red[wave] = v;
     }
-    __syncthreads();
+    kir_lds_barrier();
     float sum = 0.0f;
     #pragma unroll
     for (int w = 0; w < kNumWaves; ++w) {
         sum += s_red[w];
     }
-    __syncthreads();
+    kir_lds_barrier();
     return sum;
 }
 
@@ -358,13 +358,13 @@ __device__ __forceinline__ float block_max_f32(float v, uint32_t tid, float* s_r
     if (lane == 0u) {
         s_red[wave] = v;
     }
-    __syncthreads();
+    kir_lds_barrier();
     float best = s_red[0];
     #pragma unroll
     for (int w = 1; w < kNumWaves; ++w) {
         best = fmaxf(best, s_red[w]);
     }
-    __syncthreads();
+    kir_lds_barrier();
     return best;
 }
 
@@ -392,7 +392,7 @@ __device__ __forceinline__ void block_argmax(
         s_val[wave] = best_val;
         s_idx[wave] = best_idx;
     }
-    __syncthreads();
+    kir_lds_barrier();
     float gb = s_val[0];
     uint32_t gi = s_idx[0];
     #pragma unroll
@@ -404,7 +404,7 @@ __device__ __forceinline__ void block_argmax(
             gi = oi;
         }
     }
-    __syncthreads();
+    kir_lds_barrier();
     best_val = gb;
     best_idx = gi;
 }

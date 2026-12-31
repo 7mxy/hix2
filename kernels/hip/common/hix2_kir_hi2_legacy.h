@@ -10,6 +10,7 @@
 #include "hix2_common.h"
 #include "hix2_fwht.h"
 #include "hix2_kir_quant.h"
+#include "hix2_kir_sched.h"
 #include "hix2_wmma.h"
 
 namespace hix2_kir {
@@ -413,7 +414,7 @@ __device__ __forceinline__ float kir_fwht_reduce_tok_am(
     float* s_am) {
     am = hix2_wave_max_f32(am);
     if (lane == 0u) s_am[wave] = am;
-    __syncthreads();
+    kir_lds_barrier();
     float tok_am = s_am[0];
     #pragma unroll
     for (int i = 1; i < 8; ++i) tok_am = fmaxf(tok_am, s_am[i]);
@@ -929,7 +930,7 @@ __device__ __forceinline__ void kir_hi2_v5_fwht_quant_i8_rot128_none_run(const H
         }
         am = hix2_wave_max_f32(am);
         if (lane == 0u) s_am[wave] = am;
-        __syncthreads();
+        kir_lds_barrier();
         float tok_am = s_am[0];
         #pragma unroll
         for (uint32_t w = 1u; w < NW; ++w) tok_am = fmaxf(tok_am, s_am[w]);
@@ -979,7 +980,7 @@ __device__ __forceinline__ void kir_hi2_v5_fwht_quant_i8_rot128_none_run(const H
         }
         am = hix2_wave_max_f32(am);
         if (lane == 0u) s_am[wave] = am;
-        __syncthreads();
+        kir_lds_barrier();
         float tok_am = s_am[0];
         #pragma unroll
         for (uint32_t w = 1u; w < NW; ++w) tok_am = fmaxf(tok_am, s_am[w]);
@@ -1131,7 +1132,7 @@ __device__ __forceinline__ void kir_hi2_v5_fwht_quant_i8_multirow_run(const Hix2
     }
     am = hix2_wave_max_f32(am);
     if (lane == 0u) s_am[wave] = am;
-    __syncthreads();
+    kir_lds_barrier();
 
     if (active) {
         const uint32_t base_w = local_row * tiles;
@@ -1469,7 +1470,7 @@ __device__ __forceinline__ bool kir_hi2_v4_load_lut(
             const uint32_t c1 = cb4[t >> 4];
             lds_i4[t] = c0 | (c1 << 16);
         }
-        __syncthreads();
+        kir_lds_barrier();
         const uint32_t r = (bx - tiles3) * 64u + tid;
         if (r >= c4) return false;
         global_bucket_r = c3 + r;
@@ -1483,7 +1484,7 @@ __device__ __forceinline__ bool kir_hi2_v4_load_lut(
         const uint32_t e3 = cb2[(t >> 6) & 3u];
         lds_i2[t] = make_uint2(e0 | (e1 << 16), e2 | (e3 << 16));
     }
-    __syncthreads();
+    kir_lds_barrier();
     const uint32_t r = (bx - tiles3 - tiles4) * 64u + tid;
     if (r >= c2) return false;
     global_bucket_r = c3 + c4 + r;
@@ -3316,7 +3317,7 @@ __device__ __forceinline__ void kir_hi2_legacy_gemm_run(ArgsT args) {
             lds.sh_xsc[tid] = ok ? x_sc[xrow] : 0.0f;
         }
     }
-    __syncthreads();
+    kir_lds_barrier();
 
     const int nrg = static_cast<int>(hix2_readfirst_u32(static_cast<uint32_t>((ci_count + 7) >> 3)));
     const int n_m_tiles = static_cast<int>(hix2_readfirst_u32(static_cast<uint32_t>((ci_count + 15) >> 4)));
@@ -3401,7 +3402,7 @@ __device__ __forceinline__ void kir_hi2_legacy_gemm_run(ArgsT args) {
 
         if (ck_start < ck_end) {
             load_and_store_x_tile(ck_start, 0);
-            __syncthreads();
+            kir_lds_barrier();
         }
         for (int ck = ck_start; ck < ck_end; ++ck) {
             const int buf = (ck - ck_start) & 1;
@@ -3421,7 +3422,7 @@ __device__ __forceinline__ void kir_hi2_legacy_gemm_run(ArgsT args) {
             }
             if (has_next_ck) {
                 if constexpr (BM == 16) store_x_elem(next_x0, buf ^ 1, 0u);
-                __syncthreads();
+                kir_lds_barrier();
             }
         }
     } else {
@@ -3450,7 +3451,7 @@ __device__ __forceinline__ void kir_hi2_legacy_gemm_run(ArgsT args) {
         if constexpr (Trait::NBUF == 2u) {
             if (nchunks > 0) {
                 load_and_store_x_tile(0, 0);
-                __syncthreads();
+                kir_lds_barrier();
             }
             for (int ck = 0; ck < nchunks; ++ck) {
                 const int buf = ck & 1;
@@ -3461,19 +3462,19 @@ __device__ __forceinline__ void kir_hi2_legacy_gemm_run(ArgsT args) {
                         lds.a[buf], bp, u_mode, b_pad, b_count, row_j, valid_j, active_r2,
                         v4_cb0, v4_cb1, lds.lut, nrg, n_m_tiles, lane, acc);
                 }
-                if (has_next) __syncthreads();
+                if (has_next) kir_lds_barrier();
             }
         } else {
             for (int ck = 0; ck < nchunks; ++ck) {
                 load_and_store_x_tile(ck, 0);
-                __syncthreads();
+                kir_lds_barrier();
                 if (lane_active) {
                     kir_hi2_v4_a16_gemm_ck_steps<BM>(
                         lds.a[0], bp, u_mode, b_pad, b_count, wave_n0, active_r2, u_sym,
                         cb3_pos_lo, cb3_pos_hi, cb3_neg_lo, cb3_neg_hi,
                         lds.lut, nrg, lane, acc);
                 }
-                __syncthreads();
+                kir_lds_barrier();
             }
         }
 #if defined(HIX2_RDNA3)

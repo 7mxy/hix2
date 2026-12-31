@@ -1821,6 +1821,7 @@ test {
     _ = @import("model/deepseek41/fitq2_projection.zig");
     _ = @import("model/deepseek41/runner.zig");
     _ = @import("model/deepseek41/engine.zig");
+    _ = @import("model/deepseek41/d7.zig");
     _ = @import("model/deepseek41/test_indexer_fast.zig");
     _ = @import("model/deepseek41/test_w4a4_prefill.zig");
     _ = @import("model/hy41/config.zig");

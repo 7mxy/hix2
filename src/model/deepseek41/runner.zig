@@ -1217,6 +1217,7 @@ pub const Ds41Kernels = struct {
     indexer_topk_radix: ?hal.KernelDesc = null,
     kv_quant_i8_g32: ?hal.KernelDesc = null,
     kv_quant_rkv: ?hal.KernelDesc = null,
+    kv_quant_rkv_8b: ?hal.KernelDesc = null,
     kv_quant_fp8_e4m3: ?hal.KernelDesc = null,
     kv_quant_fp8_e5m2: ?hal.KernelDesc = null,
     sparse_mla: hal.KernelDesc,
@@ -1546,6 +1547,7 @@ pub const Ds41Kernels = struct {
         if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_rkv_mla.hsaco")) |rkv_mod| {
             try kernel_bundle.loadOptionalInto(&out, device, rkv_mod, .{
                 .kv_quant_rkv = "hix2_ds41_kv_quant_rkv",
+                .kv_quant_rkv_8b = "hix2_ds41_kv_quant_rkv_8b",
                 .kv_quant_fp8_e4m3 = "hix2_ds41_kv_quant_fp8_e4m3",
                 .kv_quant_fp8_e5m2 = "hix2_ds41_kv_quant_fp8_e5m2",
                 .sparse_mla_rkv_8b = "hix2_ds41_sparse_mla_rkv_8b",
@@ -7359,13 +7361,17 @@ pub const Runner = struct {
                 if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_quant_k_i8, .owner = @intCast(owner), .ratio = ratio });
             }
             if (rkv.main_kv_is_rkv) {
+                const use_rkv_8b_vec = (rkv.kv_mode == .hi2_8b and rk.k.kv_quant_rkv_8b != null and
+                    head_dim == 512 and mc.qk_rope_head_dim == 64 and rkv.main_kv_row_bytes == 608 and
+                    ((main_dst_va | rkv.main_kv_vas[owner] | rkv.main_kv_sink_vas[owner]) & 7) == 0);
                 const rkv_k = switch (rkv.kv_mode) {
                     .fp8_e4m3 => rk.k.kv_quant_fp8_e4m3,
                     .fp8_e5m2 => rk.k.kv_quant_fp8_e5m2,
-                    else => rk.k.kv_quant_rkv,
+                    else => if (use_rkv_8b_vec) rk.k.kv_quant_rkv_8b else rk.k.kv_quant_rkv,
                 } orelse return error.MissingRkvKernel;
-                const grid_y: u32 = if (kv_pager.isFp8Kv(rkv.kv_mode)) 1 else ((head_dim + 31) / 32 + 7) / 8;
-                try self.sub(rk, rkv_k, .{ new_rows, grid_y, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41KvQuantRkvArgs{
+                const grid_y: u32 = if (kv_pager.isFp8Kv(rkv.kv_mode) or use_rkv_8b_vec) 1 else ((head_dim + 31) / 32 + 7) / 8;
+                const blk_x: u32 = if (use_rkv_8b_vec) 128 else 256;
+                try self.sub(rk, rkv_k, .{ new_rows, grid_y, 1 }, .{ blk_x, 1, 1 }, abi.Hix2Ds41KvQuantRkvArgs{
                     .src_f16_va = main_dst_va,
                     .dst_rkv_va = rkv.main_kv_vas[owner] + @as(u64, row_start) * rkv.main_kv_row_bytes,
                     .sink_f16_va = rkv.main_kv_sink_vas[owner],
@@ -11288,7 +11294,7 @@ pub const Runner = struct {
                             .pad1 = 0,
                         });
                         try self.sub(rk, rk.k.router_p2, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
-                    } else if (!self.is_metal and m_tokens >= 128 and rk.k.router_gemm_bf16 != null) {
+                    } else if (!self.is_metal and m_tokens >= 32 and rk.k.router_gemm_bf16 != null) {
                         try self.sub(rk, rk.k.router_gemm_bf16.?, .{ (ne + 63) / 64, (m_tokens + 31) / 32, 1 }, .{ 256, 1, 1 }, rt_args);
                         try self.sub(rk, rk.k.router_p2, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
                     } else {

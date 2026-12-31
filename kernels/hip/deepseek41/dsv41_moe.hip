@@ -187,7 +187,7 @@ void hix2_ds41_router_p2(Hix2Ds41RouterSplitArgs a) {
             s_val[buf][wave] = bv;
             s_idx[buf][wave] = bi;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         float wv = (lane < 8u) ? s_val[buf][lane] : -__builtin_huge_valf();
         uint32_t wi = (lane < 8u) ? s_idx[buf][lane] : 0xFFFFFFFFu;
@@ -314,7 +314,7 @@ void hix2_ds41_router_gemm_bf16(Hix2Ds41RouterSplitArgs a) {
                 }
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         const uint32_t m_l0 = wm * 16u + lm * 4u;
         const uint32_t n_l0 = wn * 16u + ln * 2u;
@@ -348,7 +348,7 @@ void hix2_ds41_router_gemm_bf16(Hix2Ds41RouterSplitArgs a) {
                 }
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
     }
 
     float b_c[2];

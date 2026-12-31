@@ -7333,6 +7333,29 @@ fn benchRdnaHi2V6Gate3(
         }
     }
 
+    // M2-M7 narrow INT8 indexer parity fixture (partial key tile, delayed causal visibility, masked tails).
+    const k_idx_narrow = try device.getKernel(mla_rdna_m, "hix2_ds41_indexer_score_i8_narrow");
+    for (2..8) |rows| {
+        var ref = idx_got_a;
+        ref.m_tokens = @intCast(rows);
+        ref.ratio = 2;
+        ref.start_pos = ikv * ref.ratio - @as(u32, @intCast(rows));
+        var got = ref;
+        got.out_scores_va = isc_got_d.va;
+        ref.out_scores_va = isc_ref_d.va;
+        try device.submitKernel(q, k_idx_bm64, .{ (ikv + 127) / 128, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ref), null);
+        try device.submitKernel(q, k_idx_narrow, .{ (ikv + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&got), sig);
+        try device.waitSignal(q, sig, 5_000_000_000);
+        try arena.copyOut(device, std.mem.sliceAsBytes(isc_ref_h), isc_ref_d);
+        try arena.copyOut(device, std.mem.sliceAsBytes(isc_got_h), isc_got_d);
+        for (isc_ref_h[0 .. rows * ikv], isc_got_h[0 .. rows * ikv], 0..) |ra, gb, i| {
+            if (@as(u32, @bitCast(ra)) != @as(u32, @bitCast(gb))) {
+                try out.print("PARITY FAIL idx_narrow rows={d} idx={d} (m={d},k={d}) ref={e} got={e}\n", .{ rows, i, i / ikv, i % ikv, ra, gb });
+                return error.VerificationFailed;
+            }
+        }
+    }
+
     try out.print(
         "  [Wave3E parity+bench] plain8_2048: old={d:.2}ms new64x128={d:.2}ms (abs={e}) | plain8_47: old={d:.3}ms new={d:.3}ms | cid6_ep8_2048: cid6={d:.2}ms (abs={e}) | idx_bm64_179 max_abs={e}\n",
         .{ p8_old_ms, p8_new_ms, p8_max_abs, p8_old47_ms, p8_new47_ms, moe_cid6_ms, cid6_moe_abs, idx_max_abs },

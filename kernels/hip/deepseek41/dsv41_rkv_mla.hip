@@ -29,16 +29,6 @@ __device__ __forceinline__ float rkv_exp_f32(float x) {
     return exp2f(x * 1.4426950408889634f);
 }
 
-// Workgroup LDS-only barrier without global/L0 cache invalidation (__syncthreads emits
-// buffer_gl0_inv + s_waitcnt_vscnt on RDNA1/2, flushing CU L0 cache every 8-key tile).
-__device__ __forceinline__ void rkv_lds_barrier() {
-#if defined(__HIP_DEVICE_COMPILE__)
-    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-#else
-    __syncthreads();
-#endif
-}
-
 __device__ __forceinline__ uint32_t rkv_mla_k_pe_off(uint32_t kv_mode, uint32_t c_dim) {
     const uint32_t c_bytes = hix2_kir::rkv_record_bytes(kv_mode, c_dim);
     return (c_bytes + 15u) & ~15u;
@@ -241,6 +231,67 @@ void hix2_ds41_kv_quant_rkv(Hix2Ds41KvQuantRkvArgs a) {
     }
 }
 
+// Vectorized 1-row/CTA encoder for hi2-8b MLA (head_dim=512, rope_dim=64, c_dim=448, 608 B/row).
+// 4 Wave32/CTA (16 groups = 512 dims), 4 elems/lane uint2 coalesced load, 3-shuffle FWHT-32 b4,
+// coalesced uint32_t store, 0 B LDS, 0 barriers. Bit-identical to hix2_ds41_kv_quant_rkv.
+// Grid: (n_rows, 1, 1), Block: (128, 1, 1).
+extern "C" __global__ __launch_bounds__(128)
+void hix2_ds41_kv_quant_rkv_8b(Hix2Ds41KvQuantRkvArgs a) {
+    constexpr uint32_t kHeadDim = 512u;
+    constexpr uint32_t kRopeDim = 64u;
+    constexpr uint32_t kCDim = 448u;
+    constexpr uint32_t kCGrp = 14u;
+    constexpr uint32_t kPeOff = 480u;
+    constexpr uint32_t kRowBytes = 608u;
+
+    const uint32_t row = blockIdx.x;
+    if (row >= a.n_rows || a.head_dim != kHeadDim || a.rope_dim != kRopeDim) return;
+    if (a.kv_mode != HIX2_KV_MODE_HI2_8B || (a.row_bytes != 0u && a.row_bytes != kRowBytes)) return;
+
+    const uint32_t wave = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t g_in_w = lane >> 3;
+    const uint32_t t = lane & 7u;
+    const uint32_t g = wave * 4u + g_in_w;
+    const uint32_t elem = g * 32u + t * 4u;
+
+    const uint32_t src_stride = (a.src_stride > 0u) ? a.src_stride : kHeadDim;
+    const uint2 v = *reinterpret_cast<G_CPTR(uint2)>(
+        reinterpret_cast<G_CPTR(uint16_t)>(a.src_f16_va) + static_cast<uint64_t>(row) * src_stride + elem);
+
+    const uint32_t logical_row = a.row_start + row;
+    if (a.sink_f16_va != 0ull && logical_row < kRkvMaxSinkRows) {
+        *reinterpret_cast<G_PTR(uint2)>(
+            reinterpret_cast<G_PTR(uint16_t)>(a.sink_f16_va) + static_cast<uint64_t>(logical_row) * kHeadDim + elem) = v;
+    }
+
+    G_PTR(uint8_t) dst_rec = reinterpret_cast<G_PTR(uint8_t)>(a.dst_rkv_va) + static_cast<uint64_t>(row) * kRowBytes;
+    if (g < kCGrp) {
+        float x0, x1, x2, x3;
+        hix2_unpack_h2_word(v.x, x0, x1);
+        hix2_unpack_h2_word(v.y, x2, x3);
+        rkv_fwht32_fwd_b4(x0, x1, x2, x3, g, lane);
+        float am = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
+        am = fmaxf(am, hix2_kir::shfl_xor_f32<1>(am));
+        am = fmaxf(am, hix2_kir::shfl_xor_f32<2>(am));
+        am = fmaxf(am, hix2_kir::shfl_xor_f32<4>(am));
+        const float sf = fminf(fmaxf(am * (1.0f / 127.0f), 1.0e-8f), 65504.0f / 127.0f);
+        const uint16_t sh = hix2_f2h_bits(sf);
+        const float s = hix2_h_bits2f(sh);
+        const float inv = (s > 0.0f) ? (1.0f / s) : 0.0f;
+        const int32_t q0 = min(127, max(-127, static_cast<int32_t>(rintf(x0 * inv))));
+        const int32_t q1 = min(127, max(-127, static_cast<int32_t>(rintf(x1 * inv))));
+        const int32_t q2 = min(127, max(-127, static_cast<int32_t>(rintf(x2 * inv))));
+        const int32_t q3 = min(127, max(-127, static_cast<int32_t>(rintf(x3 * inv))));
+        *reinterpret_cast<G_PTR(uint32_t)>(dst_rec + elem) = rkv_pack_i8x4_raw(q0, q1, q2, q3);
+        if (t == 0u) {
+            reinterpret_cast<G_PTR(uint16_t)>(dst_rec + kCDim)[g] = sh;
+        }
+    } else {
+        *reinterpret_cast<G_PTR(uint2)>(dst_rec + kPeOff + ((g - kCGrp) * 32u + t * 4u) * 2u) = v;
+    }
+}
+
 // 1-Wave32/head, 8-head/CTA double-buffered Split-K Sparse MLA reader for HI2-KV / HI4-KV.
 // UseSdot4 = false -> exact v_dot2_f32_f16 (hi2-8b/6b/5b/4b).
 // UseSdot4 = true  -> exact Q8 x K4 via 2x kir_dot8_i4 when has_dot8_i4 (RDNA2 gfx1030/gfx1031),
@@ -378,9 +429,9 @@ __device__ __forceinline__ void rkv_sparse_mla_mqa8_impl(const Hix2Ds41SparseMla
             } else if (lane == 0u) {
                 s_valid[0][wave] = 0u;
             }
-            rkv_lds_barrier();
+            hix2_kir::kir_lds_barrier();
             attend_f16_tile(n_kt);
-            rkv_lds_barrier();
+            hix2_kir::kir_lds_barrier();
         }
     }
 
@@ -565,7 +616,7 @@ __device__ __forceinline__ void rkv_sparse_mla_mqa8_impl(const Hix2Ds41SparseMla
         uint32_t pv = 0u;
         prefetch_rkv_regs(0u, sel_lo + wave, p0, pv);
         store_rkv_regs_to_lds(0u, p0, pv);
-        rkv_lds_barrier();
+        hix2_kir::kir_lds_barrier();
 
         uint32_t cur_buf = 0u;
         for (uint32_t s_base = sel_lo; s_base < sel_hi; s_base += kRkvTileKeys) {
@@ -723,7 +774,7 @@ __device__ __forceinline__ void rkv_sparse_mla_mqa8_impl(const Hix2Ds41SparseMla
             }
             if (has_next) {
                 store_rkv_regs_to_lds(nxt_buf, p0, pv);
-                rkv_lds_barrier();
+                hix2_kir::kir_lds_barrier();
             }
             cur_buf = nxt_buf;
         }
@@ -810,14 +861,14 @@ __device__ __forceinline__ void rkv_phase1b_attend_sinks(
     const uint32_t tid = threadIdx.x;
     if (sink_rows <= kRkvMaxSinkRows) {
         if (tid < kRkvMaxSinkRows) s_sink_cnt[tid] = 0u;
-        rkv_lds_barrier();
+        hix2_kir::kir_lds_barrier();
         for (uint32_t s_idx = sel_lo + tid; s_idx < sel_hi; s_idx += 256u) {
             const int32_t crow = sel_ptr[s_idx];
             if (crow >= 0 && static_cast<uint32_t>(crow) < sink_rows) {
                 atomicAdd(&s_sink_cnt[static_cast<uint32_t>(crow)], 1u);
             }
         }
-        rkv_lds_barrier();
+        hix2_kir::kir_lds_barrier();
         if (!active) return;
         for (uint32_t r = 0u; r < sink_rows; ++r) {
             const uint32_t cnt = s_sink_cnt[r];
@@ -993,7 +1044,7 @@ __device__ __forceinline__ void rkv_8b_dot2_lb12_512_64_impl(const Hix2Ds41Spars
             } else if (lane == 0u) {
                 s_valid[0][wave] = 0u;
             }
-            rkv_lds_barrier();
+            hix2_kir::kir_lds_barrier();
             if (active) {
                 for (uint32_t kt = 0u; kt < n_kt; ++kt) {
                     if (s_valid[0][kt] == 0u) continue;
@@ -1030,7 +1081,7 @@ __device__ __forceinline__ void rkv_8b_dot2_lb12_512_64_impl(const Hix2Ds41Spars
                     }
                 }
             }
-            rkv_lds_barrier();
+            hix2_kir::kir_lds_barrier();
         }
     }
 
@@ -1090,7 +1141,7 @@ __device__ __forceinline__ void rkv_8b_dot2_lb12_512_64_impl(const Hix2Ds41Spars
         uint32_t pv = 0u;
         prefetch_regs(0u, sel_lo + wave, p0, pv);
         store_regs(0u, p0, pv);
-        rkv_lds_barrier();
+        hix2_kir::kir_lds_barrier();
 
         uint32_t cur_buf = 0u;
         for (uint32_t s_base = sel_lo; s_base < sel_hi; s_base += kRkvTileKeys) {
@@ -1147,7 +1198,7 @@ __device__ __forceinline__ void rkv_8b_dot2_lb12_512_64_impl(const Hix2Ds41Spars
             }
             if (has_next) {
                 store_regs(nxt_buf, p0, pv);
-                rkv_lds_barrier();
+                hix2_kir::kir_lds_barrier();
             }
             cur_buf = nxt_buf;
         }
@@ -1313,16 +1364,17 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
             } else if (lane == 0u) {
                 s_valid[0][wave] = 0u;
             }
-            rkv_lds_barrier();
+            hix2_kir::kir_lds_barrier();
             if (active) {
                 for (uint32_t kt = 0u; kt < n_kt; ++kt) {
                     if (s_valid[0][kt] == 0u) continue;
+                    uint2 kv_r[4];
                     float dot = 0.0f;
                     #pragma unroll
                     for (int b = 0; b < 4; ++b) {
-                        const uint2 kv = s_m.k_f16[kt][static_cast<uint32_t>(b) * 32u + lane];
-                        dot = rkv_dot2_h2(qp[b].x, kv.x, dot);
-                        dot = rkv_dot2_h2(qp[b].y, kv.y, dot);
+                        kv_r[b] = s_m.k_f16[kt][static_cast<uint32_t>(b) * 32u + lane];
+                        dot = rkv_dot2_h2(qp[b].x, kv_r[b].x, dot);
+                        dot = rkv_dot2_h2(qp[b].y, kv_r[b].y, dot);
                     }
                     const float score = hix2_kir::rkv_wave_sum_asc_f32(dot) * a.scale;
                     float p;
@@ -1339,10 +1391,9 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
                     denom += p;
                     #pragma unroll
                     for (int b = 0; b < 4; ++b) {
-                        const uint2 kv = s_m.k_f16[kt][static_cast<uint32_t>(b) * 32u + lane];
                         float k0, k1, k2, k3;
-                        hix2_unpack_h2_word(kv.x, k0, k1);
-                        hix2_unpack_h2_word(kv.y, k2, k3);
+                        hix2_unpack_h2_word(kv_r[b].x, k0, k1);
+                        hix2_unpack_h2_word(kv_r[b].y, k2, k3);
                         acc[b * 4 + 0] = fmaf(p, k0, acc[b * 4 + 0]);
                         acc[b * 4 + 1] = fmaf(p, k1, acc[b * 4 + 1]);
                         acc[b * 4 + 2] = fmaf(p, k2, acc[b * 4 + 2]);
@@ -1350,7 +1401,7 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
                     }
                 }
             }
-            rkv_lds_barrier();
+            hix2_kir::kir_lds_barrier();
         }
     }
 
@@ -1427,7 +1478,7 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
         };
 
         prefetch_direct(0u, sel_lo + wave);
-        rkv_lds_barrier();
+        hix2_kir::kir_lds_barrier();
 
         uint32_t cur_buf = 0u;
         for (uint32_t s_base = sel_lo; s_base < sel_hi; s_base += kRkvTileKeys) {
@@ -1444,17 +1495,25 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
                     const uint16_t* pe_ptr = reinterpret_cast<const uint16_t*>(rec + kPeOff);
                     float d_acc = 0.0f;
                     float d_pe = 0.0f;
+                    uint32_t kw_r[4];
+                    float ksc_r[4];
+                    uint32_t kpe_y_r = 0u;
                     #pragma unroll
                     for (int b = 0; b < 4; ++b) {
                         const uint32_t g = static_cast<uint32_t>(b) * 4u + g_in_b;
                         if (g < kCGrp) {
                             const uint32_t kw = *reinterpret_cast<const uint32_t*>(rec + g * 32u + t * 4u);
                             const float k_sc = s_m.p2.k_sc[cur_buf][kt][g];
+                            kw_r[b] = kw;
+                            ksc_r[b] = k_sc;
                             const int32_t gd = hix2_kir::kir_dot4_i8(q_i8[b], static_cast<int32_t>(kw), 0);
                             d_acc = fmaf(k_sc * q_sc[b], static_cast<float>(gd), d_acc);
                         } else {
                             const uint32_t pe_d = (g - kCGrp) * 32u + t * 4u;
                             const uint2 kpe = *reinterpret_cast<const uint2*>(pe_ptr + pe_d);
+                            kw_r[b] = kpe.x;
+                            kpe_y_r = kpe.y;
+                            ksc_r[b] = 0.0f;
                             d_pe = rkv_dot2_h2(qp_pe.x, kpe.x, d_pe);
                             d_pe = rkv_dot2_h2(qp_pe.y, kpe.y, d_pe);
                         }
@@ -1478,8 +1537,8 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
                     for (int b = 0; b < 4; ++b) {
                         const uint32_t g = static_cast<uint32_t>(b) * 4u + g_in_b;
                         if (g < kCGrp) {
-                            const uint32_t kw = *reinterpret_cast<const uint32_t*>(rec + g * 32u + t * 4u);
-                            const float p_sc = p * s_m.p2.k_sc[cur_buf][kt][g];
+                            const uint32_t kw = kw_r[b];
+                            const float p_sc = p * ksc_r[b];
                             zp_acc[b] = fmaf(p_sc, -128.0f, zp_acc[b]);
                             const uint32_t kwu = kw ^ 0x80808080u;
                             acc[b * 4 + 0] = fmaf(p_sc, static_cast<float>(kwu & 0xFFu), acc[b * 4 + 0]);
@@ -1487,11 +1546,9 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
                             acc[b * 4 + 2] = fmaf(p_sc, static_cast<float>((kwu >> 16) & 0xFFu), acc[b * 4 + 2]);
                             acc[b * 4 + 3] = fmaf(p_sc, static_cast<float>(kwu >> 24), acc[b * 4 + 3]);
                         } else {
-                            const uint32_t pe_d = (g - kCGrp) * 32u + t * 4u;
-                            const uint2 kpe = *reinterpret_cast<const uint2*>(pe_ptr + pe_d);
                             float k0, k1, k2, k3;
-                            hix2_unpack_h2_word(kpe.x, k0, k1);
-                            hix2_unpack_h2_word(kpe.y, k2, k3);
+                            hix2_unpack_h2_word(kw_r[b], k0, k1);
+                            hix2_unpack_h2_word(kpe_y_r, k2, k3);
                             acc[b * 4 + 0] = fmaf(p, k0, acc[b * 4 + 0]);
                             acc[b * 4 + 1] = fmaf(p, k1, acc[b * 4 + 1]);
                             acc[b * 4 + 2] = fmaf(p, k2, acc[b * 4 + 2]);
@@ -1500,7 +1557,7 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
                     }
                 }
             }
-            if (has_next) rkv_lds_barrier();
+            if (has_next) hix2_kir::kir_lds_barrier();
             cur_buf = nxt_buf;
         }
 
@@ -1678,7 +1735,7 @@ __device__ __forceinline__ void rkv_fp8_quant_512_64_impl(Hix2Ds41KvQuantRkvArgs
         __shared__ float s_x[kFp8HeadDim];
         s_x[d0 + 0u] = v0;
         s_x[d0 + 1u] = v1;
-        rkv_lds_barrier();
+        hix2_kir::kir_lds_barrier();
         const uint32_t g0 = wave;
         if (g0 < kFp8CGrp) {
             s_x[g0 * 32u + lane] = hix2_kir::rkv_fwht32_fwd(s_x[g0 * 32u + lane], lane, g0);
@@ -1687,7 +1744,7 @@ __device__ __forceinline__ void rkv_fp8_quant_512_64_impl(Hix2Ds41KvQuantRkvArgs
         if (g1 < kFp8CGrp) {
             s_x[g1 * 32u + lane] = hix2_kir::rkv_fwht32_fwd(s_x[g1 * 32u + lane], lane, g1);
         }
-        rkv_lds_barrier();
+        hix2_kir::kir_lds_barrier();
         v0 = s_x[d0 + 0u];
         v1 = s_x[d0 + 1u];
     }
@@ -1697,7 +1754,7 @@ __device__ __forceinline__ void rkv_fp8_quant_512_64_impl(Hix2Ds41KvQuantRkvArgs
         float am = fmaxf(fabsf(v0), fabsf(v1));
         am = hix2_kir::rkv_wave_max_f32(am);
         if (lane == 0u) s_max[wave] = am;
-        rkv_lds_barrier();
+        hix2_kir::kir_lds_barrier();
         if (tid == 0u) {
             float m = s_max[0];
             #pragma unroll
@@ -1709,7 +1766,7 @@ __device__ __forceinline__ void rkv_fp8_quant_512_64_impl(Hix2Ds41KvQuantRkvArgs
             const float sc_f = hix2_h_bits2f(sc_h);
             s_max[0] = (m > 0.0f && sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
         }
-        rkv_lds_barrier();
+        hix2_kir::kir_lds_barrier();
         const float inv = s_max[0];
         dst[d0 + 0u] = rkv_f32_to_e4m3fn_rne(v0 * inv);
         dst[d0 + 1u] = rkv_f32_to_e4m3fn_rne(v1 * inv);
@@ -1798,7 +1855,7 @@ __device__ __forceinline__ void rkv_fp8_mla_512_64_impl(const Hix2Ds41SparseMlaR
             } else if (lane == 0u) {
                 s_valid[0][wave] = 0u;
             }
-            rkv_lds_barrier();
+            hix2_kir::kir_lds_barrier();
             if (active) {
                 for (uint32_t kt = 0u; kt < n_kt; ++kt) {
                     if (s_valid[0][kt] == 0u) continue;
@@ -1835,7 +1892,7 @@ __device__ __forceinline__ void rkv_fp8_mla_512_64_impl(const Hix2Ds41SparseMlaR
                     }
                 }
             }
-            rkv_lds_barrier();
+            hix2_kir::kir_lds_barrier();
         }
     }
 
@@ -1891,7 +1948,7 @@ __device__ __forceinline__ void rkv_fp8_mla_512_64_impl(const Hix2Ds41SparseMlaR
         };
 
         prefetch_fp8(0u, sel_lo + wave);
-        rkv_lds_barrier();
+        hix2_kir::kir_lds_barrier();
 
         uint32_t cur_buf = 0u;
         for (uint32_t s_base = sel_lo; s_base < sel_hi; s_base += kRkvTileKeys) {
@@ -1941,7 +1998,7 @@ __device__ __forceinline__ void rkv_fp8_mla_512_64_impl(const Hix2Ds41SparseMlaR
                     }
                 }
             }
-            if (has_next) rkv_lds_barrier();
+            if (has_next) hix2_kir::kir_lds_barrier();
             cur_buf = nxt_buf;
         }
 

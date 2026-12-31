@@ -36,10 +36,10 @@ __device__ __forceinline__ void ds41_indexer_score_i8_narrow(const Hix2Ds41Index
             w = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(a.weights_va)[off]) *
                 a.weight_scale * reinterpret_cast<G_CPTR(float)>(a.q_sc_va)[off];
         }
-        if (m != 0u) __syncthreads();
+        if (m != 0u) hix2_kir::kir_lds_barrier();
         query[tid >> 3][tid & 7u] = q;
         if (tid < 32u) weights[tid] = w;
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         float sum = 0.0f;
         #pragma unroll 1
         for (int h = 0; h < 32; ++h) {

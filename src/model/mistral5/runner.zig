@@ -2609,7 +2609,7 @@ pub const Runner = struct {
             }
 
             const eff_end = eff_pos + sm;
-            const need_sparse = (eff_end > mc.dsa_topk);
+            const need_sparse = sparse_bypass.dsaUseSparse(eff_end, mc.dsa_topk);
             const topk_va: u64 = if (need_sparse) (rk.scratch.dsa_topk_ids.va + @as(u64, tok_cursor) * mc.dsa_topk * 4) else 0;
             if (need_sparse) {
                 const stride = if (is_decode) @min(self.max_seq_len, std.mem.alignForward(u32, eff_end, 4096)) else eff_end;
@@ -5777,7 +5777,7 @@ pub const Runner = struct {
                 h.update(std.mem.asBytes(&src_stream_offs[k]));
                 const eff_end = sl.pos + @as(u32, @intCast(ts.len));
                 max_pos = @max(max_pos, eff_end);
-                const seq_sparse: u8 = if (eff_end > mc0.dsa_topk) 1 else 0;
+                const seq_sparse: u8 = if (sparse_bypass.dsaUseSparse(eff_end, mc0.dsa_topk)) 1 else 0;
                 const seq_bucket: u32 = if (seq_sparse != 0) @min(self.max_seq_len, std.mem.alignForward(u32, eff_end, 4096)) else 0;
                 if (seq_sparse != 0) any_sparse = 1;
                 h.update(&[_]u8{ @intCast(ts.len), seq_sparse });

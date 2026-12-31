@@ -1295,6 +1295,11 @@ pub const AdaptiveSpecSchedule = struct {
     k3_ema: f64 = 2.0,
     k2_ema: f64 = 0.35,
     is_sparse_moe: bool = false,
+    /// Optional calibrated hardware step-wall curve. When non-null, `selectK`
+    /// selects the throughput-optimal depth via `adaptive_cost` (pure lossless).
+    /// Remains null by default until per-model step-wall fits are captured.
+    cost_model: ?*const adaptive_cost.StepCostModel = null,
+    cost_min_draft: u32 = 2,
 
     pub fn effectiveProbeInterval(self: *const AdaptiveSpecSchedule) u32 {
         return driver.effectiveProbeInterval(
@@ -1350,6 +1355,9 @@ pub const AdaptiveSpecSchedule = struct {
     }
 
     pub fn selectK(self: *const AdaptiveSpecSchedule, batch_size: u32) u32 {
+        if (self.cost_model) |cm| {
+            return self.selectKWithCostModel(cm, batch_size, self.cost_min_draft);
+        }
         if (self.is_sparse_moe) return self.selectKSparseMoe(batch_size);
         return self.selectKDense(batch_size);
     }
@@ -1791,6 +1799,25 @@ test "spec sparse-MoE medium-batch schedule preserves dense defaults and tapers 
     }
     moe.ema_accept = std.math.nan(f64);
     try std.testing.expectEqual(@as(u32, 0), moe.selectK(4));
+
+    // cost_model=null keeps heuristic schedule identical; attaching a calibrated
+    // StepCostModel transparently routes selectK through adaptive_cost.
+    var cost_sched = AdaptiveSpecSchedule{
+        .max_draft = 4,
+        .ema_accept = 0.80,
+        .verify_steps = 16,
+    };
+    try std.testing.expectEqual(@as(u32, 4), cost_sched.selectK(1));
+    cost_sched.cost_model = &adaptive_cost.v620_tp4_mtp_cost;
+    cost_sched.cost_min_draft = 2;
+    try std.testing.expect(cost_sched.selectK(1) >= 2 and cost_sched.selectK(1) <= 4);
+    cost_sched.ema_accept = 0.05;
+    // min_tokens=2 floor keeps K>=2 even at low acceptance; setting cost_min_draft=0 allows K=0 stop.
+    try std.testing.expectEqual(@as(u32, 2), cost_sched.selectK(1));
+    cost_sched.cost_min_draft = 0;
+    try std.testing.expectEqual(@as(u32, 0), cost_sched.selectK(1));
+    cost_sched.verify_steps = 0;
+    try std.testing.expect(cost_sched.selectK(1) >= 1);
 
     // Cooldown re-probe works in medium-batch sparse-MoE mode too.
     moe.ema_accept = 0.25;

@@ -549,6 +549,44 @@ pub const MtpSlotTracker = struct {
         };
         return @min(hard_cap, k);
     }
+
+    /// Cost-model-driven draft depth selection for Mistral-5 MTP (reuses shared
+    /// `spec.adaptive_cost`). Respects all hard batch/room/radix caps identically
+    /// to `selectK` and returns 0/min_draft when `cost` is null or calibrated.
+    pub fn selectKWithCostModel(
+        mode: spec.MtpStepsMode,
+        batch_size: usize,
+        max_k_cap: u32,
+        max_m_cap: u32,
+        alpha_ema: f64,
+        max_room_tokens: usize,
+        radix_dist: usize,
+        cost_opt: ?*const spec.adaptive_cost.StepCostModel,
+        min_draft: u32,
+        verify_steps: u32,
+    ) u32 {
+        if (cost_opt == null or mode != .auto) {
+            return selectK(mode, batch_size, max_k_cap, max_m_cap, alpha_ema, max_room_tokens, radix_dist);
+        }
+        if (batch_size == 0 or max_k_cap == 0 or max_room_tokens <= 1 or radix_dist <= 1) return 0;
+        const eff_max_m: u32 = @min(max_m_cap, 16);
+        const batch_per_slot_cap: u32 = (eff_max_m / @as(u32, @intCast(batch_size))) -| 1;
+        const room_cap: u32 = @intCast(@min(max_room_tokens - 1, types.MAX_MTP_K));
+        const radix_cap: u32 = @intCast(@min(radix_dist - 1, types.MAX_MTP_K));
+        const hard_cap: u32 = @min(max_k_cap, @min(batch_per_slot_cap, @min(room_cap, radix_cap)));
+        if (hard_cap == 0) return 0;
+        const alpha = if (std.math.isFinite(alpha_ema)) std.math.clamp(alpha_ema, 0.0, 1.0) else 0.0;
+        const est = [_]spec.adaptive_cost.AcceptanceEstimate{.{ .first = alpha, .rest = alpha }};
+        const chosen = spec.adaptive_cost.selectBestKFromEstimates(
+            cost_opt.?,
+            @intCast(batch_size),
+            hard_cap,
+            &est,
+            verify_steps >= 4,
+            .{ .min_tokens = min_draft },
+        );
+        return @min(hard_cap, chosen);
+    }
 };
 
 const GdpSnapSlot = struct {
@@ -3483,6 +3521,40 @@ test "mistral5 MtpSlotTracker renewal estimator and concurrency-adaptive K selec
     try std.testing.expectEqual(@as(u32, 2), MtpSlotTracker.selectK(.k3, 1, 3, 16, 0.90, 3, 128));
     try std.testing.expectEqual(@as(u32, 0), MtpSlotTracker.selectK(.k3, 1, 3, 16, 0.90, 1024, 1));
     try std.testing.expectEqual(@as(u32, 2), MtpSlotTracker.selectK(.k3, 1, 3, 16, 0.90, 1024, 3));
+
+    // Optional StepCostModel hook: null preserves heuristic identically; calibrated curve respects caps & floor.
+    try std.testing.expectEqual(
+        MtpSlotTracker.selectK(.auto, 1, 3, 16, 0.80, 1024, 128),
+        MtpSlotTracker.selectKWithCostModel(.auto, 1, 3, 16, 0.80, 1024, 128, null, 2, 16),
+    );
+    const k_hi = MtpSlotTracker.selectKWithCostModel(
+        .auto,
+        1,
+        3,
+        16,
+        0.85,
+        1024,
+        128,
+        &spec.adaptive_cost.v620_tp4_mtp_cost,
+        2,
+        16,
+    );
+    try std.testing.expect(k_hi >= 2 and k_hi <= 3);
+    try std.testing.expectEqual(
+        @as(u32, 2),
+        MtpSlotTracker.selectKWithCostModel(
+            .auto,
+            1,
+            3,
+            16,
+            0.05,
+            1024,
+            128,
+            &spec.adaptive_cost.v620_tp4_mtp_cost,
+            2,
+            0,
+        ),
+    );
 }
 
 test "mistral5 K=1..3 circular GDP bank rollback, radix checkpoint guard, and batch draft trimming" {

@@ -1060,3 +1060,605 @@ pub fn buildAllTier1K3bOps(allocator: std.mem.Allocator) ![8]ast.Kernel {
     errdefer k7.deinit(allocator);
     return .{ k0, k1, k2, k3, k4, k5, k6, k7 };
 }
+
+// ============================================================================
+// Wave K3c — Portable tiled GEMMs, KV-O1 online-softmax read & elementwise ops
+// ============================================================================
+
+/// `sqrt(2 / pi)` constant for tanh-approximated GeLU (`gelu_mul_f16`).
+pub const sqrt_2_over_pi: f32 = 0.7978845608028654;
+
+/// Portable single-wave 16x16 tiled FP16 dense GEMM with FP32 accumulation:
+///   C[M, N] = A[M, K] * B[K, N]
+/// Uses the `wmma_16x16_f16` IR primitive (RDNA3 WMMA, RDNA1/2 FMA fallback,
+/// Metal 4 `simdgroup_multiply_accumulate`, Vulkan SPIR-V 1.6 cooperative matrix).
+/// Zero-pads edge tiles cleanly inside LDS for arbitrary M, N, K.
+/// Grid: (ceil(N / 16), ceil(M / 16), 1), Block: (32, 1, 1).
+pub fn buildDenseGemmWmma16x16F16(allocator: std.mem.Allocator) !ast.Kernel {
+    const block_threads: u32 = ast.wave_size;
+
+    var b = ast.Builder.init(allocator, "dense_gemm_wmma_16x16_f16", block_threads);
+    errdefer b.deinit();
+
+    const p_a = try b.addParam("a", .ptr_const, .f16);
+    const p_b = try b.addParam("b", .ptr_const, .f16);
+    const p_c = try b.addParam("c", .ptr_mut, .f16);
+    const p_m = try b.addParam("m_dim", .scalar, .u32);
+    const p_n = try b.addParam("n_dim", .scalar, .u32);
+    const p_k = try b.addParam("k_dim", .scalar, .u32);
+
+    const s_a = try b.addLds("s_a", .f16, 256);
+    const s_b = try b.addLds("s_b", .f16, 256);
+    const s_c = try b.addLds("s_c", .f32, 256);
+    const s_d = try b.addLds("s_d", .f32, 256);
+
+    const lane_d = try b.declVar("lane", .u32, false, try b.laneId());
+    const tile_m_d = try b.declVar("tile_m", .u32, false, try b.bin(.shl, try b.blockId(.y), try b.constU32(4)));
+    const tile_n_d = try b.declVar("tile_n", .u32, false, try b.bin(.shl, try b.blockId(.x), try b.constU32(4)));
+
+    // Zero accumulator tile in LDS (256 elements / 32 lanes = 8 elements/lane).
+    const iz = try b.addLoopIterVar("iz", .u32);
+    const z_c = try b.storeLds(s_c, try b.varRef(iz), try b.constF32(0.0));
+    const loop_zero = try b.loop(iz, try b.varRef(lane_d.var_id), try b.constU32(256), try b.constU32(block_threads), &.{z_c});
+    const bar_zero = try b.barrier();
+
+    // K-tile loop (step = 16).
+    const k0 = try b.addLoopIterVar("k0", .u32);
+
+    // Cooperative load of A[tile_m..+16, k0..+16] and B[k0..+16, tile_n..+16].
+    const il = try b.addLoopIterVar("il", .u32);
+    const r_d = try b.declVar("r", .u32, false, try b.bin(.shr, try b.varRef(il), try b.constU32(4)));
+    const col_d = try b.declVar("col", .u32, false, try b.bin(.bit_and, try b.varRef(il), try b.constU32(15)));
+
+    const gm_d = try b.declVar("gm", .u32, false, try b.bin(.add, try b.varRef(tile_m_d.var_id), try b.varRef(r_d.var_id)));
+    const gka_d = try b.declVar("gka", .u32, false, try b.bin(.add, try b.varRef(k0), try b.varRef(col_d.var_id)));
+    const av_d = try b.declVar("av", .f32, true, try b.constF32(0.0));
+    const ld_a = try b.assign(av_d.var_id, try b.loadGlobal(p_a, try b.bin(.add, try b.bin(.mul, try b.varRef(gm_d.var_id), try b.param(p_k)), try b.varRef(gka_d.var_id)), .cached));
+    const if_a = try b.ifStmt(try b.bin(.logical_and, try b.bin(.lt, try b.varRef(gm_d.var_id), try b.param(p_m)), try b.bin(.lt, try b.varRef(gka_d.var_id), try b.param(p_k))), &.{ld_a}, &.{});
+    const st_a = try b.storeLds(s_a, try b.varRef(il), try b.varRef(av_d.var_id));
+
+    const gkb_d = try b.declVar("gkb", .u32, false, try b.bin(.add, try b.varRef(k0), try b.varRef(r_d.var_id)));
+    const gn_d = try b.declVar("gn", .u32, false, try b.bin(.add, try b.varRef(tile_n_d.var_id), try b.varRef(col_d.var_id)));
+    const bv_d = try b.declVar("bv", .f32, true, try b.constF32(0.0));
+    const ld_b = try b.assign(bv_d.var_id, try b.loadGlobal(p_b, try b.bin(.add, try b.bin(.mul, try b.varRef(gkb_d.var_id), try b.param(p_n)), try b.varRef(gn_d.var_id)), .nontemporal));
+    const if_b = try b.ifStmt(try b.bin(.logical_and, try b.bin(.lt, try b.varRef(gkb_d.var_id), try b.param(p_k)), try b.bin(.lt, try b.varRef(gn_d.var_id), try b.param(p_n))), &.{ld_b}, &.{});
+    const st_b = try b.storeLds(s_b, try b.varRef(il), try b.varRef(bv_d.var_id));
+
+    const loop_load = try b.loop(il, try b.varRef(lane_d.var_id), try b.constU32(256), try b.constU32(block_threads), &.{
+        r_d.stmt_id,
+        col_d.stmt_id,
+        gm_d.stmt_id,
+        gka_d.stmt_id,
+        av_d.stmt_id,
+        if_a,
+        st_a,
+        gkb_d.stmt_id,
+        gn_d.stmt_id,
+        bv_d.stmt_id,
+        if_b,
+        st_b,
+    });
+    const bar_ld = try b.barrier();
+
+    const wm = try b.wmma16x16F16(
+        s_a,
+        try b.constU32(0),
+        try b.constU32(16),
+        s_b,
+        try b.constU32(0),
+        try b.constU32(16),
+        s_c,
+        try b.constU32(0),
+        try b.constU32(16),
+        s_d,
+        try b.constU32(0),
+        try b.constU32(16),
+    );
+    const bar_wm = try b.barrier();
+
+    const ic = try b.addLoopIterVar("ic", .u32);
+    const st_cd = try b.storeLds(s_c, try b.varRef(ic), try b.loadLds(s_d, try b.varRef(ic)));
+    const loop_copy = try b.loop(ic, try b.varRef(lane_d.var_id), try b.constU32(256), try b.constU32(block_threads), &.{st_cd});
+    const bar_cp = try b.barrier();
+
+    const loop_k = try b.loop(k0, try b.constU32(0), try b.param(p_k), try b.constU32(16), &.{
+        loop_load,
+        bar_ld,
+        wm,
+        bar_wm,
+        loop_copy,
+        bar_cp,
+    });
+
+    // Store accumulated 16x16 tile to C[M, N] with exact edge bounds guards.
+    const io = try b.addLoopIterVar("io", .u32);
+    const om_d = try b.declVar("om", .u32, false, try b.bin(.add, try b.varRef(tile_m_d.var_id), try b.bin(.shr, try b.varRef(io), try b.constU32(4))));
+    const on_d = try b.declVar("on", .u32, false, try b.bin(.add, try b.varRef(tile_n_d.var_id), try b.bin(.bit_and, try b.varRef(io), try b.constU32(15))));
+    const c_off = try b.bin(.add, try b.bin(.mul, try b.varRef(om_d.var_id), try b.param(p_n)), try b.varRef(on_d.var_id));
+    const st_c = try b.storeGlobal(p_c, c_off, try b.loadLds(s_c, try b.varRef(io)), .nontemporal);
+    const if_c = try b.ifStmt(try b.bin(.logical_and, try b.bin(.lt, try b.varRef(om_d.var_id), try b.param(p_m)), try b.bin(.lt, try b.varRef(on_d.var_id), try b.param(p_n))), &.{st_c}, &.{});
+    const loop_store = try b.loop(io, try b.varRef(lane_d.var_id), try b.constU32(256), try b.constU32(block_threads), &.{ om_d.stmt_id, on_d.stmt_id, if_c });
+
+    const guard = try b.ifStmt(
+        try b.bin(.logical_and, try b.bin(.lt, try b.varRef(tile_m_d.var_id), try b.param(p_m)), try b.bin(.lt, try b.varRef(tile_n_d.var_id), try b.param(p_n))),
+        &.{ loop_zero, bar_zero, loop_k, loop_store },
+        &.{},
+    );
+
+    return try b.finish(&.{ lane_d.stmt_id, tile_m_d.stmt_id, tile_n_d.stmt_id, guard });
+}
+
+/// Portable 4-wave INT8x4 `dot4_i8` dense GEMM with LDS weight-tile reuse across 4 rows:
+///   out[m, n] = w_scale[n] * sum_{b=0..k_blocks-1} x_scale[m, b] * dot(x_i8x4[m, b], w_i8x4[n, b])
+/// Each CTA stages one 128-elem (32-word) weight tile into LDS once and reuses it across 4 rows.
+/// Grid: (n_out, ceil(m_rows / 4), 1), Block: (128, 1, 1).
+pub fn buildDenseGemmDot4I8F16(allocator: std.mem.Allocator) !ast.Kernel {
+    const block_threads: u32 = 128;
+
+    var b = ast.Builder.init(allocator, "dense_gemm_dot4_i8_f16", block_threads);
+    errdefer b.deinit();
+
+    const p_w = try b.addParam("w_i8x4", .ptr_const, .u32);
+    const p_x = try b.addParam("x_i8x4", .ptr_const, .u32);
+    const p_w_scale = try b.addParam("w_scale", .ptr_const, .f32);
+    const p_x_scale = try b.addParam("x_scale", .ptr_const, .f32);
+    const p_out = try b.addParam("out", .ptr_mut, .f16);
+    const p_m_rows = try b.addParam("m_rows", .scalar, .u32);
+    const p_n_out = try b.addParam("n_out", .scalar, .u32);
+    const p_k_blocks = try b.addParam("k_blocks", .scalar, .u32);
+
+    const s_w = try b.addLds("s_w", .u32, ast.wave_size);
+
+    const col_d = try b.declVar("col", .u32, false, try b.blockId(.x));
+    const wave_d = try b.declVar("wave", .u32, false, try b.waveId());
+    const lane_d = try b.declVar("lane", .u32, false, try b.laneId());
+    const m_row_d = try b.declVar("m_row", .u32, false, try b.bin(.add, try b.bin(.shl, try b.blockId(.y), try b.constU32(2)), try b.varRef(wave_d.var_id)));
+    const k_words_d = try b.declVar("k_words", .u32, false, try b.bin(.shl, try b.param(p_k_blocks), try b.constU32(5)));
+    const w_base_d = try b.declVar("w_base", .u32, false, try b.bin(.mul, try b.varRef(col_d.var_id), try b.varRef(k_words_d.var_id)));
+    const x_base_d = try b.declVar("x_base", .u32, false, try b.bin(.mul, try b.varRef(m_row_d.var_id), try b.varRef(k_words_d.var_id)));
+    const xs_base_d = try b.declVar("xs_base", .u32, false, try b.bin(.mul, try b.varRef(m_row_d.var_id), try b.param(p_k_blocks)));
+    const acc_d = try b.declVar("acc_f", .f32, true, try b.constF32(0.0));
+
+    const ib = try b.addLoopIterVar("b", .u32);
+    const w_idx = try b.bin(.add, try b.bin(.shl, try b.varRef(ib), try b.constU32(5)), try b.varRef(lane_d.var_id));
+    const st_sw = try b.storeLds(s_w, try b.varRef(lane_d.var_id), try b.loadGlobal(p_w, try b.bin(.add, try b.varRef(w_base_d.var_id), w_idx), .nontemporal));
+    const if_w0_ld = try b.ifStmt(try b.bin(.eq, try b.varRef(wave_d.var_id), try b.constU32(0)), &.{st_sw}, &.{});
+    const bar_ld = try b.barrier();
+
+    const xv_d = try b.declVar("xv", .u32, true, try b.constU32(0));
+    const ld_x = try b.assign(xv_d.var_id, try b.loadGlobal(p_x, try b.bin(.add, try b.varRef(x_base_d.var_id), w_idx), .cached));
+    const if_xm = try b.ifStmt(try b.bin(.lt, try b.varRef(m_row_d.var_id), try b.param(p_m_rows)), &.{ld_x}, &.{});
+    const dot_d = try b.declVar("lane_dot", .i32, false, try b.dot4I8(try b.loadLds(s_w, try b.varRef(lane_d.var_id)), try b.varRef(xv_d.var_id), try b.constI32(0)));
+    const blk_sum_d = try b.declVar("blk_sum", .f32, false, try b.waveSum(try b.cast(.f32, try b.varRef(dot_d.var_id))));
+    const xsc_d = try b.declVar("xsc", .f32, true, try b.constF32(0.0));
+    const ld_xs = try b.assign(xsc_d.var_id, try b.loadGlobal(p_x_scale, try b.bin(.add, try b.varRef(xs_base_d.var_id), try b.varRef(ib)), .cached));
+    const if_xsm = try b.ifStmt(try b.bin(.lt, try b.varRef(m_row_d.var_id), try b.param(p_m_rows)), &.{ld_xs}, &.{});
+    const acc_upd = try b.assign(acc_d.var_id, try b.fma(try b.varRef(blk_sum_d.var_id), try b.varRef(xsc_d.var_id), try b.varRef(acc_d.var_id)));
+    const bar_end = try b.barrier();
+    const loop_b = try b.loop(ib, try b.constU32(0), try b.param(p_k_blocks), try b.constU32(1), &.{
+        if_w0_ld,
+        bar_ld,
+        xv_d.stmt_id,
+        if_xm,
+        dot_d.stmt_id,
+        blk_sum_d.stmt_id,
+        xsc_d.stmt_id,
+        if_xsm,
+        acc_upd,
+        bar_end,
+    });
+
+    const out_off = try b.bin(.add, try b.bin(.mul, try b.varRef(m_row_d.var_id), try b.param(p_n_out)), try b.varRef(col_d.var_id));
+    const out_val = try b.bin(.mul, try b.varRef(acc_d.var_id), try b.loadGlobal(p_w_scale, try b.varRef(col_d.var_id), .cached));
+    const st_out = try b.storeGlobal(p_out, out_off, out_val, .nontemporal);
+    const if_store = try b.ifStmt(
+        try b.bin(.logical_and, try b.bin(.eq, try b.varRef(lane_d.var_id), try b.constU32(0)), try b.bin(.lt, try b.varRef(m_row_d.var_id), try b.param(p_m_rows))),
+        &.{st_out},
+        &.{},
+    );
+
+    const guard = try b.ifStmt(
+        try b.bin(.lt, try b.varRef(col_d.var_id), try b.param(p_n_out)),
+        &.{ k_words_d.stmt_id, w_base_d.stmt_id, x_base_d.stmt_id, xs_base_d.stmt_id, acc_d.stmt_id, loop_b, if_store },
+        &.{},
+    );
+
+    return try b.finish(&.{ col_d.stmt_id, wave_d.stmt_id, lane_d.stmt_id, m_row_d.stmt_id, guard });
+}
+
+/// Portable multi-row (`M > 1`) HI2 v7 `dot4_i8` GEMM companion to `hi2_v7_dot4_gemv_f16`.
+/// Stages one 32-word weight tile into LDS once per CTA and reuses it across 4 output rows
+/// (`w_scale[n]` FP16, `x_scale[m]` FP32).
+/// Grid: (n_out, ceil(m_rows / 4), 1), Block: (128, 1, 1).
+pub fn buildHi2V7Dot4GemmF16(allocator: std.mem.Allocator) !ast.Kernel {
+    const block_threads: u32 = 128;
+
+    var b = ast.Builder.init(allocator, "hi2_v7_dot4_gemm_f16", block_threads);
+    errdefer b.deinit();
+
+    const p_w = try b.addParam("w_i8x4", .ptr_const, .u32);
+    const p_x = try b.addParam("x_i8x4", .ptr_const, .u32);
+    const p_w_scale = try b.addParam("w_scale", .ptr_const, .f16);
+    const p_x_scale = try b.addParam("x_scale", .ptr_const, .f32);
+    const p_out = try b.addParam("out", .ptr_mut, .f16);
+    const p_m_rows = try b.addParam("m_rows", .scalar, .u32);
+    const p_n_out = try b.addParam("n_out", .scalar, .u32);
+    const p_k_words = try b.addParam("k_words", .scalar, .u32);
+
+    const s_w = try b.addLds("s_w", .u32, ast.wave_size);
+
+    const col_d = try b.declVar("col", .u32, false, try b.blockId(.x));
+    const wave_d = try b.declVar("wave", .u32, false, try b.waveId());
+    const lane_d = try b.declVar("lane", .u32, false, try b.laneId());
+    const m_row_d = try b.declVar("m_row", .u32, false, try b.bin(.add, try b.bin(.shl, try b.blockId(.y), try b.constU32(2)), try b.varRef(wave_d.var_id)));
+    const w_base_d = try b.declVar("w_base", .u32, false, try b.bin(.mul, try b.varRef(col_d.var_id), try b.param(p_k_words)));
+    const x_base_d = try b.declVar("x_base", .u32, false, try b.bin(.mul, try b.varRef(m_row_d.var_id), try b.param(p_k_words)));
+    const acc_d = try b.declVar("acc", .i32, true, try b.constI32(0));
+
+    // Stream weights in 32-word tiles through LDS so all 4 waves reuse each loaded word.
+    const t0 = try b.addLoopIterVar("t0", .u32);
+    const ki_d = try b.declVar("ki", .u32, false, try b.bin(.add, try b.varRef(t0), try b.varRef(lane_d.var_id)));
+    const wv_d = try b.declVar("wv", .u32, true, try b.constU32(0));
+    const ld_w = try b.assign(wv_d.var_id, try b.loadGlobal(p_w, try b.bin(.add, try b.varRef(w_base_d.var_id), try b.varRef(ki_d.var_id)), .nontemporal));
+    const if_wk = try b.ifStmt(try b.bin(.lt, try b.varRef(ki_d.var_id), try b.param(p_k_words)), &.{ld_w}, &.{});
+    const st_sw = try b.storeLds(s_w, try b.varRef(lane_d.var_id), try b.varRef(wv_d.var_id));
+    const if_w0 = try b.ifStmt(try b.bin(.eq, try b.varRef(wave_d.var_id), try b.constU32(0)), &.{ wv_d.stmt_id, if_wk, st_sw }, &.{});
+    const bar_ld = try b.barrier();
+
+    const xv_d = try b.declVar("xv", .u32, true, try b.constU32(0));
+    const ld_x = try b.assign(xv_d.var_id, try b.loadGlobal(p_x, try b.bin(.add, try b.varRef(x_base_d.var_id), try b.varRef(ki_d.var_id)), .cached));
+    const if_xk = try b.ifStmt(
+        try b.bin(.logical_and, try b.bin(.lt, try b.varRef(m_row_d.var_id), try b.param(p_m_rows)), try b.bin(.lt, try b.varRef(ki_d.var_id), try b.param(p_k_words))),
+        &.{ld_x},
+        &.{},
+    );
+    const acc_upd = try b.assign(acc_d.var_id, try b.dot4I8(try b.loadLds(s_w, try b.varRef(lane_d.var_id)), try b.varRef(xv_d.var_id), try b.varRef(acc_d.var_id)));
+    const bar_end = try b.barrier();
+    const loop_t = try b.loop(t0, try b.constU32(0), try b.param(p_k_words), try b.constU32(ast.wave_size), &.{
+        ki_d.stmt_id,
+        if_w0,
+        bar_ld,
+        xv_d.stmt_id,
+        if_xk,
+        acc_upd,
+        bar_end,
+    });
+
+    const total_d = try b.declVar("total", .f32, false, try b.waveSum(try b.cast(.f32, try b.varRef(acc_d.var_id))));
+    const sc_d = try b.declVar(
+        "scale",
+        .f32,
+        false,
+        try b.bin(.mul, try b.loadGlobal(p_w_scale, try b.varRef(col_d.var_id), .cached), try b.loadGlobal(p_x_scale, try b.varRef(m_row_d.var_id), .cached)),
+    );
+    const out_off = try b.bin(.add, try b.bin(.mul, try b.varRef(m_row_d.var_id), try b.param(p_n_out)), try b.varRef(col_d.var_id));
+    const st_out = try b.storeGlobal(p_out, out_off, try b.bin(.mul, try b.varRef(total_d.var_id), try b.varRef(sc_d.var_id)), .nontemporal);
+    const if_store = try b.ifStmt(
+        try b.bin(.logical_and, try b.bin(.eq, try b.varRef(lane_d.var_id), try b.constU32(0)), try b.bin(.lt, try b.varRef(m_row_d.var_id), try b.param(p_m_rows))),
+        &.{ sc_d.stmt_id, st_out },
+        &.{},
+    );
+
+    const guard = try b.ifStmt(
+        try b.bin(.lt, try b.varRef(col_d.var_id), try b.param(p_n_out)),
+        &.{ w_base_d.stmt_id, x_base_d.stmt_id, acc_d.stmt_id, loop_t, total_d.stmt_id, if_store },
+        &.{},
+    );
+
+    return try b.finish(&.{ col_d.stmt_id, wave_d.stmt_id, lane_d.stmt_id, m_row_d.stmt_id, guard });
+}
+
+/// Portable multi-row (`M > 1`) FITQ 2.0 `V2_PLAIN8` `dot4_i8` GEMM companion to
+/// `fitq2_dot4_gemv_f16`. Decodes `q ^ 0x80808080u` once per 128-elem weight block
+/// into LDS and reuses it across 4 output rows with per-row `w_scale` and per-(m, block) `x_scale`.
+/// Grid: (n_out, ceil(m_rows / 4), 1), Block: (128, 1, 1).
+pub fn buildFitq2Dot4GemmF16(allocator: std.mem.Allocator) !ast.Kernel {
+    const block_threads: u32 = 128;
+
+    var b = ast.Builder.init(allocator, "fitq2_dot4_gemm_f16", block_threads);
+    errdefer b.deinit();
+
+    const p_w = try b.addParam("w_plain8_u32", .ptr_const, .u32);
+    const p_x = try b.addParam("x_i8x4", .ptr_const, .u32);
+    const p_w_scale = try b.addParam("w_scale", .ptr_const, .f32);
+    const p_x_scale = try b.addParam("x_scale", .ptr_const, .f32);
+    const p_out = try b.addParam("out", .ptr_mut, .f16);
+    const p_m_rows = try b.addParam("m_rows", .scalar, .u32);
+    const p_n_out = try b.addParam("n_out", .scalar, .u32);
+    const p_k_blocks = try b.addParam("k_blocks", .scalar, .u32);
+
+    const s_w = try b.addLds("s_w", .u32, ast.wave_size);
+
+    const col_d = try b.declVar("col", .u32, false, try b.blockId(.x));
+    const wave_d = try b.declVar("wave", .u32, false, try b.waveId());
+    const lane_d = try b.declVar("lane", .u32, false, try b.laneId());
+    const m_row_d = try b.declVar("m_row", .u32, false, try b.bin(.add, try b.bin(.shl, try b.blockId(.y), try b.constU32(2)), try b.varRef(wave_d.var_id)));
+    const k_words_d = try b.declVar("k_words", .u32, false, try b.bin(.shl, try b.param(p_k_blocks), try b.constU32(5)));
+    const w_base_d = try b.declVar("w_base", .u32, false, try b.bin(.mul, try b.varRef(col_d.var_id), try b.varRef(k_words_d.var_id)));
+    const x_base_d = try b.declVar("x_base", .u32, false, try b.bin(.mul, try b.varRef(m_row_d.var_id), try b.varRef(k_words_d.var_id)));
+    const xs_base_d = try b.declVar("xs_base", .u32, false, try b.bin(.mul, try b.varRef(m_row_d.var_id), try b.param(p_k_blocks)));
+    const acc_f_d = try b.declVar("acc_f", .f32, true, try b.constF32(0.0));
+
+    const ib = try b.addLoopIterVar("b", .u32);
+    const w_idx = try b.bin(.add, try b.bin(.shl, try b.varRef(ib), try b.constU32(5)), try b.varRef(lane_d.var_id));
+    const qw_s8 = try b.bin(.bit_xor, try b.loadGlobal(p_w, try b.bin(.add, try b.varRef(w_base_d.var_id), w_idx), .nontemporal), try b.constU32(0x8080_8080));
+    const st_sw = try b.storeLds(s_w, try b.varRef(lane_d.var_id), qw_s8);
+    const if_w0 = try b.ifStmt(try b.bin(.eq, try b.varRef(wave_d.var_id), try b.constU32(0)), &.{st_sw}, &.{});
+    const bar_ld = try b.barrier();
+
+    const xv_d = try b.declVar("xv", .u32, true, try b.constU32(0));
+    const ld_x = try b.assign(xv_d.var_id, try b.loadGlobal(p_x, try b.bin(.add, try b.varRef(x_base_d.var_id), w_idx), .cached));
+    const if_xm = try b.ifStmt(try b.bin(.lt, try b.varRef(m_row_d.var_id), try b.param(p_m_rows)), &.{ld_x}, &.{});
+    const dot_d = try b.declVar("lane_dot", .i32, false, try b.dot4I8(try b.loadLds(s_w, try b.varRef(lane_d.var_id)), try b.varRef(xv_d.var_id), try b.constI32(0)));
+    const blk_sum_d = try b.declVar("blk_sum", .f32, false, try b.waveSum(try b.cast(.f32, try b.varRef(dot_d.var_id))));
+    const xsc_d = try b.declVar("xsc", .f32, true, try b.constF32(0.0));
+    const ld_xs = try b.assign(xsc_d.var_id, try b.loadGlobal(p_x_scale, try b.bin(.add, try b.varRef(xs_base_d.var_id), try b.varRef(ib)), .cached));
+    const if_xsm = try b.ifStmt(try b.bin(.lt, try b.varRef(m_row_d.var_id), try b.param(p_m_rows)), &.{ld_xs}, &.{});
+    const acc_upd = try b.assign(acc_f_d.var_id, try b.fma(try b.varRef(blk_sum_d.var_id), try b.varRef(xsc_d.var_id), try b.varRef(acc_f_d.var_id)));
+    const bar_end = try b.barrier();
+    const loop_b = try b.loop(ib, try b.constU32(0), try b.param(p_k_blocks), try b.constU32(1), &.{
+        if_w0,
+        bar_ld,
+        xv_d.stmt_id,
+        if_xm,
+        dot_d.stmt_id,
+        blk_sum_d.stmt_id,
+        xsc_d.stmt_id,
+        if_xsm,
+        acc_upd,
+        bar_end,
+    });
+
+    const out_off = try b.bin(.add, try b.bin(.mul, try b.varRef(m_row_d.var_id), try b.param(p_n_out)), try b.varRef(col_d.var_id));
+    const out_val = try b.bin(.mul, try b.varRef(acc_f_d.var_id), try b.loadGlobal(p_w_scale, try b.varRef(col_d.var_id), .cached));
+    const st_out = try b.storeGlobal(p_out, out_off, out_val, .nontemporal);
+    const if_store = try b.ifStmt(
+        try b.bin(.logical_and, try b.bin(.eq, try b.varRef(lane_d.var_id), try b.constU32(0)), try b.bin(.lt, try b.varRef(m_row_d.var_id), try b.param(p_m_rows))),
+        &.{st_out},
+        &.{},
+    );
+
+    const guard = try b.ifStmt(
+        try b.bin(.lt, try b.varRef(col_d.var_id), try b.param(p_n_out)),
+        &.{ k_words_d.stmt_id, w_base_d.stmt_id, x_base_d.stmt_id, xs_base_d.stmt_id, acc_f_d.stmt_id, loop_b, if_store },
+        &.{},
+    );
+
+    return try b.finish(&.{ col_d.stmt_id, wave_d.stmt_id, lane_d.stmt_id, m_row_d.stmt_id, guard });
+}
+
+/// O(1)-LDS online-softmax paged/ring GQA decode attention reader (`kv_o1`):
+///   out[q_head, d] = sum_t softmax(scale * dot(q[q_head], k[slot_map[t], kv_head])) * v[slot_map[t], kv_head, d]
+/// Uses only 32 B of LDS (`s_red[8]`) regardless of `seq_len` (262K+ safe), supports
+/// `head_dim <= 256`, and safely skips sentinel entries where `slot >= max_slots`.
+/// Grid: (num_q_heads, 1, 1), Block: (256, 1, 1).
+pub fn buildKvO1DecodeAttnRowF16(allocator: std.mem.Allocator) !ast.Kernel {
+    const block_threads: u32 = 256;
+    const num_waves: u32 = block_threads / ast.wave_size;
+
+    var b = ast.Builder.init(allocator, "kv_o1_decode_attn_row_f16", block_threads);
+    errdefer b.deinit();
+
+    const p_q = try b.addParam("q", .ptr_const, .f16);
+    const p_k = try b.addParam("k_cache", .ptr_const, .f16);
+    const p_v = try b.addParam("v_cache", .ptr_const, .f16);
+    const p_slot_map = try b.addParam("slot_map", .ptr_const, .u32);
+    const p_out = try b.addParam("out", .ptr_mut, .f16);
+    const p_num_q_heads = try b.addParam("num_q_heads", .scalar, .u32);
+    const p_gqa_ratio = try b.addParam("gqa_ratio", .scalar, .u32);
+    const p_head_dim = try b.addParam("head_dim", .scalar, .u32);
+    const p_kv_dim = try b.addParam("kv_dim", .scalar, .u32);
+    const p_seq_len = try b.addParam("seq_len", .scalar, .u32);
+    const p_max_slots = try b.addParam("max_slots", .scalar, .u32);
+    const p_scale = try b.addParam("scale", .scalar, .f32);
+
+    const s_red = try b.addLds("s_red", .f32, num_waves);
+
+    const qh_d = try b.declVar("qh", .u32, false, try b.blockId(.x));
+    const tid_d = try b.declVar("tid", .u32, false, try b.tid(.x));
+    const lane_d = try b.declVar("lane", .u32, false, try b.laneId());
+    const wave_d = try b.declVar("wave", .u32, false, try b.waveId());
+
+    const kv_head_d = try b.declVar("kv_head", .u32, false, try b.bin(.div, try b.varRef(qh_d.var_id), try b.param(p_gqa_ratio)));
+    const q_base_d = try b.declVar("q_base", .u32, false, try b.bin(.mul, try b.varRef(qh_d.var_id), try b.param(p_head_dim)));
+    const kv_h_off_d = try b.declVar("kv_h_off", .u32, false, try b.bin(.mul, try b.varRef(kv_head_d.var_id), try b.param(p_head_dim)));
+
+    const q_val_d = try b.declVar("q_val", .f32, true, try b.constF32(0.0));
+    const ld_q = try b.assign(q_val_d.var_id, try b.loadGlobal(p_q, try b.bin(.add, try b.varRef(q_base_d.var_id), try b.varRef(tid_d.var_id)), .cached));
+    const if_qd = try b.ifStmt(try b.bin(.lt, try b.varRef(tid_d.var_id), try b.param(p_head_dim)), &.{ld_q}, &.{});
+
+    const m_cur_d = try b.declVar("m_cur", .f32, true, try b.constF32(-1.0e30));
+    const l_cur_d = try b.declVar("l_cur", .f32, true, try b.constF32(0.0));
+    const acc_d = try b.declVar("acc_v", .f32, true, try b.constF32(0.0));
+
+    const it = try b.addLoopIterVar("t", .u32);
+    const slot_d = try b.declVar("slot", .u32, false, try b.loadGlobal(p_slot_map, try b.varRef(it), .cached));
+    const slot_ok_d = try b.declVar("slot_ok", .bool, false, try b.bin(.lt, try b.varRef(slot_d.var_id), try b.param(p_max_slots)));
+    const kv_idx_d = try b.declVar(
+        "kv_idx",
+        .u32,
+        false,
+        try b.bin(.add, try b.bin(.add, try b.bin(.mul, try b.varRef(slot_d.var_id), try b.param(p_kv_dim)), try b.varRef(kv_h_off_d.var_id)), try b.varRef(tid_d.var_id)),
+    );
+    const prod_d = try b.declVar("prod", .f32, true, try b.constF32(0.0));
+    const vv_d = try b.declVar("vv", .f32, true, try b.constF32(0.0));
+    const ld_p = try b.assign(prod_d.var_id, try b.bin(.mul, try b.varRef(q_val_d.var_id), try b.loadGlobal(p_k, try b.varRef(kv_idx_d.var_id), .nontemporal)));
+    const ld_v = try b.assign(vv_d.var_id, try b.loadGlobal(p_v, try b.varRef(kv_idx_d.var_id), .nontemporal));
+    const if_dim = try b.ifStmt(
+        try b.bin(.logical_and, try b.varRef(slot_ok_d.var_id), try b.bin(.lt, try b.varRef(tid_d.var_id), try b.param(p_head_dim))),
+        &.{ kv_idx_d.stmt_id, ld_p, ld_v },
+        &.{},
+    );
+
+    // Keep waveSum and barriers unconditionally outside `if (slot_ok)` for provable convergence.
+    const wdot_d = try b.declVar("wdot", .f32, false, try b.waveSum(try b.varRef(prod_d.var_id)));
+    const st_w = try b.storeLds(s_red, try b.varRef(wave_d.var_id), try b.varRef(wdot_d.var_id));
+    const if_l0 = try b.ifStmt(try b.bin(.eq, try b.varRef(lane_d.var_id), try b.constU32(0)), &.{st_w}, &.{});
+    const bar1 = try b.barrier();
+    const pdot_d = try b.declVar("pdot", .f32, true, try b.constF32(0.0));
+    const ld_pw = try b.assign(pdot_d.var_id, try b.loadLds(s_red, try b.varRef(lane_d.var_id)));
+    const if_vw = try b.ifStmt(try b.bin(.lt, try b.varRef(lane_d.var_id), try b.constU32(num_waves)), &.{ld_pw}, &.{});
+    const score_d = try b.declVar("score", .f32, false, try b.bin(.mul, try b.waveSum(try b.varRef(pdot_d.var_id)), try b.param(p_scale)));
+
+    // Online softmax update (handles sentinel slots cleanly via slot_ok and l_cur == 0 check).
+    const set_first = try b.ifStmt(
+        try b.bin(.eq, try b.varRef(l_cur_d.var_id), try b.constF32(0.0)),
+        &.{
+            try b.assign(m_cur_d.var_id, try b.varRef(score_d.var_id)),
+            try b.assign(l_cur_d.var_id, try b.constF32(1.0)),
+            try b.assign(acc_d.var_id, try b.varRef(vv_d.var_id)),
+        },
+        &.{
+            try b.ifStmt(
+                try b.bin(.gt, try b.varRef(score_d.var_id), try b.varRef(m_cur_d.var_id)),
+                &.{
+                    (blk: {
+                        const a_d = try b.declVar("alpha", .f32, false, try b.exp(try b.bin(.sub, try b.varRef(m_cur_d.var_id), try b.varRef(score_d.var_id))));
+                        break :blk try b.ifStmt(try b.constBool(true), &.{
+                            a_d.stmt_id,
+                            try b.assign(l_cur_d.var_id, try b.fma(try b.varRef(l_cur_d.var_id), try b.varRef(a_d.var_id), try b.constF32(1.0))),
+                            try b.assign(acc_d.var_id, try b.fma(try b.varRef(acc_d.var_id), try b.varRef(a_d.var_id), try b.varRef(vv_d.var_id))),
+                            try b.assign(m_cur_d.var_id, try b.varRef(score_d.var_id)),
+                        }, &.{});
+                    }),
+                },
+                &.{
+                    (blk: {
+                        const bt_d = try b.declVar("beta", .f32, false, try b.exp(try b.bin(.sub, try b.varRef(score_d.var_id), try b.varRef(m_cur_d.var_id))));
+                        break :blk try b.ifStmt(try b.constBool(true), &.{
+                            bt_d.stmt_id,
+                            try b.assign(l_cur_d.var_id, try b.bin(.add, try b.varRef(l_cur_d.var_id), try b.varRef(bt_d.var_id))),
+                            try b.assign(acc_d.var_id, try b.fma(try b.varRef(bt_d.var_id), try b.varRef(vv_d.var_id), try b.varRef(acc_d.var_id))),
+                        }, &.{});
+                    }),
+                },
+            ),
+        },
+    );
+    const if_update = try b.ifStmt(try b.varRef(slot_ok_d.var_id), &.{set_first}, &.{});
+    const bar_end = try b.barrier();
+    const loop_t = try b.loop(it, try b.constU32(0), try b.param(p_seq_len), try b.constU32(1), &.{
+        slot_d.stmt_id,
+        slot_ok_d.stmt_id,
+        prod_d.stmt_id,
+        vv_d.stmt_id,
+        if_dim,
+        wdot_d.stmt_id,
+        if_l0,
+        bar1,
+        pdot_d.stmt_id,
+        if_vw,
+        score_d.stmt_id,
+        if_update,
+        bar_end,
+    });
+
+    const out_v_d = try b.declVar("out_v", .f32, true, try b.constF32(0.0));
+    const norm_out = try b.assign(out_v_d.var_id, try b.bin(.div, try b.varRef(acc_d.var_id), try b.varRef(l_cur_d.var_id)));
+    const if_nz_l = try b.ifStmt(try b.bin(.gt, try b.varRef(l_cur_d.var_id), try b.constF32(0.0)), &.{norm_out}, &.{});
+    const st_out = try b.storeGlobal(p_out, try b.bin(.add, try b.varRef(q_base_d.var_id), try b.varRef(tid_d.var_id)), try b.varRef(out_v_d.var_id), .nontemporal);
+    const if_store = try b.ifStmt(try b.bin(.lt, try b.varRef(tid_d.var_id), try b.param(p_head_dim)), &.{ out_v_d.stmt_id, if_nz_l, st_out }, &.{});
+
+    const valid = try b.bin(
+        .logical_and,
+        try b.bin(.lt, try b.varRef(qh_d.var_id), try b.param(p_num_q_heads)),
+        try b.bin(
+            .logical_and,
+            try b.bin(.gt, try b.param(p_gqa_ratio), try b.constU32(0)),
+            try b.bin(.le, try b.param(p_head_dim), try b.constU32(block_threads)),
+        ),
+    );
+    const guard = try b.ifStmt(valid, &.{ kv_head_d.stmt_id, q_base_d.stmt_id, kv_h_off_d.stmt_id, q_val_d.stmt_id, if_qd, m_cur_d.stmt_id, l_cur_d.stmt_id, acc_d.stmt_id, loop_t, if_store }, &.{});
+
+    return try b.finish(&.{ qh_d.stmt_id, tid_d.stmt_id, lane_d.stmt_id, wave_d.stmt_id, guard });
+}
+
+/// Fused tanh-approximated GeGLU activation:
+///   out[i] = 0.5 * gate[i] * (1.0 + tanh(sqrt(2/pi) * (gate[i] + 0.044715 * gate[i]^3))) * up[i]
+/// Grid: (max(ceil(n / 256), 1), 1, 1), Block: (256, 1, 1).
+pub fn buildGeluMulF16(allocator: std.mem.Allocator) !ast.Kernel {
+    const block_threads: u32 = 256;
+
+    var b = ast.Builder.init(allocator, "gelu_mul_f16", block_threads);
+    errdefer b.deinit();
+
+    const p_gate = try b.addParam("gate", .ptr_const, .f16);
+    const p_up = try b.addParam("up", .ptr_const, .f16);
+    const p_out = try b.addParam("out", .ptr_mut, .f16);
+    const p_n = try b.addParam("n", .scalar, .u32);
+
+    const idx_d = try b.declVar(
+        "idx",
+        .u32,
+        false,
+        try b.bin(.add, try b.bin(.mul, try b.blockId(.x), try b.constU32(block_threads)), try b.tid(.x)),
+    );
+    const idx_r = try b.varRef(idx_d.var_id);
+
+    const g_d = try b.declVar("g", .f32, false, try b.loadGlobal(p_gate, idx_r, .nontemporal));
+    const u_d = try b.declVar("u", .f32, false, try b.loadGlobal(p_up, idx_r, .cached));
+    const g2 = try b.bin(.mul, try b.varRef(g_d.var_id), try b.varRef(g_d.var_id));
+    const g3 = try b.bin(.mul, g2, try b.varRef(g_d.var_id));
+    const inner = try b.bin(.mul, try b.constF32(sqrt_2_over_pi), try b.fma(try b.constF32(0.044715), g3, try b.varRef(g_d.var_id)));
+    const gelu = try b.bin(
+        .mul,
+        try b.bin(.mul, try b.constF32(0.5), try b.varRef(g_d.var_id)),
+        try b.bin(.add, try b.constF32(1.0), try b.tanh(inner)),
+    );
+    const st_out = try b.storeGlobal(p_out, idx_r, try b.bin(.mul, gelu, try b.varRef(u_d.var_id)), .nontemporal);
+    const guard = try b.ifStmt(try b.bin(.lt, idx_r, try b.param(p_n)), &.{ g_d.stmt_id, u_d.stmt_id, st_out }, &.{});
+
+    return try b.finish(&.{ idx_d.stmt_id, guard });
+}
+
+/// Row-broadcast bias add (in-place safe when `out == x`):
+///   out[row, col] = x[row, col] + bias[col]
+/// Grid: (max(ceil(n_rows * cols / 256), 1), 1, 1), Block: (256, 1, 1).
+pub fn buildAddBiasF16(allocator: std.mem.Allocator) !ast.Kernel {
+    const block_threads: u32 = 256;
+
+    var b = ast.Builder.init(allocator, "add_bias_f16", block_threads);
+    errdefer b.deinit();
+
+    const p_x = try b.addParam("x", .ptr_const, .f16);
+    const p_bias = try b.addParam("bias", .ptr_const, .f16);
+    const p_out = try b.addParam("out", .ptr_mut, .f16);
+    const p_n_rows = try b.addParam("n_rows", .scalar, .u32);
+    const p_cols = try b.addParam("cols", .scalar, .u32);
+
+    const idx_d = try b.declVar(
+        "idx",
+        .u32,
+        false,
+        try b.bin(.add, try b.bin(.mul, try b.blockId(.x), try b.constU32(block_threads)), try b.tid(.x)),
+    );
+    const total_d = try b.declVar("total", .u32, false, try b.bin(.mul, try b.param(p_n_rows), try b.param(p_cols)));
+    const col_d = try b.declVar("col", .u32, false, try b.bin(.mod, try b.varRef(idx_d.var_id), try b.param(p_cols)));
+    const sum_v = try b.bin(.add, try b.loadGlobal(p_x, try b.varRef(idx_d.var_id), .cached), try b.loadGlobal(p_bias, try b.varRef(col_d.var_id), .cached));
+    const st_out = try b.storeGlobal(p_out, try b.varRef(idx_d.var_id), sum_v, .nontemporal);
+    const guard = try b.ifStmt(
+        try b.bin(.logical_and, try b.bin(.gt, try b.param(p_cols), try b.constU32(0)), try b.bin(.lt, try b.varRef(idx_d.var_id), try b.varRef(total_d.var_id))),
+        &.{ col_d.stmt_id, st_out },
+        &.{},
+    );
+
+    return try b.finish(&.{ idx_d.stmt_id, total_d.stmt_id, guard });
+}
+
+pub fn buildAllTier1K3cOps(allocator: std.mem.Allocator) ![7]ast.Kernel {
+    var k0 = try buildDenseGemmWmma16x16F16(allocator);
+    errdefer k0.deinit(allocator);
+    var k1 = try buildDenseGemmDot4I8F16(allocator);
+    errdefer k1.deinit(allocator);
+    var k2 = try buildHi2V7Dot4GemmF16(allocator);
+    errdefer k2.deinit(allocator);
+    var k3 = try buildFitq2Dot4GemmF16(allocator);
+    errdefer k3.deinit(allocator);
+    var k4 = try buildKvO1DecodeAttnRowF16(allocator);
+    errdefer k4.deinit(allocator);
+    var k5 = try buildGeluMulF16(allocator);
+    errdefer k5.deinit(allocator);
+    var k6 = try buildAddBiasF16(allocator);
+    errdefer k6.deinit(allocator);
+    return .{ k0, k1, k2, k3, k4, k5, k6 };
+}

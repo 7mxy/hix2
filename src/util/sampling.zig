@@ -1301,3 +1301,49 @@ test "sampler bench: cached vs reference (prints timing)" {
         });
     };
 }
+
+test "sampling and logprob edge cases: odd SIMD tails, NaN, +/-inf, all-equal ties" {
+    const inf = std.math.inf(f32);
+    const nan = std.math.nan(f32);
+
+    // Non-multiple-of-8 lengths exercise SIMD scalar tail masks cleanly.
+    const odd_lens = [_]usize{ 1, 3, 7, 13, 1025, 1031 };
+    const alloc = std.testing.allocator;
+    for (odd_lens) |len| {
+        const lg = try alloc.alloc(f32, len);
+        defer alloc.free(lg);
+
+        // Case 1: all NaN => greedy returns index 0; stochastic sanitizes all to -1e30 (in-bounds, finite logprobs).
+        @memset(lg, nan);
+        try std.testing.expectEqual(@as(u32, 0), sampleFromLogits(lg, .{}, 0.0, 0.5));
+        try std.testing.expect(sampleFromLogits(lg, .{ .temperature = 0.8, .top_k = 0, .top_p = 0.9 }, 0.0, 0.5) < @as(u32, @intCast(len)));
+        try std.testing.expect(sampleFromLogits(lg, .{ .temperature = 0.8, .top_k = 4, .top_p = 0.9 }, 30.0, 0.5) < @as(u32, @intCast(len)));
+        var lp_nan = try computeLogprobAndTopK(alloc, lg, 0, 3, 0.0);
+        defer lp_nan.deinit(alloc);
+        try std.testing.expect(std.math.isFinite(lp_nan.logprob));
+        try std.testing.expectEqual(@as(u32, 1), lp_nan.rank);
+
+        // Case 2: all -inf => deterministic index 0, finite logprobs.
+        @memset(lg, -inf);
+        try std.testing.expectEqual(@as(u32, 0), sampleFromLogits(lg, .{ .temperature = 0.7, .top_p = 0.95 }, 0.0, 0.3));
+        var lp_ninf = try computeLogprobAndTopK(alloc, lg, @intCast(len - 1), 2, 0.0);
+        defer lp_ninf.deinit(alloc);
+        try std.testing.expect(std.math.isFinite(lp_ninf.logprob));
+
+        // Case 3: dominant +inf at the final tail element.
+        @memset(lg, -1.0);
+        lg[len - 1] = inf;
+        try std.testing.expectEqual(@as(u32, @intCast(len - 1)), sampleFromLogits(lg, .{}, 0.0, 0.5));
+        try std.testing.expectEqual(@as(u32, @intCast(len - 1)), sampleFromLogits(lg, .{ .temperature = 0.9, .top_k = 0, .top_p = 0.9 }, 0.0, 0.5));
+        try std.testing.expectEqual(@as(u32, @intCast(len - 1)), sampleFromLogits(lg, .{ .temperature = 0.9, .top_k = 3, .top_p = 0.9 }, 0.0, 0.5));
+        var lp_pinf = try computeLogprobAndTopK(alloc, lg, @intCast(len - 1), 2, 0.0);
+        defer lp_pinf.deinit(alloc);
+        try std.testing.expect(std.math.isFinite(lp_pinf.logprob));
+        try std.testing.expectEqual(@as(u32, 1), lp_pinf.rank);
+
+        // Case 4: exact all-equal tie breaks to lowest index for greedy.
+        @memset(lg, 1.25);
+        try std.testing.expectEqual(@as(u32, 0), sampleFromLogits(lg, .{}, 0.0, 0.99));
+        try std.testing.expectEqual(@as(u32, 0), sampleFromLogits(lg, .{ .temperature = 0.0, .top_k = 5 }, 30.0, 0.99));
+    }
+}

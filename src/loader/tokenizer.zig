@@ -3391,3 +3391,57 @@ test "BpeTokenizer tiktoken cl100k_base pre-tokenizer splits contractions and le
         BpeTokenizer.loadFromTiktokenSlice(allocator, buf.items, "{\"added_tokens_decoder\":{\"4294967295\":{\"content\":\"<|x|>\",\"special\":true}}}", null),
     );
 }
+
+test "StreamDecoder O(1) pre-decoded ByteLevel UTF-8 splits, skip_special mid-char, >64B heap path, and flush" {
+    const allocator = std.testing.allocator;
+    // Build a minimal tiktoken vocab (all 256 raw bytes + 1 special token + 1 >64B merged token).
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+    var enc_buf: [128]u8 = undefined;
+    for (0..256) |b| {
+        const raw = [1]u8{@intCast(b)};
+        const b64 = std.base64.standard.Encoder.encode(&enc_buf, &raw);
+        try buf.print(allocator, "{s} {d}\n", .{ b64, b });
+    }
+    const long_tok = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const long_b64 = std.base64.standard.Encoder.encode(&enc_buf, long_tok);
+    try buf.print(allocator, "{s} 256\n", .{long_b64});
+
+    var tok = try BpeTokenizer.loadFromTiktokenSlice(
+        allocator,
+        buf.items,
+        "{\"added_tokens_decoder\":{\"257\":{\"content\":\"<|eos|>\",\"special\":true}}}",
+        null,
+    );
+    defer tok.deinit();
+
+    var sd = BpeTokenizer.StreamDecoder.init(&tok, allocator, true);
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(allocator);
+
+    // 4-byte UTF-8 emoji U+1F600 (F0 9F 98 80) split byte-by-byte with a skipped special token mid-sequence.
+    const seq = [_]u32{ 0xF0, 0x9F, 257, 0x98, 0x80, 256, 0xC3, 0xA9 }; // emoji + 72*'A' + 'é'
+    for (seq) |tid| {
+        const chunk = try sd.pushToken(tid);
+        defer allocator.free(chunk);
+        try out.appendSlice(allocator, chunk);
+    }
+    const tail = try sd.flush();
+    defer allocator.free(tail);
+    try out.appendSlice(allocator, tail);
+    try std.testing.expectEqualStrings("\xF0\x9F\x98\x80" ++ long_tok ++ "\xC3\xA9", out.items);
+
+    // Truncated trailing bytes are buffered until flush() releases them without loss.
+    const p1 = try sd.pushToken(0xE2);
+    defer allocator.free(p1);
+    try std.testing.expectEqual(@as(usize, 0), p1.len);
+    const p2 = try sd.pushToken(0x82);
+    defer allocator.free(p2);
+    try std.testing.expectEqual(@as(usize, 0), p2.len);
+    const flushed = try sd.flush();
+    defer allocator.free(flushed);
+    try std.testing.expectEqualSlices(u8, &.{ 0xE2, 0x82 }, flushed);
+    const empty_flush = try sd.flush();
+    defer allocator.free(empty_flush);
+    try std.testing.expectEqual(@as(usize, 0), empty_flush.len);
+}

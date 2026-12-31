@@ -106,35 +106,74 @@ fn nextRandU01(state: *u64) f64 {
 }
 
 pub fn softmaxTempF64(logits: []const f32, temp: f64, probs: []f64) void {
-    var mx: f64 = -std.math.inf(f64);
-    for (logits) |v| {
-        const fv: f64 = if (std.math.isNan(v)) -1.0e30 else @as(f64, v) / temp;
-        if (fv > mx) mx = fv;
-    }
-    var sum: f64 = 0.0;
-    if (!std.math.isFinite(mx)) {
+    const n = logits.len;
+    if (n == 0) return;
+    if (!std.math.isFinite(temp) or temp <= 0.0) {
+        var best_v: f32 = -std.math.inf(f32);
+        var best_i: usize = 0;
+        for (logits, 0..) |v, i| {
+            const sv: f32 = if (std.math.isNan(v)) -std.math.inf(f32) else v;
+            if (i == 0 or sv > best_v) {
+                best_v = sv;
+                best_i = i;
+            }
+        }
         @memset(probs, 0.0);
-        if (probs.len > 0) probs[0] = 1.0;
+        probs[best_i] = 1.0;
         return;
     }
+    var mx: f64 = -std.math.inf(f64);
+    for (logits) |v| {
+        const fv: f64 = if (std.math.isNan(v)) -std.math.inf(f64) else @as(f64, v) / temp;
+        if (fv > mx) mx = fv;
+    }
+    if (std.math.isPositiveInf(mx)) {
+        var n_inf: usize = 0;
+        for (logits) |v| {
+            if (!std.math.isNan(v) and std.math.isPositiveInf(@as(f64, v) / temp)) n_inf += 1;
+        }
+        const w: f64 = if (n_inf > 0) 1.0 / @as(f64, @floatFromInt(n_inf)) else 0.0;
+        for (logits, 0..) |v, i| {
+            probs[i] = if (!std.math.isNan(v) and std.math.isPositiveInf(@as(f64, v) / temp)) w else 0.0;
+        }
+        if (n_inf == 0) probs[0] = 1.0;
+        return;
+    }
+    if (!std.math.isFinite(mx)) {
+        @memset(probs, 0.0);
+        probs[0] = 1.0;
+        return;
+    }
+    var sum: f64 = 0.0;
     for (logits, 0..) |v, i| {
-        const fv: f64 = if (std.math.isNan(v)) -1.0e30 else @as(f64, v) / temp;
+        const fv: f64 = if (std.math.isNan(v)) -std.math.inf(f64) else @as(f64, v) / temp;
         const e = @exp(fv - mx);
         probs[i] = e;
         sum += e;
     }
-    const inv = if (sum > 0.0) 1.0 / sum else 0.0;
+    if (!(sum > 0.0) or !std.math.isFinite(sum)) {
+        @memset(probs, 0.0);
+        probs[0] = 1.0;
+        return;
+    }
+    const inv = 1.0 / sum;
     for (probs) |*p| p.* *= inv;
 }
 
 pub fn sampleCategorical(probs: []const f64, rng_state: *u64) u32 {
+    if (probs.len == 0) return 0;
     const u = nextRandU01(rng_state);
     var cum: f64 = 0.0;
+    var last_pos: usize = 0;
+    var seen_pos = false;
     for (probs, 0..) |p, i| {
+        if (!(p > 0.0) or !std.math.isFinite(p)) continue;
+        last_pos = i;
+        seen_pos = true;
         cum += p;
         if (u < cum) return @intCast(i);
     }
-    return @intCast(probs.len - 1);
+    return if (seen_pos) @intCast(last_pos) else 0;
 }
 
 inline fn nonNegF64ToU64(p: f64) u64 {
@@ -236,7 +275,7 @@ pub fn applyTopKTopP(probs: []f64, top_k: u32, top_p: f64, tmp_idx: []usize) voi
         const Ctx = struct { p: []const f64 };
         std.mem.sort(usize, tmp_idx[0..V], Ctx{ .p = probs }, struct {
             fn lessThan(ctx: Ctx, a: usize, b: usize) bool {
-                return ctx.p[a] > ctx.p[b];
+                return ctx.p[a] > ctx.p[b] or (ctx.p[a] == ctx.p[b] and a < b);
             }
         }.lessThan);
         var tot_k: f64 = 0.0;
@@ -416,7 +455,7 @@ pub fn applyTopKTopP(probs: []f64, top_k: u32, top_p: f64, tmp_idx: []usize) voi
         const Ctx = struct { p: []const f64 };
         std.mem.sort(usize, tmp_idx[0..m], Ctx{ .p = probs }, struct {
             fn lessThan(ctx: Ctx, a: usize, b: usize) bool {
-                return ctx.p[a] > ctx.p[b];
+                return ctx.p[a] > ctx.p[b] or (ctx.p[a] == ctx.p[b] and a < b);
             }
         }.lessThan);
         var tot_k_exact: f64 = 0.0;
@@ -1938,6 +1977,58 @@ test "AdaptiveSpecSchedule observeRenewal eliminates Jensen and truncation bias"
     const before = s.ema_accept;
     s.observeRenewal(0, 0);
     try std.testing.expectEqual(before, s.ema_accept);
+}
+
+test "spec sampling edge cases: +inf/-inf/NaN, zero-sum, temp<=0, empty, and deterministic ties" {
+    const inf = std.math.inf(f32);
+    const nan = std.math.nan(f32);
+
+    // softmaxTempF64: empty slice is a safe no-op.
+    var empty_probs: [0]f64 = .{};
+    softmaxTempF64(&.{}, 1.0, &empty_probs);
+
+    // softmaxTempF64: +inf concentrates mass on the +inf token(s) instead of index 0.
+    const pos_inf_logits = [_]f32{ 1.0, inf, 2.0, inf, -3.0 };
+    var p5: [5]f64 = undefined;
+    softmaxTempF64(&pos_inf_logits, 0.8, &p5);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), p5[0], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), p5[1], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), p5[3], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), p5[4], 1e-12);
+
+    // softmaxTempF64: all -inf / NaN falls back cleanly to index 0 with unit mass.
+    const deg_logits = [_]f32{ -inf, nan, -inf };
+    var p3: [3]f64 = undefined;
+    softmaxTempF64(&deg_logits, 1.0, &p3);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), p3[0], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), p3[1], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), p3[2], 1e-12);
+
+    // softmaxTempF64: temp <= 0 or NaN selects greedy lowest-index argmax.
+    const tied_logits = [_]f32{ nan, 2.5, 4.0, 4.0, -1.0 };
+    softmaxTempF64(&tied_logits, 0.0, &p5);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), p5[2], 1e-12);
+    softmaxTempF64(&tied_logits, -0.5, &p5);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), p5[2], 1e-12);
+    softmaxTempF64(&tied_logits, std.math.nan(f64), &p5);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), p5[2], 1e-12);
+
+    // sampleCategorical: empty, all-zero, and NaN entries never panic or pick invalid slots.
+    var rng: u64 = 12345;
+    try std.testing.expectEqual(@as(u32, 0), sampleCategorical(&.{}, &rng));
+    try std.testing.expectEqual(@as(u32, 0), sampleCategorical(&.{ 0.0, 0.0, 0.0 }, &rng));
+    try std.testing.expectEqual(@as(u32, 0), sampleCategorical(&.{ std.math.nan(f64), 0.0, -1.0 }, &rng));
+    try std.testing.expectEqual(@as(u32, 1), sampleCategorical(&.{ std.math.nan(f64), 1.0, 0.0 }, &rng));
+
+    // applyTopKTopP: exact ties keep lowest indices deterministically.
+    var tie_probs = [_]f64{ 0.2, 0.2, 0.2, 0.2, 0.2 };
+    var tmp_idx: [5]usize = undefined;
+    applyTopKTopP(&tie_probs, 2, 1.0, &tmp_idx);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), tie_probs[0], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), tie_probs[1], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), tie_probs[2], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), tie_probs[3], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), tie_probs[4], 1e-12);
 }
 
 test {

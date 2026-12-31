@@ -28,6 +28,14 @@ pub fn pickBlocks(staged_bytes: usize, world: u32) u32 {
     return 72;
 }
 
+pub fn pickBlocksForTarget(staged_bytes: usize, world: u32, gfx_target: u32) u32 {
+    const base = pickBlocks(staged_bytes, world);
+    // RDNA1 (gfx1010..gfx101f): >16 CTAs thrash PCIe BAR and atomic barrier sync on 36-CU V520
+    // (ti8_f16 1088x2048: nb=72 696.0 us -> nb=16 225.7 us, 3.08x on 4x V520).
+    if (gfx_target >= 100100 and gfx_target < 100200 and base > 16) return 16;
+    return base;
+}
+
 pub fn pickArgmaxBlocks(rows: usize) u32 {
     if (rows <= 256) return 1;
     if (rows <= 4096) return 4;
@@ -329,6 +337,7 @@ pub const TpGroup = struct {
     done_armed: [abi.HIX2_TP_MAX_WORLD][HANDOFF_RING_LEN]bool = @splat(@splat(false)),
     handoff_seq: usize = 0,
     p2p_stage_kind: hal.MemKind = .device_cached,
+    max_ar_blocks: u32 = 72,
     stage_valid: bool = false,
     queues_valid: bool = false,
 
@@ -443,9 +452,11 @@ pub const TpGroup = struct {
         };
         var pcie_buses: [abi.HIX2_TP_MAX_WORLD]u32 = @splat(0);
         var pcie_switch_ids: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        var max_ar_blocks: u32 = 72;
         for (gpu_list, 0..) |gi, r| {
             self.gpu_indices[r] = gi;
             const info = device.gpuInfo(@intCast(r));
+            max_ar_blocks = @min(max_ar_blocks, pickBlocksForTarget(std.math.maxInt(usize), w, info.gfx_target));
             pcie_buses[r] = (info.location_id >> 8) & 0xFF;
             if (info.drm_render_minor > 0) {
                 const probed = policy.probeSysfsGpuInfo(allocator, io, info.drm_render_minor);
@@ -454,6 +465,7 @@ pub const TpGroup = struct {
                 pcie_switch_ids[r] = probed.pcie_switch_id;
             }
         }
+        self.max_ar_blocks = max_ar_blocks;
         self.hier_group_size = deriveHierGroupSizeFromTopo(w, pcie_switch_ids[0..w], pcie_buses[0..w], self.numa_nodes[0..w]);
 
         self.has_asymmetric_shards = policy.resolveShardWeights(
@@ -1095,7 +1107,7 @@ pub const TpGroup = struct {
         var off: usize = 0;
         while (off < n_elems) {
             const chunk = @min(max_chunk_elems, n_elems - off);
-            const nblocks = pickBlocks(chunk * elem_bytes, self.world);
+            const nblocks = @min(pickBlocks(chunk * elem_bytes, self.world), self.max_ar_blocks);
             const plan = policy.selectAllReduceStrategy(
                 dtype,
                 @intCast(chunk),
@@ -1204,7 +1216,7 @@ pub const TpGroup = struct {
         while (off < n_elems) {
             const chunk = @min(max_chunk_elems, n_elems - off);
             if (!hierFitsHalfSlot(chunk, hier_g, wire_mode, self.max_bytes)) return error.InvalidChunkSize;
-            const nblocks = pickBlocks(chunk * 2, self.world);
+            const nblocks = @min(pickBlocks(chunk * 2, self.world), self.max_ar_blocks);
             const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
             self.handoff_seq +%= 1;
             const cfg_g: u32 = if (self.hier_group_size >= 2) self.hier_group_size else 0;
@@ -1375,7 +1387,7 @@ pub const TpGroup = struct {
         for (0..4) |r| {
             if (self.ar_oneshot_mhc[r] == null or (in_vas[r] | res_vas[r]) & 15 != 0 or gates_vas[r] & 3 != 0) return false;
         }
-        const nblocks = pickBlocks(n_elems * 2, self.world);
+        const nblocks = @min(pickBlocks(n_elems * 2, self.world), self.max_ar_blocks);
         const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
         self.handoff_seq +%= 1;
         const held_n = try self.holdAllLinks(ext_queues, false);
@@ -1434,7 +1446,7 @@ pub const TpGroup = struct {
         if (n_elems > self.max_bytes / 2 or !hierFitsHalfSlot(n_elems, hier_g, wire_mode, self.max_bytes)) {
             return error.InvalidChunkSize;
         }
-        const nblocks = pickBlocks(n_elems * 2, self.world);
+        const nblocks = @min(pickBlocks(n_elems * 2, self.world), self.max_ar_blocks);
         const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
         self.handoff_seq +%= 1;
         const cfg_g: u32 = if (self.hier_group_size >= 2) self.hier_group_size else 0;
@@ -1484,7 +1496,7 @@ pub const TpGroup = struct {
         else
             return error.UnsupportedTopology;
         if (n_elems > self.max_bytes / 2 or !hierFitsHalfSlot(n_elems, hier_g, wire_mode, self.max_bytes)) return error.InvalidChunkSize;
-        const nblocks = pickBlocks(n_elems * 2, self.world);
+        const nblocks = @min(pickBlocks(n_elems * 2, self.world), self.max_ar_blocks);
         const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
         self.handoff_seq +%= 1;
         const cfg_g: u32 = if (self.hier_group_size >= 2) self.hier_group_size else 0;
@@ -1557,7 +1569,7 @@ pub const TpGroup = struct {
         while (off < n_elems) {
             const chunk = @min(max_chunk_elems, n_elems - off);
             if (!policy.wht6FitsSlot(@intCast(chunk), self.max_bytes)) return error.InvalidChunkSize;
-            const nblocks = pickBlocks(chunk * 2, self.world);
+            const nblocks = @min(pickBlocks(chunk * 2, self.world), self.max_ar_blocks);
             const shards = policy.computeShardTable(@intCast(chunk), self.world, policy.CODED_U4_TILE_ELEMS, self.shard_weights[0..self.world]);
             const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
             self.handoff_seq +%= 1;
@@ -1684,7 +1696,7 @@ pub const TpGroup = struct {
         ext_sigs: ?[]hal.Signal,
         sync_host: bool,
     ) !void {
-        const nblocks = pickBlocks(chunk_elems * 2, self.world);
+        const nblocks = @min(pickBlocks(chunk_elems * 2, self.world), self.max_ar_blocks);
         const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
         self.handoff_seq +%= 1;
         const row_eff: usize = if (row_arg != 0) row_arg else chunk_elems;
@@ -1894,7 +1906,7 @@ pub const TpGroup = struct {
         )) return error.UnsupportedTopology;
 
         const n_elems = m_rows * row_elems_per_rank;
-        const nblocks = pickBlocks(n_elems * 2, self.world);
+        const nblocks = @min(pickBlocks(n_elems * 2, self.world), self.max_ar_blocks);
         const row_arg: u32 = if (m_rows == 1) 0 else @intCast(row_elems_per_rank);
         const held_n = try self.holdAllLinks(ext_queues, sync_host);
         var released = false;
@@ -1995,7 +2007,7 @@ pub const TpGroup = struct {
 
         const n_vec: usize = count_u32 >> 2;
         const chunk_u4: usize = (n_vec + g - 1) / g;
-        const nblocks = pickBlocks(chunk_u4 * 16, self.world);
+        const nblocks = @min(pickBlocks(chunk_u4 * 16, self.world), self.max_ar_blocks);
         const held_n = try self.holdAllLinks(ext_queues, false);
         var released = false;
         errdefer if (!released) self.releaseAllLinks(ext_queues, held_n) catch {};
@@ -2869,6 +2881,10 @@ test "pickBlocks covers small 4-CTA and large 64-CTA ranges" {
     try std.testing.expectEqual(@as(u32, 16), pickBlocks(262144, 4));
     try std.testing.expectEqual(@as(u32, 32), pickBlocks(524288, 4));
     try std.testing.expectEqual(@as(u32, 72), pickBlocks(20 * 1024 * 1024, 4));
+    try std.testing.expectEqual(@as(u32, 16), pickBlocksForTarget(20 * 1024 * 1024, 4, 100101));
+    try std.testing.expectEqual(@as(u32, 8), pickBlocksForTarget(65536, 4, 100101));
+    try std.testing.expectEqual(@as(u32, 72), pickBlocksForTarget(20 * 1024 * 1024, 4, 100300));
+    try std.testing.expectEqual(@as(u32, 72), pickBlocksForTarget(20 * 1024 * 1024, 4, 110000));
 }
 
 test "Hix2P2pAllReducePipeArgs ABI offsets and BF16/shard policy integration" {

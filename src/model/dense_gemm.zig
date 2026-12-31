@@ -172,6 +172,13 @@ pub fn selectConfigForSpecWithLimit(
     const cu_f: f64 = @floatFromInt(cu_count);
     const k_f: f64 = @floatFromInt(k_cols);
     const large_a_ws = (@as(u64, m_tokens) * @as(u64, k_cols) * 2 > spec.l2Bytes());
+    const ntm_64 = (m_tokens + 63) / 64;
+    var ntn_64_sum: u32 = 0;
+    for (segs_in) |sg| ntn_64_sum += (sg.n_rows + 63) / 64;
+    const spatial_64x64 = ntm_64 * ntn_64_sum;
+    // Without Infinity Cache/MALL (e.g. RDNA1/APU), Split-K duplicates B reads and adds
+    // sk_reduce overhead that loses 13-29% once 64x64 (sk=1) already fills >=85% of CUs.
+    const skip_sk_no_mall = !spec.hasMall() and (spatial_64x64 * 6 >= cu_count * 5);
 
     for (candidates) |tile| {
         if (force_64x128 and tile == .t128x128) continue;
@@ -219,7 +226,7 @@ pub fn selectConfigForSpecWithLimit(
         var sk: u32 = 1;
         while (sk <= max_sk) : (sk += 1) {
             if (sk == 1 and !has_normal) continue;
-            if (sk > 1 and spatial >= 2 * cu_count) break;
+            if (sk > 1 and (spatial >= 2 * cu_count or skip_sk_no_mall)) break;
             const total_ctas = spatial * sk;
             const waves = (total_ctas + cu_count - 1) / cu_count;
             const k_per = (nk + sk - 1) / sk;
@@ -228,7 +235,7 @@ pub fn selectConfigForSpecWithLimit(
             const lat_factor: f64 = if (@as(f64, @floatFromInt(total_ctas)) >= 1.5 * cu_f and tile.ldsBytes() <= 32768) 0.90 else 1.0;
             // In WGP mode (64 KiB LDS per 2 CUs), kernels with >16 KiB LDS are capped at 1 CTA/CU.
             const max_conc: u32 = if (tile.ldsBytes() <= 16384) 2 * cu_count else cu_count;
-            const l2_factor: f64 = if (sk > 1 and large_a_ws and total_ctas > max_conc and (total_ctas * 3 >= max_conc * 4)) 0.85 else 1.0;
+            const l2_factor: f64 = if (sk > 1 and spec.hasMall() and large_a_ws and total_ctas > max_conc and (total_ctas * 3 >= max_conc * 4)) 0.85 else 1.0;
             // Avoid exact 4 KiB-aligned K-split strides that alias DRAM channels/L2 sets across concurrent splits.
             const k_split_bytes: u32 = (k_cols * 2) / sk;
             const stride_alias: f64 = if (sk > 1 and large_a_ws and k_split_bytes >= 4096 and (k_split_bytes & 4095) == 0) 1.25 else 1.0;
@@ -686,6 +693,13 @@ test "selectConfig dynamically adapts tile and split_k across CU counts and shap
     const c_xtx = selectConfigForSpec(arch_spec.specFor(.gfx1100), 96, 256, 4096, &mkSeg(256), full_k, partial_sz, false);
     try std.testing.expect(c_apu.split_k >= 1);
     try std.testing.expect(c_xtx.split_k >= 4);
+
+    // Without MALL (gfx1011, 36 CUs), MoE router [M, 2048] x [256, 2048]^T skips Split-K once 64x64 fills >=85% of CUs.
+    for ([_]u32{ 512, 1088, 1536, 2048 }) |m_rtr| {
+        const c_rtr_1011 = selectConfigForSpec(arch_spec.specFor(.gfx1011), 36, m_rtr, 2048, &mkSeg(256), full_k, partial_sz, false);
+        try std.testing.expectEqual(@as(u32, 1), c_rtr_1011.split_k);
+        try std.testing.expect(c_rtr_1011.tile != .t64x128_sk);
+    }
 
     // GEMV variant selection: smalln for narrow N at multi-token M>=2/M>=5, m8 for M=1 wide N or M>=2 N>=4, standard otherwise.
     try std.testing.expectEqual(GemvVariant.standard, chooseGemvVariant(true, true, 0x1000, 0x2000, 1, 128, 2048));

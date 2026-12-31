@@ -33,6 +33,59 @@ The optional request field `hix2_tp4_case` accepts `c1`, `c2`, `c4` or `off`. Th
 
 The preset is independent of `--profile`, which selects diagnostic instrumentation. Check the startup line for the mode, TP degree, draft depth, slots, context, chunk and offload. For the example run, check for four layer-slot lines and the actual KV capacity reported by the engine. The preset does not change power limits.
 
+## Check YOCO prefill without moving chunk boundaries
+
+For a cold, single-stream comparison, keep the same 4096-token chunks as
+full-depth prefill. Use 2688 as a **minimum** number of full-depth rows.
+Forcing exactly 2688 can change chunk shapes even in the lower layers
+that run on every token. Greedy output can change as a result.
+
+Use the same model, expert placement, DSpark companion and kernel build
+for both runs. Load the five-token draft block to select the 1214 cone
+plan, then set request depth to zero to disable drafting. Keep the host
+prompt-tail override unset. For the full-depth control, omit
+`--approx-prefill` from this command. For the candidate, include it.
+
+```sh
+./zig-out/bin/hix2 serve "$MODEL" --offline --mtp-model "$DRAFT" \
+  --hsaco-dir ./zig-out/hsaco --preset ds41-fitq2-v620-tp4-c1 \
+  --host 127.0.0.1 --port 8080 --served-model-name ds41 \
+  --prefill-span 1 --approx-prefill
+```
+
+Send the same long prompt to each server in turn. Set `PROMPT` to a UTF-8
+text file. The request overrides the preset's tail alignment.
+
+```sh
+jq -n --rawfile prompt "$PROMPT" '{
+  model: "ds41", messages: [{role: "user", content: $prompt}],
+  temperature: 0, seed: 0, max_tokens: 512, hix2_draft_depth: 0,
+  hix2_fitq2_gate_norm: true, hix2_fitq2_host_reduce: true,
+  hix2_fitq2_wide_prefill: true, hix2_fitq2_tail_cone: true,
+  hix2_fitq2_align_tail: false, hix2_fitq2_taper: false
+}' | curl -fsS http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' --data-binary @-
+```
+
+Check for `[fitq2-cone] suffix=2688` on the candidate and zero cached
+prompt tokens in both runs. Use the server's prompt count after chat
+formatting. Only whole chunks with at least 2688 tokens left after them
+can stop after layer 20 (zero-based).
+
+| Prompt tokens | Rows through layers 0–20 only | Rows through all 40 layers |
+| ---: | ---: | ---: |
+| 6783 | 0 | 6783 |
+| 6784 | 4096 | 2688 |
+| 54174 | 49152 | 5022 |
+| 64989 | 61440 | 3549 |
+
+Use `hix2_fitq2_tail_cone: false` on the candidate to compare the more
+conservative 4096 minimum. Matching text is a smoke test. A bitwise
+check also needs the FP32 logits and live target state at the first
+decode step, including every KV and index owner and any pending
+compression row. Repeat the full-depth control to check stability.
+This experiment leaves the approximate-prefill warning in effect.
+
 ## Optional verifier experiments
 
 These switches default to off. Rebuild both the host and the gfx1030 kernels. To test the single-sequence verifier, export the following before starting the server.

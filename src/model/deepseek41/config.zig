@@ -506,6 +506,13 @@ test "prompt-tail TP4 cone preserves full suffix and TP8 behavior" {
     try std.testing.expectEqual(@as(usize, 4096), narrow.alignedChunk(7645, 4096, 0));
     try std.testing.expectEqual(@as(usize, 3549), narrow.alignedChunk(3549, 4096, 0));
     try std.testing.expectEqual(@as(usize, 2334), narrow.alignedChunk(5022, 4096, 0));
+    // With alignment off, preserve the original chunk boundaries. The
+    // last 5022 rows of a 54174-token prompt run as 4096 + 926 at full depth.
+    for ([_]usize{ 6783, 6784, 54174, 64989 }, [_]usize{ 6783, 2688, 5022, 3549 }) |tokens, expected| {
+        var remaining = tokens;
+        while (remaining >= 4096 and narrow.canShorten(remaining - 4096, 0)) remaining -= 4096;
+        try std.testing.expectEqual(expected, remaining);
+    }
     // For every last pair of chunks, keep the same chunk count and one full suffix.
     for (4097..8193) |remaining| {
         const first = narrow.alignedChunk(remaining, 4096, 0);

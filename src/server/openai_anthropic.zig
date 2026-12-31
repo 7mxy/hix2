@@ -5927,6 +5927,25 @@ test "FITQ2 mixed start accepts only bounded row counts per request" {
     }
 }
 
+test "V620 preset accepts fixed chunk YOCO with drafting disabled" {
+    const t = std.testing;
+    const preset = util.env.fitq2_preset;
+    const before = preset.active;
+    defer preset.active = before;
+    preset.active = .c1;
+    const body =
+        \\{"messages":[{"role":"user","content":"test"}],"temperature":0,"hix2_draft_depth":0,
+        \\ "hix2_fitq2_tail_cone":true,"hix2_fitq2_align_tail":false,
+        \\ "hix2_fitq2_taper":false,"hix2_fitq2_wide_prefill":true}
+    ;
+    var req = try parseApiRequestWithTemplate(t.allocator, "POST", "/v1/chat/completions", body, "mistral5", .mistral5);
+    defer req.deinit();
+    const s = req.sampling;
+    try t.expect(s.hix2_draft_depth == 0);
+    try t.expect(s.hix2_fitq2_tail_cone and s.hix2_fitq2_wide_prefill);
+    try t.expect(!s.hix2_fitq2_align_tail and !s.hix2_fitq2_taper);
+}
+
 test "V620 preset sets request defaults without changing user sampling" {
     var params = SamplingParams{ .temperature = 0.75, .seed = 17 };
     const preset = util.env.fitq2_preset;

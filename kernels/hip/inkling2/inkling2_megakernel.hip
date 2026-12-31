@@ -91,11 +91,11 @@ __device__ __forceinline__ void stage_x_v4(
     uint32_t n_v4,
     uint4* __restrict__ xs4,
     uint32_t tid) {
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     for (uint32_t p = tid; p < n_v4; p += kMegaThreads) {
         xs4[p] = x_v4[p];
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 }
 
 template <bool UseSlc>
@@ -1157,7 +1157,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
         s_loop.rand_u01 = 0.0f;
         s_loop.top_k = 0u;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     #pragma nounroll
     while (true) {
@@ -1213,7 +1213,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                     s_loop.n_prev = 0u;
                 }
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             const uint32_t u_cmd = __builtin_amdgcn_readfirstlane(s_loop.cmd);
             if (u_cmd == HIX2_STEP_CMD_SHUTDOWN) {
                 break;
@@ -1303,7 +1303,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                             smem.ar.lds2,
                             smem.ar.lds_inv,
                             smem.ar.lds_w);
-                        if (msg_cta == 0u) __syncthreads();
+                        if (msg_cta == 0u) hix2_kir::kir_lds_barrier();
                     }
                 }
             }
@@ -1406,12 +1406,12 @@ void hix2_decode_megakernel(uint64_t state_va) {
                                     sq_m += mv.x * mv.x + mv.y * mv.y + mv.z * mv.z + mv.w * mv.w;
                                 }
                                 wave_sum2(sq_h, sq_m);
-                                __syncthreads();
+                                hix2_kir::kir_lds_barrier();
                                 if (lane == 0u) {
                                     smem.ar.lds2[wave] = sq_h;
                                     smem.ar.lds2[kMegaWaves + wave] = sq_m;
                                 }
-                                __syncthreads();
+                                hix2_kir::kir_lds_barrier();
                                 float tot_h = 0.0f, tot_m = 0.0f;
                                 #pragma unroll
                                 for (int w = 0; w < kMegaWaves; ++w) {
@@ -1420,7 +1420,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                                 }
                                 const float inv_h = rsqrtf(tot_h / static_cast<float>(H) + st2->rms_eps);
                                 const float inv_m = rsqrtf(tot_m / static_cast<float>(H) + st2->rms_eps);
-                                __syncthreads();
+                                hix2_kir::kir_lds_barrier();
                                 uint2* xs2_x = reinterpret_cast<uint2*>(smem.gemv.xs4);
                                 uint2* xs2_m = reinterpret_cast<uint2*>(smem.gemv.xs4 + (H >> 3));
                                 for (uint32_t h4 = tid; h4 < h4_cnt; h4 += kMegaThreads) {
@@ -1429,7 +1429,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                                     xs2_x[h4] = make_uint2(pack_h2_bits(xv.x * inv_h, xv.y * inv_h), pack_h2_bits(xv.z * inv_h, xv.w * inv_h));
                                     xs2_m[h4] = make_uint2(pack_h2_bits(mv.x * inv_m, mv.y * inv_m), pack_h2_bits(mv.z * inv_m, mv.w * inv_m));
                                 }
-                                __syncthreads();
+                                hix2_kir::kir_lds_barrier();
                                 for (uint32_t local_wave = uniform_u32(local_cta * kMegaWaves + wave);
                                      local_wave < tot_wd_tasks;
                                      local_wave = uniform_u32(local_wave + stride_w)) {
@@ -1451,7 +1451,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                                         reinterpret_cast<G_PTR(float)>(st2->logits_va)[(static_cast<uint64_t>(s_wd) * gate_rank + gr) * 3u + ks] = part;
                                     }
                                 }
-                                if (multi_s) __syncthreads();
+                                if (multi_s) hix2_kir::kir_lds_barrier();
                             }
                         }
                         mega_grid_sync(state_va, &s_loop.step_gen);
@@ -1461,7 +1461,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                             const uint32_t gate_rank = uniform_u32(st2->gate_rank);
                             const uint32_t g4_cnt = uniform_u32(gate_rank >> 2);
                             {
-                                __syncthreads();
+                                hix2_kir::kir_lds_barrier();
                                 G_CPTR(float) gl_p = reinterpret_cast<G_CPTR(float)>(st2->logits_va);
                                 G_CPTR(float) wd_sc = reinterpret_cast<G_CPTR(float)>(lay2->qkv_msg_wd_scale_va);
                                 uint16_t* gl16 = reinterpret_cast<uint16_t*>(smem.msg.glow_f16);
@@ -1473,7 +1473,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                                         smem.msg.glow[i] = gv;
                                     }
                                 }
-                                __syncthreads();
+                                hix2_kir::kir_lds_barrier();
                             }
                             const uint32_t tot_rows = uniform_u32(3u * H);
                             if (w8a16) {
@@ -1589,13 +1589,13 @@ void hix2_decode_megakernel(uint64_t state_va) {
                     }
                     float dummy = 0.0f;
                     wave_sum4(sq0, sq1, sq2, dummy);
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                     if (lane == 0u) {
                         smem.ar.lds2[0u * kMegaWaves + wave] = sq0;
                         smem.ar.lds2[1u * kMegaWaves + wave] = sq1;
                         smem.ar.lds2[2u * kMegaWaves + wave] = sq2;
                     }
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                     float inv_g[3];
                     {
                         float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f;
@@ -1609,7 +1609,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                         inv_g[1] = rsqrtf(t1 / static_cast<float>(H) + st->rms_eps);
                         inv_g[2] = rsqrtf(t2 / static_cast<float>(H) + st->rms_eps);
                     }
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                     #pragma unroll
                     for (uint32_t s = 0u; s < 3u; ++s) {
                         const uint32_t x_slot = (lay->is_sliding != 0u) ? 0u : s;
@@ -1625,9 +1625,9 @@ void hix2_decode_megakernel(uint64_t state_va) {
                                 pack_h2_bits(gv.z * ig * wv.z, gv.w * ig * wv.w));
                         }
                     }
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                 } else {
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                     G_CPTR(uint4) hq_v4 = reinterpret_cast<G_CPTR(uint4)>(st->hq_va);
                     G_CPTR(uint4) hk_v4 = reinterpret_cast<G_CPTR(uint4)>(st->hk_va);
                     G_CPTR(uint4) hv_v4 = reinterpret_cast<G_CPTR(uint4)>(st->hv_va);
@@ -1638,7 +1638,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                             smem.gemv.xs4[576u + p] = hv_v4[p];
                         }
                     }
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                 }
 
                 const uint32_t u_nv4 = uniform_u32(w8a16 ? (H >> 4) : n_v4);
@@ -1747,7 +1747,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                             const float ws = wave_sum(val * val);
                             if (lane == 0u) smem.kv.lds_sq[wave] = ws;
                         }
-                        __syncthreads();
+                        hix2_kir::kir_lds_barrier();
                         const float tot_sq = smem.kv.lds_sq[0] + smem.kv.lds_sq[1] + smem.kv.lds_sq[2] + smem.kv.lds_sq[3];
                         mul = (side == 0u)
                             ? fminf(1.0f, st->qk_clip / (sqrtf(tot_sq) + 1.0e-6f))
@@ -1782,7 +1782,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                             }
                         }
                     }
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                 }
                 mega_grid_sync(state_va, &s_loop.step_gen);
             }
@@ -1816,7 +1816,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                         ? (1.0f + st->log_alpha * logf(fmaxf(static_cast<float>(seq_pos0 + 1u) / st->log_n_floor, 1.0f)))
                         : 1.0f;
                 }
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
 
                 if (smem.attn.kv_mode == HIX2_KV_MODE_FP16) {
                     stage_c2_gqa_loop<true, 3u>(state_va, smem.attn, wave, lane, global_wave, total_waves);
@@ -1851,7 +1851,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                     }
                     my_m = wave_max(my_m);
                     if ((tid & 31u) == 0u) smem.c3.m_w[tid >> 5] = my_m;
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                     float m_tot = sink_val;
                     #pragma unroll
                     for (int i = 0; i < kMegaWaves; ++i) m_tot = fmaxf(m_tot, smem.c3.m_w[i]);
@@ -1869,7 +1869,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                     }
                     my_l = wave_sum(my_l);
                     if ((tid & 31u) == 0u) smem.c3.l_w[tid >> 5] = my_l;
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                     float l_tot = hw_exp2_f32((sink_val - m_tot) * 1.4426950408889634f);
                     #pragma unroll
                     for (int i = 0; i < kMegaWaves; ++i) l_tot += smem.c3.l_w[i];
@@ -1886,13 +1886,13 @@ void hix2_decode_megakernel(uint64_t state_va) {
                         if (ws != 0.0f) o_part += ws * so_ptr[(s_base + s) * D + d];
                     }
                     if (half == 1u) smem.c3.o_hi[d] = o_part;
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                     if (half == 0u) {
                         const float o_tot = (o_part + smem.c3.o_hi[d]) * inv_l;
                         const float g = 1.0f / (1.0f + hw_exp2_f32(-h_bits2f(gate_ptr[d]) * 1.4426950408889634f));
                         out_ptr[d] = f2h_bits(o_tot * g);
                     }
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                 }
                 mega_grid_sync(state_va, &s_loop.step_gen);
             }
@@ -2049,7 +2049,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                         }
                     }
                 }
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
                 if (tid == 0u && is_bnd != 0u) {
                     s_loop.n_blocks = n_blocks_cur + 1u;
                 }
@@ -2099,12 +2099,12 @@ void hix2_decode_megakernel(uint64_t state_va) {
                             sq_m += mv.x * mv.x + mv.y * mv.y + mv.z * mv.z + mv.w * mv.w;
                         }
                         wave_sum2(sq_h, sq_m);
-                        __syncthreads();
+                        hix2_kir::kir_lds_barrier();
                         if (lane == 0u) {
                             smem.ar.lds2[wave] = sq_h;
                             smem.ar.lds2[kMegaWaves + wave] = sq_m;
                         }
-                        __syncthreads();
+                        hix2_kir::kir_lds_barrier();
                         float tot_h = 0.0f, tot_m = 0.0f;
                         #pragma unroll
                         for (int w = 0; w < kMegaWaves; ++w) {
@@ -2113,7 +2113,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                         }
                         const float inv_h = rsqrtf(tot_h / static_cast<float>(H) + st2->rms_eps);
                         const float inv_m = rsqrtf(tot_m / static_cast<float>(H) + st2->rms_eps);
-                        __syncthreads();
+                        hix2_kir::kir_lds_barrier();
                         uint2* xs2_x = reinterpret_cast<uint2*>(smem.gemv.xs4);
                         uint2* xs2_m = reinterpret_cast<uint2*>(smem.gemv.xs4 + (H >> 3));
                         for (uint32_t h4 = tid; h4 < h4_cnt; h4 += kMegaThreads) {
@@ -2122,7 +2122,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                             xs2_x[h4] = make_uint2(pack_h2_bits(xv.x * inv_h, xv.y * inv_h), pack_h2_bits(xv.z * inv_h, xv.w * inv_h));
                             xs2_m[h4] = make_uint2(pack_h2_bits(mv.x * inv_m, mv.y * inv_m), pack_h2_bits(mv.z * inv_m, mv.w * inv_m));
                         }
-                        __syncthreads();
+                        hix2_kir::kir_lds_barrier();
                     }
                     G_CPTR(Hix2VisitDesc) vis2 = &reinterpret_cast<G_CPTR(Hix2VisitDesc)>(st2->visits_va)[v];
                     G_CPTR(Hix2LayerDesc) lay2 = uniform_lay(st2, vis2);
@@ -2153,7 +2153,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                         const uint32_t gate_rank = uniform_u32(st2->gate_rank);
                         const uint32_t g4_cnt = uniform_u32(gate_rank >> 2);
                         {
-                            __syncthreads();
+                            hix2_kir::kir_lds_barrier();
                             G_CPTR(float4) gl_p4 = reinterpret_cast<G_CPTR(float4)>(st2->logits_va);
                             G_CPTR(float) wd_sc = reinterpret_cast<G_CPTR(float)>(lay3->mlp_msg_wd_scale_va);
                             uint16_t* gl16 = reinterpret_cast<uint16_t*>(smem.msg.glow_f16);
@@ -2167,7 +2167,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                                     smem.msg.glow[i] = gv;
                                 }
                             }
-                            __syncthreads();
+                            hix2_kir::kir_lds_barrier();
                         }
                         if (w8a16) {
                             const uint32_t hi = lane >> 4;
@@ -2255,7 +2255,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                         sq_g += gv.x * gv.x + gv.y * gv.y + gv.z * gv.z + gv.w * gv.w;
                     }
                     const float inv_g = rsqrtf(cta64_sum(sq_g, smem.ar.lds2) / static_cast<float>(H) + st->rms_eps);
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                     uint2* xs2 = reinterpret_cast<uint2*>(smem.gemv.xs4);
                     G_PTR(uint2) ln2_2 = reinterpret_cast<G_PTR(uint2)>(st->ln2_va);
                     for (uint32_t h4 = tid; h4 < h4_cnt; h4 += kMegaThreads) {
@@ -2267,7 +2267,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                         xs2[h4] = p2;
                         if (cta == 0u) ln2_2[h4] = p2;
                     }
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                 } else {
                     stage_x_v4(reinterpret_cast<G_CPTR(uint4)>(st->ln2_va), n_v4, smem.gemv.xs4, tid);
                 }
@@ -2381,7 +2381,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                         for (uint32_t k = 0u; k < tk; ++k) out_wts[k] *= inv_s;
                     }
                 }
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
             }
 
             // Stage E: HI2 v4.1 Decode MoE (9 CTAs/expert, Cooperative Inline FWHT-128 -> x_lds, Unified Single-Round Split-K=4/2 HI2 GEMV)
@@ -2525,7 +2525,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                         #pragma nounroll
                         for (uint32_t w_sub = 0u; w_sub < w_sub_iters; w_sub = uniform_u32(w_sub + 1u)) {
                             if (w_sub != 0u) {
-                                __syncthreads();
+                                hix2_kir::kir_lds_barrier();
                                 desc = desc_w3;
                             }
                             G_CPTR(uint16_t) cb4_g = reinterpret_cast<G_CPTR(uint16_t)>(desc->cb4_va);
@@ -2541,7 +2541,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                                 smem.hi2_sk.cb2[tid] = static_cast<uint32_t>(cb2_g[tid & 3u]) |
                                                        (static_cast<uint32_t>(cb2_g[(tid >> 2) & 3u]) << 16);
                             }
-                            __syncthreads();
+                            hix2_kir::kir_lds_barrier();
 
                         const uint32_t col = lane;
                         const uint32_t t3 = uniform_u32((desc->c3 + 127u) >> 7);
@@ -2741,7 +2741,7 @@ void hix2_decode_megakernel(uint64_t state_va) {
                                     smem.hi2_sk.kred[wave][j][col] = acc[j];
                                 }
                             }
-                            __syncthreads();
+                            hix2_kir::kir_lds_barrier();
 
                             if (tile < tot_tiles && ks == 0u && valid) {
                                 const uint32_t w_base = use_sk4 ? (grp * 4u) : (grp * 2u);
@@ -2761,10 +2761,10 @@ void hix2_decode_megakernel(uint64_t state_va) {
                                     }
                                 }
                             }
-                            if (max_rounds > 1u) __syncthreads();
+                            if (max_rounds > 1u) hix2_kir::kir_lds_barrier();
                         }
                         } // end w_sub
-                        if (multi_ek) __syncthreads();
+                        if (multi_ek) hix2_kir::kir_lds_barrier();
                     }
                     mega_grid_sync(state_va, &s_loop.step_gen);
                 }
@@ -2963,12 +2963,12 @@ void hix2_decode_megakernel(uint64_t state_va) {
                 }
             }
             if (!do_sample) {
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
                 if (lane == 0u) {
                     smem.lm.val[wave] = best_val;
                     smem.lm.idx[wave] = best_idx;
                 }
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
                 if (tid == 0u) {
                     float c_val = smem.lm.val[0];
                     uint32_t c_idx = smem.lm.idx[0];

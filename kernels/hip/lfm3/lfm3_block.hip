@@ -420,7 +420,7 @@ void hix2_lfm3_attn_split_f16(Hix2Lfm3AttnArgs a) {
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float m_run = -INFINITY, l_run = 0.0f;
     for (uint32_t tile0 = c0; tile0 < c1; tile0 += 32u) {
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         for (uint32_t i = tid; i < 32u * cpr; i += nthr) {
             const uint32_t key = i / cpr, ch = i % cpr;
             lfm3_u32x4 kv = {0u, 0u, 0u, 0u}, vv = {0u, 0u, 0u, 0u};
@@ -432,7 +432,7 @@ void hix2_lfm3_attn_split_f16(Hix2Lfm3AttnArgs a) {
             *reinterpret_cast<lfm3_u32x4*>(&Ks[key * 136u + ch * 8u]) = kv;
             *reinterpret_cast<lfm3_u32x4*>(&Vs[key * hd + ch * 8u]) = vv;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         float s = 0.0f;
         for (uint32_t c = 0; c < cpr; ++c) {
             const lfm3_u32x4 qv = *reinterpret_cast<const lfm3_u32x4*>(&Qs[wave * 136u + c * 8u]);
@@ -611,7 +611,7 @@ __device__ __forceinline__ void lfm3_attn_tiled_core(ArgsT a) {
     }
 
     for (uint32_t tile0 = c0; tile0 < c1; tile0 += kTKeys) {
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         for (uint32_t c = tid; c < kTKeys * 16u; c += 128u) {
             const uint32_t key = c >> 4, ch = c & 15u;
             const uint32_t kp = tile0 + key;
@@ -636,7 +636,7 @@ __device__ __forceinline__ void lfm3_attn_tiled_core(ArgsT a) {
                 Kgrp[tid] = (kp_g < c1 && kp_g >= a.state_len) ? groups[kp_g] : 0;
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         // QK^T via Wave32 WMMA: each wave computes one 16x16 tile of S.
         hix2_f32x8 s_acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -685,7 +685,7 @@ __device__ __forceinline__ void lfm3_attn_tiled_core(ArgsT a) {
             row_mx[i] = mx;
             if (lane_rc == 0) s_mx[rr][wg_kn] = mx;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -710,7 +710,7 @@ __device__ __forceinline__ void lfm3_attn_tiled_core(ArgsT a) {
 #pragma unroll
             for (int ni = 0; ni < 4; ++ni) o_acc[ni][i] *= corr;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -776,7 +776,7 @@ __device__ __forceinline__ void lfm3_attn_tiled_core(ArgsT a) {
     float m_run = -INFINITY, l_run = 0.0f;
 
     for (uint32_t tile0 = c0; tile0 < c1; tile0 += kTKeys) {
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         for (uint32_t c = tid; c < kTKeys * 16u; c += 128u) {
             const uint32_t key = c >> 4, ch = c & 15u;
             const uint32_t kp = tile0 + key;
@@ -801,7 +801,7 @@ __device__ __forceinline__ void lfm3_attn_tiled_core(ArgsT a) {
                 Kgrp[tid] = (kp_g < c1 && kp_g >= a.state_len) ? groups[kp_g] : 0;
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         float s[8];
 #pragma unroll
@@ -873,7 +873,7 @@ __device__ __forceinline__ void lfm3_attn_tiled_core(ArgsT a) {
         m_run = m_new;
 #pragma unroll
         for (int j = 0; j < 32; ++j) acc[j] *= corr;
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
 #pragma unroll 1
         for (uint32_t i = 0; i < kTKeys / 2u; ++i) {
@@ -1001,7 +1001,7 @@ void hix2_lfm3_attn_tiled_fast_f16(Hix2Lfm3AttnArgs a) {
     const uint32_t kv_lo = (window != 0u && first_pos + 1u > window) ? first_pos + 1u - window : 0u;
 
     for (uint32_t tile0 = kv_lo; tile0 <= kv_hi; tile0 += 64u) {
-        if (tile0 > kv_lo) __syncthreads();
+        if (tile0 > kv_lo) hix2_kir::kir_lds_barrier();
 #pragma unroll 1
         for (uint32_t i = 0; i < 8u; ++i) {
             const uint32_t key = i * 8u + grp;
@@ -1030,7 +1030,7 @@ void hix2_lfm3_attn_tiled_fast_f16(Hix2Lfm3AttnArgs a) {
                 sV[kp_pair][1][kg][3] = hix2_v_perm_u32(vv[3], m3, 0x07060302u);
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         float s[4][4];
 #pragma unroll
@@ -1606,12 +1606,12 @@ __device__ __forceinline__ void lfm3_mega_b1_gemv_f16(
                 ws = hix2_wave_sum_f32(s0);
             }
             if (lane == 0u) s_red[wave] = ws;
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             if (valid && w_in == 0u && lane == 0u) {
                 const uint32_t b = pair * 2u;
                 out_p[r] = hix2_f2h_bits(s_red[b] + s_red[b + 1u]);
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
     } else if constexpr (WavesPerRow == 4u) {
         const uint32_t half_cta = wave >> 2;
@@ -1633,12 +1633,12 @@ __device__ __forceinline__ void lfm3_mega_b1_gemv_f16(
                 ws = hix2_wave_sum_f32(s0);
             }
             if (lane == 0u) s_red[wave] = ws;
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             if (valid && w_in == 0u && lane == 0u) {
                 const uint32_t b = half_cta * 4u;
                 out_p[r] = hix2_f2h_bits(s_red[b] + s_red[b + 1u] + s_red[b + 2u] + s_red[b + 3u]);
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
     } else {
         // WavesPerRow == 8: 1 row per CTA
@@ -1661,14 +1661,14 @@ __device__ __forceinline__ void lfm3_mega_b1_gemv_f16(
             }
             const float ws = hix2_wave_sum_f32(s0 + s1);
             if (lane == 0u) s_red[wave] = ws;
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             if (wave == 0u && lane == 0u) {
                 float tot = 0.0f;
 #pragma unroll
                 for (uint32_t i = 0u; i < 8u; ++i) tot += s_red[i];
                 out_p[r] = hix2_f2h_bits(tot);
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
     }
 }
@@ -1700,7 +1700,7 @@ void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
     __shared__ uint32_t s_gen;
 
     if (tid == 0u) s_gen = 0u;
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     const uint64_t slot_off = static_cast<uint64_t>(a.barrier_slot & 1u) * HIX2_MEGA_SYNC_BYTES;
     G_PTR(uint32_t) b_ctr = reinterpret_cast<G_PTR(uint32_t)>(st->barrier_ctr_va + slot_off);
@@ -1735,7 +1735,7 @@ void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
         if (li == 0u) {
             G_CPTR(uint4) n4 = reinterpret_cast<G_CPTR(uint4)>(st->n_va);
             if (tid < nv4_h) s_x[tid] = n4[tid];
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
 
         if (l.kind == 0u) {
@@ -1759,7 +1759,7 @@ void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
             {
                 G_CPTR(uint4) t4 = reinterpret_cast<G_CPTR(uint4)>(st->t1_va);
                 if (tid < nv4_h) s_x[tid] = t4[tid];
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
             }
             lfm3_mega_b1_gemv_f16<8u>(s_x, l.out_proj, st->ao_va, hidden, hidden, cta, mega_ctas, wave, lane, s_red);
             mega_sync();
@@ -1823,12 +1823,12 @@ void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
                         ws = hix2_wave_sum_f32(s0 + s1);
                     }
                     if (lane == 0u) s_red[wave] = ws;
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                     if (valid && w_in == 0u && lane == 0u) {
                         const uint32_t b = half_cta * 4u;
                         reinterpret_cast<G_PTR(uint16_t)>(o_base)[rr] = hix2_f2h_bits(s_red[b] + s_red[b + 1u] + s_red[b + 2u] + s_red[b + 3u]);
                     }
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                 }
             }
             mega_sync();
@@ -1890,7 +1890,7 @@ void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
             {
                 G_CPTR(uint4) a4 = reinterpret_cast<G_CPTR(uint4)>(st->ao_va);
                 if (tid < nv4_h) s_x[tid] = a4[tid];
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
             }
             lfm3_mega_b1_gemv_f16<8u>(s_x, l.o_proj, st->t1_va, hidden, hidden, cta, mega_ctas, wave, lane, s_red);
             mega_sync();
@@ -1941,7 +1941,7 @@ void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
         {
             G_CPTR(uint4) ms4 = reinterpret_cast<G_CPTR(uint4)>(st->ms_va);
             for (uint32_t i = tid; i < nv4_i; i += 256u) s_x[i] = ms4[i];
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
         lfm3_mega_b1_gemv_f16<8u>(s_x, l.w2, st->t1_va, hidden, inter, cta, mega_ctas, wave, lane, s_red);
         mega_sync();
@@ -2016,7 +2016,7 @@ void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
         s_amax_v[wave] = bv;
         s_amax_i[wave] = bi;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     if (wave == 0u) {
         float wv = (lane < 8u) ? s_amax_v[lane] : -1.0e30f;
         uint32_t wi = (lane < 8u) ? s_amax_i[lane] : 0xFFFFFFFFu;
@@ -2080,7 +2080,7 @@ __device__ __forceinline__ void lfm3_mega_batch_gemv(
             const uint32_t lv = idx & 255u;
             s_xb[b * 256u + lv] = reinterpret_cast<G_CPTR(uint4)>(x_base + static_cast<uint64_t>(b) * ldx)[lv];
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         for (uint32_t r0 = cta * 8u; r0 < n_rows; r0 += total_waves) {
             const uint32_t r = r0 + wave;
             if (r < n_rows) {
@@ -2114,7 +2114,7 @@ __device__ __forceinline__ void lfm3_mega_batch_gemv(
                 }
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         return;
     } else {
         constexpr uint32_t ChkV4 = (StripB == 4u) ? 256u : 128u;
@@ -2135,7 +2135,7 @@ __device__ __forceinline__ void lfm3_mega_batch_gemv(
                         const uint32_t lv = idx % chk_v4;
                         s_xb[b * ChkV4 + lv] = reinterpret_cast<G_CPTR(uint4)>(x_base + static_cast<uint64_t>(b0 + b) * ldx)[k_off + lv];
                     }
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                     if (valid) {
                         for (uint32_t j = 0u; j < chk_v4; j += 32u) {
                             const uint4 wv = lfm3_mega_load_u4_slc(&w4[k_off + j + lane]);
@@ -2153,7 +2153,7 @@ __device__ __forceinline__ void lfm3_mega_batch_gemv(
                             }
                         }
                     }
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                 }
                 if (valid) {
 #pragma unroll
@@ -2201,7 +2201,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
         s_in_tok[tid] = a.in_tok[tid];
         s_pos[tid] = a.start_pos[tid];
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     const uint64_t slot_off = static_cast<uint64_t>(a.barrier_slot & 1u) * HIX2_MEGA_SYNC_BYTES;
     G_PTR(uint32_t) b_ctr = reinterpret_cast<G_PTR(uint32_t)>(st->barrier_ctr_va + slot_off);
@@ -2279,7 +2279,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
                     const uint32_t lv = idx & 255u;
                     s_xb[b * 256u + lv] = reinterpret_cast<G_CPTR(uint4)>(n_base + static_cast<uint64_t>(b) * hidden)[lv];
                 }
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
                 for (uint32_t r0 = cta * 8u; r0 < tot_rows; r0 += total_waves) {
                     const uint32_t r = r0 + wave;
                     if (r < tot_rows) {
@@ -2313,7 +2313,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
                         }
                     }
                 }
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
             } else {
                 for (uint32_t b0 = 0u; b0 < B; b0 += 8u) {
                     const uint32_t bc = (B - b0 > 8u) ? 8u : (B - b0);
@@ -2344,7 +2344,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
                                 const uint32_t lv = idx & 127u;
                                 s_xb[b * 128u + lv] = reinterpret_cast<G_CPTR(uint4)>(n_base + static_cast<uint64_t>(b0 + b) * hidden)[k_off + lv];
                             }
-                            __syncthreads();
+                            hix2_kir::kir_lds_barrier();
                             if (valid) {
                                 for (uint32_t j = 0u; j < 128u; j += 32u) {
                                     const uint4 wv = lfm3_mega_load_u4_slc(&w4[k_off + j + lane]);
@@ -2354,7 +2354,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
                                     }
                                 }
                             }
-                            __syncthreads();
+                            hix2_kir::kir_lds_barrier();
                         }
                         if (valid) {
                             G_PTR(uint16_t) out_p = reinterpret_cast<G_PTR(uint16_t)>(o_base);
@@ -2454,7 +2454,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
                     const uint32_t lv = idx & 255u;
                     s_xb[b * 256u + lv] = reinterpret_cast<G_CPTR(uint4)>(n_base + static_cast<uint64_t>(b) * hidden)[lv];
                 }
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
                 for (uint32_t r0 = cta * 8u; r0 < inter; r0 += total_waves) {
                     const uint32_t r = r0 + wave;
                     if (r < inter) {
@@ -2487,7 +2487,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
                         }
                     }
                 }
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
             } else {
                 for (uint32_t b0 = 0u; b0 < B; b0 += 8u) {
                     const uint32_t bc = (B - b0 > 8u) ? 8u : (B - b0);
@@ -2506,7 +2506,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
                                 const uint32_t lv = idx & 127u;
                                 s_xb[b * 128u + lv] = reinterpret_cast<G_CPTR(uint4)>(n_base + static_cast<uint64_t>(b0 + b) * hidden)[k_off + lv];
                             }
-                            __syncthreads();
+                            hix2_kir::kir_lds_barrier();
                             if (valid) {
                                 for (uint32_t j = 0u; j < 128u; j += 32u) {
                                     const uint4 wv1 = lfm3_mega_load_u4_slc(&w1_row[k_off + j + lane]);
@@ -2520,7 +2520,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
                                     }
                                 }
                             }
-                            __syncthreads();
+                            hix2_kir::kir_lds_barrier();
                         }
                         if (valid) {
 #pragma unroll
@@ -2576,7 +2576,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
             const uint32_t lv = idx & 255u;
             s_xb[b * 256u + lv] = reinterpret_cast<G_CPTR(uint4)>(n_base + static_cast<uint64_t>(b) * hidden)[lv];
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         float bv[4] = {-1.0e30f, -1.0e30f, -1.0e30f, -1.0e30f};
         uint32_t bi[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
         for (uint32_t r0 = cta * 8u; r0 < vocab; r0 += total_waves) {
@@ -2607,7 +2607,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
         for (uint32_t b = 0u; b < 4u; ++b) {
             if (b < B) {
                 if (lane == 0u) { s_amax_v[wave] = bv[b]; s_amax_i[wave] = bi[b]; }
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
                 if (wave == 0u) {
                     float wv = (lane < 8u) ? s_amax_v[lane] : -1.0e30f;
                     uint32_t wi = (lane < 8u) ? s_amax_i[lane] : 0xFFFFFFFFu;
@@ -2619,7 +2619,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
                         reinterpret_cast<G_PTR(uint32_t)>(st->argmax_idx_va)[static_cast<uint64_t>(b) * mega_ctas + cta] = wi;
                     }
                 }
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
             }
         }
     } else {
@@ -2641,7 +2641,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
                         const uint32_t lv = idx & 127u;
                         s_xb[b * 128u + lv] = reinterpret_cast<G_CPTR(uint4)>(n_base + static_cast<uint64_t>(b0 + b) * hidden)[k_off + lv];
                     }
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                     if (valid) {
                         for (uint32_t j = 0u; j < 128u; j += 32u) {
                             const uint4 wv = lfm3_mega_load_u4_slc(&w4[k_off + j + lane]);
@@ -2651,7 +2651,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
                             }
                         }
                     }
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                 }
                 if (valid) {
 #pragma unroll
@@ -2670,7 +2670,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
             for (uint32_t b = 0u; b < 8u; ++b) {
                 if (b < bc) {
                     if (lane == 0u) { s_amax_v[wave] = bv[b]; s_amax_i[wave] = bi[b]; }
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                     if (wave == 0u) {
                         float wv = (lane < 8u) ? s_amax_v[lane] : -1.0e30f;
                         uint32_t wi = (lane < 8u) ? s_amax_i[lane] : 0xFFFFFFFFu;
@@ -2682,7 +2682,7 @@ __device__ __forceinline__ void lfm3_decode_mega_batch_impl(Hix2Lfm3DecodeMegaAr
                             reinterpret_cast<G_PTR(uint32_t)>(st->argmax_idx_va)[static_cast<uint64_t>(b0 + b) * mega_ctas + cta] = wi;
                         }
                     }
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                 }
             }
         }
@@ -2759,12 +2759,12 @@ void hix2_lfm3_spotlight_lse_f16(Hix2Lfm3SpotlightArgs a) {
         *reinterpret_cast<lfm3_u32x4*>(&Qs[lane * 8u]) =
             *reinterpret_cast<G_CPTR(lfm3_u32x4)>(q + (static_cast<uint64_t>(qi) * n_q + h) * hd + lane * 8u);
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     float m_run = -INFINITY;
     float l_run = 0.0f;
     for (uint32_t tile0 = 0u; tile0 < kv_len; tile0 += 32u) {
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         for (uint32_t i = lane; i < 32u * cpr; i += 32u) {
             const uint32_t key = i / cpr;
             const uint32_t ch = i % cpr;
@@ -2776,7 +2776,7 @@ void hix2_lfm3_spotlight_lse_f16(Hix2Lfm3SpotlightArgs a) {
             }
             *reinterpret_cast<lfm3_u32x4*>(&Ks[key * 136u + ch * 8u]) = kv;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         float s = 0.0f;
         for (uint32_t c = 0u; c < cpr; ++c) {
@@ -2832,7 +2832,7 @@ __device__ __forceinline__ float lfm3_hi4_block_max_256(float v, float* s_red) {
     v = fmaxf(v, hix2_kir::shfl_xor_f32<1>(v));
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     if ((tid & 31u) == 0u) s_red[tid >> 5] = v;
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     if (tid < 32u) {
         float w = (tid < 8u) ? s_red[tid] : 0.0f;
         w = fmaxf(w, hix2_kir::shfl_xor_f32<4>(w));
@@ -2840,7 +2840,7 @@ __device__ __forceinline__ float lfm3_hi4_block_max_256(float v, float* s_red) {
         w = fmaxf(w, hix2_kir::shfl_xor_f32<1>(w));
         if (tid == 0u) s_red[0] = w;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     return s_red[0];
 }
 
@@ -3010,7 +3010,7 @@ __device__ __forceinline__ void lfm3_hi4_act_prep_lds(
             }
         }
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 }
 
 template <bool FuseSwiglu>
@@ -3191,7 +3191,7 @@ void hix2_lfm3_decode_mega_b1_hi4v2(Hix2Lfm3DecodeMegaArgs a) {
     __shared__ uint32_t s_gen;                                   // 4 B
 
     if (tid == 0u) s_gen = 0u;
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     auto get_st = [&]() -> G_CPTR(Hix2Lfm3Hi4MegaState) {
         return reinterpret_cast<G_CPTR(Hix2Lfm3Hi4MegaState)>(hix2_uniform_u64<false>(a.state_va));
@@ -3247,7 +3247,7 @@ void hix2_lfm3_decode_mega_b1_hi4v2(Hix2Lfm3DecodeMegaArgs a) {
         if (li == 0u) {
             G_CPTR(uint4) n4 = reinterpret_cast<G_CPTR(uint4)>(st->n_va);
             if (tid < nv4_h) s_x[tid] = n4[tid];
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
 
         if (layers[li].kind == 0u) {
@@ -3270,7 +3270,7 @@ void hix2_lfm3_decode_mega_b1_hi4v2(Hix2Lfm3DecodeMegaArgs a) {
             {
                 G_CPTR(uint4) t4 = reinterpret_cast<G_CPTR(uint4)>(st->t1_va);
                 if (tid < nv4_h) s_x[tid] = t4[tid];
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
             }
             run_proj_sw(&layers[li].out_proj, st->ao_va, 0ull, hidden, hidden, false);
             mega_sync();
@@ -3291,7 +3291,7 @@ void hix2_lfm3_decode_mega_b1_hi4v2(Hix2Lfm3DecodeMegaArgs a) {
 
             #pragma unroll 1
             for (uint32_t pj = 0u; pj < 3u; ++pj) {
-                if (pj > 0u) __syncthreads();
+                if (pj > 0u) hix2_kir::kir_lds_barrier();
                 G_CPTR(Hix2Lfm3Hi4LayerDesc) lp = &layers[li];
                 G_CPTR(Hix2Lfm3Hi4ProjDesc) pp = (pj == 0u) ? &lp->q_proj : ((pj == 1u) ? &lp->k_proj : &lp->v_proj);
                 const uint64_t dst = (pj == 0u) ? st->qb_va : ((pj == 1u) ? st->kb_va : st->vb_va);
@@ -3371,7 +3371,7 @@ void hix2_lfm3_decode_mega_b1_hi4v2(Hix2Lfm3DecodeMegaArgs a) {
             {
                 G_CPTR(uint4) a4 = reinterpret_cast<G_CPTR(uint4)>(st->ao_va);
                 if (tid < nv4_h) s_x[tid] = a4[tid];
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
             }
             run_proj_sw(&layers[li].o_proj, st->t1_va, 0ull, hidden, qd, false);
             mega_sync();
@@ -3390,7 +3390,7 @@ void hix2_lfm3_decode_mega_b1_hi4v2(Hix2Lfm3DecodeMegaArgs a) {
 
         #pragma unroll 1
         for (uint32_t pj = 0u; pj < 2u; ++pj) {
-            if (pj > 0u) __syncthreads();
+            if (pj > 0u) hix2_kir::kir_lds_barrier();
             G_CPTR(Hix2Lfm3Hi4LayerDesc) lp = &layers[li];
             G_CPTR(Hix2Lfm3Hi4ProjDesc) pp = (pj == 0u) ? &lp->w1 : &lp->w3;
             const uint64_t dst = (pj == 0u) ? st->ma_va : st->ms_va;
@@ -3402,7 +3402,7 @@ void hix2_lfm3_decode_mega_b1_hi4v2(Hix2Lfm3DecodeMegaArgs a) {
         {
             G_CPTR(uint4) ms4 = reinterpret_cast<G_CPTR(uint4)>(st->ms_va);
             for (uint32_t i = tid; i < nv4_i; i += 256u) s_x[i] = ms4[i];
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
         run_proj_sw(&layers[li].w2, st->t1_va, 0ull, hidden, inter, false);
         mega_sync();
@@ -3484,7 +3484,7 @@ void hix2_lfm3_decode_mega_b1_hi4v2(Hix2Lfm3DecodeMegaArgs a) {
             s_aq[tid * 2u + 0u] = lo;
             s_aq[tid * 2u + 1u] = hi;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         const uint32_t nv4_i8 = hidden >> 4;
         G_CPTR(uint16_t) w_sc_p = reinterpret_cast<G_CPTR(uint16_t)>(st->lm_head_i8_sc_va);
@@ -3554,7 +3554,7 @@ void hix2_lfm3_decode_mega_b1_hi4v2(Hix2Lfm3DecodeMegaArgs a) {
         s_amax_v[wave] = bv;
         s_amax_i[wave] = bi;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     if (wave == 0u) {
         float wv = (lane < 8u) ? s_amax_v[lane] : -1.0e30f;
         uint32_t wi = (lane < 8u) ? s_amax_i[lane] : 0xFFFFFFFFu;
@@ -3631,7 +3631,7 @@ void hix2_lfm3_spotlight_accum_f16(Hix2Lfm3SpotlightArgs a) {
             }
             *reinterpret_cast<lfm3_u32x4*>(&Ks[lane * 136u + c * 8u]) = kv;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         const uint32_t h0 = weighted ? (kvh * G) : h_single;
         const uint32_t h1 = weighted ? ((kvh + 1u) * G) : (h_single + 1u);
@@ -3645,7 +3645,7 @@ void hix2_lfm3_spotlight_accum_f16(Hix2Lfm3SpotlightArgs a) {
                     *reinterpret_cast<lfm3_u32x4*>(&Qs[lane * 8u]) =
                         *reinterpret_cast<G_CPTR(lfm3_u32x4)>(q + (static_cast<uint64_t>(qi) * n_q + h) * hd + lane * 8u);
                 }
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
 
                 float s = 0.0f;
                 for (uint32_t c = 0u; c < cpr; ++c) {
@@ -3661,7 +3661,7 @@ void hix2_lfm3_spotlight_accum_f16(Hix2Lfm3SpotlightArgs a) {
                     const float p = hw_exp2_f32((s * eff_scale - lse_val) * HIX2_LOG2E);
                     acc += p * w;
                 }
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
             }
         }
     }

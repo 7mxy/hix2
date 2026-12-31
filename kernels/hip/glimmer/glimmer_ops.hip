@@ -402,7 +402,7 @@ __device__ __forceinline__ void glimmer_attn_split_run(const Hix2GlimmerAttnArgs
                 fetch_i8_raw(tile0 + 32u, nxt_meta, nxt_qv0, nxt_qv1);
             }
 
-            if (tile0 > c0) __syncthreads();
+            if (tile0 > c0) hix2_kir::kir_lds_barrier();
             if (!is_v) {
                 uint32_t* k_dst = reinterpret_cast<uint32_t*>(&Ks[key * 136u + grp * 32u]);
                 #pragma unroll
@@ -424,7 +424,7 @@ __device__ __forceinline__ void glimmer_attn_split_run(const Hix2GlimmerAttnArgs
                     Vs_p2[k_pair * 132u + d_base + 2u * w + 1u] = p1;
                 }
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
 
             const uint32_t kp = tile0 + lane;
             const bool valid = HasIntraMask
@@ -505,7 +505,7 @@ __device__ __forceinline__ void glimmer_attn_split_run(const Hix2GlimmerAttnArgs
             if (tile0 + 32u < c1) {
                 fetch_f16_raw(tile0 + 32u, nxt_k, nxt_v);
             }
-            if (tile0 > c0) __syncthreads();
+            if (tile0 > c0) hix2_kir::kir_lds_barrier();
             #pragma unroll
             for (uint32_t u = 0u; u < 2u; ++u) {
                 const uint32_t key = pair + 16u * u;
@@ -525,7 +525,7 @@ __device__ __forceinline__ void glimmer_attn_split_run(const Hix2GlimmerAttnArgs
                 }
                 (void)peer_base;
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
 
             const uint32_t kp = tile0 + lane;
             const bool valid = HasIntraMask
@@ -875,9 +875,9 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
         auto run_prefetched_tiles = [&](auto& k_buf, auto&& fetch_kv, auto&& store_k, auto&& store_vt) __attribute__((always_inline)) {
             if (c0 < c1) fetch_kv(c0, false, k_buf);
             for (uint32_t tile0 = c0; tile0 < c1; tile0 += kGTKeys) {
-                if (tile0 > c0) __syncthreads();
+                if (tile0 > c0) hix2_kir::kir_lds_barrier();
                 store_k(k_buf);
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
 
                 __remove_reference_t(decltype(k_buf)) v_buf{};
                 fetch_kv(tile0, true, v_buf);
@@ -886,9 +886,9 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
                 run_qkt(s_acc);
                 run_softmax(tile0, s_acc);
 
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
                 store_vt(v_buf);
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
 
                 if (tile0 + kGTKeys < c1) fetch_kv(tile0 + kGTKeys, false, k_buf);
                 run_pv();
@@ -1153,7 +1153,7 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
     float m_run = -INFINITY, l_run = 0.0f;
 
     for (uint32_t tile0 = c0; tile0 < c1; tile0 += kGTKeys) {
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         if constexpr (KvInt8) {
             constexpr uint64_t kRecBytes = 144ull;
             const bool is_v = (tid >= 128u);
@@ -1211,7 +1211,7 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
                 }
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         float s[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         #pragma unroll 1
@@ -1252,7 +1252,7 @@ __device__ __forceinline__ void glimmer_attn_tiled_run(const Hix2GlimmerAttnArgs
         m_run = m_new;
         #pragma unroll
         for (int j = 0; j < 32; ++j) acc[j] *= corr;
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         #pragma unroll 1
         for (uint32_t i = 0u; i < kGTKeys / 2u; ++i) {
@@ -1469,7 +1469,7 @@ void hix2_glimmer_rmsnorm_quant_fq4(Hix2GlimmerRmsNormQuantArgs a) {
         s_sum[wave] = w_sq;
         s_max[wave] = w_mx;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     float tot_sq = 0.0f;
     float tot_mx = 0.0f;
@@ -1557,12 +1557,12 @@ void hix2_glimmer_post_add_rmsnorm_quant_fq4(Hix2GlimmerPostAddRmsNormQuantArgs 
 
     const float w_sq2 = hix2_kir::wave_sum_f32(sq2);
     const float w_mx2 = hix2_kir::wave_max_f32(max_uw2);
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     if (lane == 0u) {
         s_sum[wave] = w_sq2;
         s_max[wave] = w_mx2;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     float tot_sq2 = 0.0f;
     float tot_mx2 = 0.0f;
@@ -1629,7 +1629,7 @@ void hix2_glimmer_swiglu_quant_fq4(Hix2GlimmerSwigluQuantArgs a) {
 
     const float w_mx = hix2_kir::wave_max_f32(max_abs);
     if (lane == 0u) s_max[wave] = w_mx;
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     float row_max = 0.0f;
     #pragma unroll
     for (int i = 0; i < 8; ++i) row_max = fmaxf(row_max, s_max[i]);

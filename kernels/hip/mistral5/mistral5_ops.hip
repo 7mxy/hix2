@@ -137,7 +137,7 @@ void hix2_mistral5_wide_read_rmsnorm_f16(Hix2Mistral5WideReadNormArgs args) {
     if (static_cast<uint32_t>(tid) < S && static_cast<uint32_t>(tid) < 8u) {
         s_w[tid] = m5_sigmoid_f32(rlog[tid]);
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     const uint32_t H = args.hidden_size;
     G_CPTR(uint16_t) st_row = reinterpret_cast<G_CPTR(uint16_t)>(args.streams_va) +
@@ -344,7 +344,7 @@ void hix2_mistral5_clamped_relu2_fwht_i8(Hix2FwhtQuantI8Args args) {
 
     am = hix2_kir::wave_max_f32(am);
     if (lane == 0u) s_am[wave] = am;
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     float tok_am = s_am[0];
     #pragma unroll
@@ -558,7 +558,7 @@ __device__ __forceinline__ void m5_gdp_step_impl(const ArgsT& args) {
     for (uint32_t dv = 0u; dv < 64u; ++dv) {
         s_S[dv * 128u + static_cast<uint32_t>(tid)] = st_src[static_cast<uint64_t>(dv) * 128u + tid];
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     G_CPTR(uint16_t) q_p = reinterpret_cast<G_CPTR(uint16_t)>(args.q_va);
     G_CPTR(uint16_t) k_p = reinterpret_cast<G_CPTR(uint16_t)>(args.k_va);
@@ -584,7 +584,7 @@ __device__ __forceinline__ void m5_gdp_step_impl(const ArgsT& args) {
             const float k_sq = hix2_kir::block_sum_f32<128>(kf * kf, tid, s_red);
             const float kn = kf * rsqrtf(k_sq + args.l2_eps);
             s_vec[tid] = kn;
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
 
             const float beta = m5_sigmoid_f32(hix2_h_bits2f(b_p[(static_cast<uint64_t>(t) * args.num_heads + hv) * 3u + hh]));
             const float decay = (hh == 0u) ? decay_t : 1.0f;
@@ -600,7 +600,7 @@ __device__ __forceinline__ void m5_gdp_step_impl(const ArgsT& args) {
                 dsum = hix2_kir::wave_sum_f32(dsum);
                 if (lane == 0) s_dot[dv] = dsum;
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
 
             const float kv_scale_kn = s_vec[tid] * beta;
             const uint64_t v_base = ((static_cast<uint64_t>(t) * args.num_heads + hv) * 3u + hh) * 64u;
@@ -610,14 +610,14 @@ __device__ __forceinline__ void m5_gdp_step_impl(const ArgsT& args) {
                 const float delta = vf - decay * s_dot[dv];
                 s_S[dv * 128u + static_cast<uint32_t>(tid)] = decay * s_S[dv * 128u + static_cast<uint32_t>(tid)] + kv_scale_kn * delta;
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
 
         // Readout y = S @ qn, then per-head RMSNorm + SiLU(z) gate
         const float qf = hix2_h_bits2f(q_p[(static_cast<uint64_t>(t) * args.num_heads + hv) * 128u + tid]);
         const float q_sq = hix2_kir::block_sum_f32<128>(qf * qf, tid, s_red);
         s_vec[tid] = qf * rsqrtf(q_sq + args.l2_eps) * args.q_scale;
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
 #pragma unroll 2
         for (int r0 = 0; r0 < 64; r0 += 4) {
@@ -629,7 +629,7 @@ __device__ __forceinline__ void m5_gdp_step_impl(const ArgsT& args) {
             ysum = hix2_kir::wave_sum_f32(ysum);
             if (lane == 0) s_dot[dv] = ysum;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         const float yg = (tid < 64) ? (s_dot[tid] * m5_silu_f32(hix2_h_bits2f(z_p[(static_cast<uint64_t>(t) * args.num_heads + hv) * 64u + tid]))) : 0.0f;
         const float y_sq = hix2_kir::block_sum_f32<128>(yg * yg, tid, s_red);
@@ -638,7 +638,7 @@ __device__ __forceinline__ void m5_gdp_step_impl(const ArgsT& args) {
             const uint64_t o_idx = (static_cast<uint64_t>(t) * args.num_heads + hv) * 64u + tid;
             out_p[o_idx] = hix2_f2h_bits((yg * inv_rms) * nw_val);
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         if constexpr (BANKED) {
             const uint32_t dst_bank = (args.base_bank + t) % args.num_banks;
@@ -648,7 +648,7 @@ __device__ __forceinline__ void m5_gdp_step_impl(const ArgsT& args) {
             for (uint32_t dv = 0u; dv < 64u; ++dv) {
                 st_dst[static_cast<uint64_t>(dv) * 128u + tid] = s_S[dv * 128u + static_cast<uint32_t>(tid)];
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
     }
 
@@ -758,7 +758,7 @@ void hix2_mistral5_gdp_prefill_prep_f32(Hix2Mistral5GdpPrepArgs args) {
         s_meta[2] = m5_sigmoid_f32(hix2_h_bits2f(bp[1]));
         s_meta[3] = m5_sigmoid_f32(hix2_h_bits2f(bp[2]));
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     if (wave < 3u) {
         const f32x4 vq = *reinterpret_cast<const f32x4*>(&s_vec[0][d0]);
@@ -794,7 +794,7 @@ void hix2_mistral5_gdp_prefill_prep_f32(Hix2Mistral5GdpPrepArgs args) {
             }
         }
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     if (tid < 10u) {
         G_PTR(float) m_out = reinterpret_cast<G_PTR(float)>(args.meta_out_va) +
@@ -1213,7 +1213,7 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
         if (tid < H) {
             sW[0][tid] = hix2_h_bits2f(w_proj[w_base + tid]) * args.scale;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         G_PTR(float) out_row = sc_out + static_cast<uint64_t>(t0) * args.scores_stride;
         #pragma unroll 1
         for (uint32_t ki = 0u; ki < 8u; ++ki) {
@@ -1316,7 +1316,7 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
             sBlk[tid] = 0u;
         }
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     if (!INT8_KV) {
         // Load 64 keys x 128 fp16s (1024 uint4s) into sK[kb][word] (b128 stores)
@@ -1391,7 +1391,7 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
             }
             *reinterpret_cast<uint4*>(&sQ[mi][c * 4u]) = qv;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         float dot0[4];
         float dot1[4];
@@ -1432,7 +1432,7 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
                 if (dot1[r] > 0.0f) total1[r] += dot1[r] * sW[m_base + r][h];
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
     }
 
     #pragma unroll
@@ -1509,7 +1509,7 @@ void hix2_mistral5_dsa_idx_topk_select(Hix2Mistral5DsaIdxTopkArgs args) {
     G_CPTR(uint4) sc_v4 = reinterpret_cast<G_CPTR(uint4)>(sc_row + lead);
 
     for (uint32_t b = tid; b < 4096u; b += 256u) s_u.hist_p1[b >> 11][b & 2047u] = 0u;
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     // Pass 1: 11-bit MSB histogram (bits [31..21]) with vectorized uint4 loads
     if (tid < lead) {
@@ -1540,7 +1540,7 @@ void hix2_mistral5_dsa_idx_topk_select(Hix2Mistral5DsaIdxTopkArgs args) {
         const uint32_t ord = m5_float_to_ord(sc_row[tail0 + tid]);
         atomicAdd(&s_u.hist_p1[w_half][ord >> 21], 1u);
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     // Parallel block scan over 2048 MSB buckets descending
     uint32_t grp_sum = 0u;
@@ -1558,7 +1558,7 @@ void hix2_mistral5_dsa_idx_topk_select(Hix2Mistral5DsaIdxTopkArgs args) {
         if (lane >= static_cast<uint32_t>(off)) w_inc += up;
     }
     if (lane == 31u) s_wave_sum[tid >> 5] = w_inc;
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     uint32_t w_base = 0u;
     const uint32_t my_wave = tid >> 5;
     for (uint32_t w = 0u; w < my_wave; ++w) w_base += s_wave_sum[w];
@@ -1583,7 +1583,7 @@ void hix2_mistral5_dsa_idx_topk_select(Hix2Mistral5DsaIdxTopkArgs args) {
         s_out_gt = 0u;
         s_cand_n = 0u;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     const uint32_t bkt0 = s_bkt0;
     const uint32_t gt0_tot = s_gt0_tot;
@@ -1618,7 +1618,7 @@ void hix2_mistral5_dsa_idx_topk_select(Hix2Mistral5DsaIdxTopkArgs args) {
         if (tail0 + tid < n_valid) {
             emit_p2(tail0 + tid, m5_float_to_ord(sc_row[tail0 + tid]));
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         const uint32_t need_rem = args.topk - gt0_tot;
         const uint32_t nc = (s_cand_n < kCandCap) ? s_cand_n : kCandCap;
@@ -1635,13 +1635,13 @@ void hix2_mistral5_dsa_idx_topk_select(Hix2Mistral5DsaIdxTopkArgs args) {
             s_mask = 0xFFE00000u;
             s_need = need_rem;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         // 3 passes x 7 bits in LDS over <= 2048 candidates (bits 20..14, 13..7, 6..0)
         for (int pass = 0; pass < 3; ++pass) {
             const uint32_t shift = static_cast<uint32_t>(14 - pass * 7);
             if (tid < 128u) s_hist_small[tid] = 0u;
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
 
             const uint32_t pfx = s_prefix;
             const uint32_t msk = s_mask;
@@ -1651,7 +1651,7 @@ void hix2_mistral5_dsa_idx_topk_select(Hix2Mistral5DsaIdxTopkArgs args) {
                     atomicAdd(&s_hist_small[(ord >> shift) & 0x7Fu], 1u);
                 }
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
 
             if (tid == 0u) {
                 uint32_t need = s_need;
@@ -1669,7 +1669,7 @@ void hix2_mistral5_dsa_idx_topk_select(Hix2Mistral5DsaIdxTopkArgs args) {
                 s_prefix = pfx | (picked << shift);
                 s_mask = msk | (0x7Fu << shift);
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
 
         const uint32_t thresh = s_prefix;
@@ -1679,7 +1679,7 @@ void hix2_mistral5_dsa_idx_topk_select(Hix2Mistral5DsaIdxTopkArgs args) {
                 if (slot < args.topk) out_ids[slot] = static_cast<int32_t>(s_u.c.cand_idx[i]);
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         if (s_out_gt < args.topk) {
             for (uint32_t i = tid; i < nc; i += 256u) {
                 if (s_u.c.cand_ord[i] == thresh) {
@@ -1697,12 +1697,12 @@ void hix2_mistral5_dsa_idx_topk_select(Hix2Mistral5DsaIdxTopkArgs args) {
         s_mask = 0xFFE00000u;
         s_need = args.topk - gt0_tot;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     for (int pass = 0; pass < 3; ++pass) {
         const uint32_t shift = static_cast<uint32_t>(14 - pass * 7);
         if (tid < 128u) s_hist_small[tid] = 0u;
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         const uint32_t pfx = s_prefix;
         const uint32_t msk = s_mask;
@@ -1718,7 +1718,7 @@ void hix2_mistral5_dsa_idx_topk_select(Hix2Mistral5DsaIdxTopkArgs args) {
             hist_fb(m5_float_to_ord(__uint_as_float(v.w)));
         }
         if (tail0 + tid < n_valid) hist_fb(m5_float_to_ord(sc_row[tail0 + tid]));
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         if (tid == 0u) {
             uint32_t need = s_need;
@@ -1736,7 +1736,7 @@ void hix2_mistral5_dsa_idx_topk_select(Hix2Mistral5DsaIdxTopkArgs args) {
             s_prefix = pfx | (picked << shift);
             s_mask = msk | (0x7Fu << shift);
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
     }
 
     const uint32_t thresh = s_prefix;
@@ -1756,7 +1756,7 @@ void hix2_mistral5_dsa_idx_topk_select(Hix2Mistral5DsaIdxTopkArgs args) {
         emit_gt(base_i + 3u, m5_float_to_ord(__uint_as_float(v.w)));
     }
     if (tail0 + tid < n_valid) emit_gt(tail0 + tid, m5_float_to_ord(sc_row[tail0 + tid]));
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     if (s_out_gt < args.topk) {
         auto emit_eq = [&](uint32_t idx, uint32_t ord) __attribute__((always_inline)) {
@@ -2046,7 +2046,7 @@ __device__ __forceinline__ void m5_dsa_mqa_prefill_impl(Hix2Mistral5DsaMqaPrefil
             *reinterpret_cast<uint4*>(&sV[wave][lane * 4u]) = v_r0;
             *reinterpret_cast<uint4*>(&sV[wave + 4u][lane * 4u]) = v_r1;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         if (h_act) {
             auto step4 = [&](uint32_t base_r) __attribute__((always_inline)) {
@@ -2101,7 +2101,7 @@ __device__ __forceinline__ void m5_dsa_mqa_prefill_impl(Hix2Mistral5DsaMqaPrefil
             step4(0u);
             step4(4u);
         }
-        if (k0 + 8u < eff_len) __syncthreads();
+        if (k0 + 8u < eff_len) hix2_kir::kir_lds_barrier();
     }
 
     if (h_act) {
@@ -2160,7 +2160,7 @@ void hix2_mistral5_dsa_kv_resolve_meta(Hix2Mistral5DsaKvResolveArgs args) {
         sm.s_placed = 0;
         sm.s_overflow = 0;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     const int epoch = sm.s_epoch;
     int lookups = 0;
@@ -2199,7 +2199,7 @@ void hix2_mistral5_dsa_kv_resolve_meta(Hix2Mistral5DsaKvResolveArgs args) {
             }
         }
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     hix2_kv_clock_finish_claims<kThreads, kClaimCap, false>(
         res, slot_block, slot_state, ctl, miss_block, miss_slot,
@@ -2264,7 +2264,7 @@ void hix2_mistral5_sigmoid_topk_route(Hix2Mistral5RouterArgs args) {
             s_wval[wave] = best_v;
             s_wid[wave] = best_id;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         if (tid == 0u) {
             float gv = s_wval[0];
@@ -2276,7 +2276,7 @@ void hix2_mistral5_sigmoid_topk_route(Hix2Mistral5RouterArgs args) {
             }
             s_wid[0] = gid;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         const uint32_t win = s_wid[0];
         if (e0 == win) {
@@ -2289,7 +2289,7 @@ void hix2_mistral5_sigmoid_topk_route(Hix2Mistral5RouterArgs args) {
             id_out[ki] = win;
             sel1 = -1.0e30f;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         if (tid == 0u) sum_sel += s_raw[ki];
     }
 
@@ -2320,14 +2320,14 @@ void hix2_mistral5_mxfp_moe_sort_1cta(Hix2Mistral5MoeSortArgs args) {
         s_counts[i] = 0u;
         s_offsets[i] = 0u;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     G_CPTR(uint32_t) rids = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va);
     for (uint32_t p = tid; p < pairs; p += 256u) {
         const uint32_t eid = rids[p];
         if (eid < E) atomicAdd(&s_counts[eid], 1u);
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     if (tid == 0u) {
         uint32_t blk_cur = 0u;
@@ -2339,7 +2339,7 @@ void hix2_mistral5_mxfp_moe_sort_1cta(Hix2Mistral5MoeSortArgs args) {
         s_total_blocks = blk_cur;
         *reinterpret_cast<G_PTR(int32_t)>(args.num_tokens_post_padded_va) = static_cast<int32_t>(blk_cur * bm);
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     const uint32_t tot_blks = s_total_blocks;
     G_PTR(int32_t) sorted_ids = reinterpret_cast<G_PTR(int32_t)>(args.sorted_ids_va);
@@ -2360,7 +2360,7 @@ void hix2_mistral5_mxfp_moe_sort_1cta(Hix2Mistral5MoeSortArgs args) {
             }
         }
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     for (uint32_t p = tid; p < pairs; p += 256u) {
         const uint32_t eid = rids[p];
@@ -2477,7 +2477,7 @@ void hix2_mistral5_wide_read_rmsnorm_fwht_i8(Hix2Mistral5WideReadNormFwhtArgs ar
     if (static_cast<uint32_t>(tid) < S && static_cast<uint32_t>(tid) < 8u) {
         s_w[tid] = m5_sigmoid_f32(rlog[tid]);
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     G_CPTR(uint16_t) st_row = reinterpret_cast<G_CPTR(uint16_t)>(args.streams_va) +
                               static_cast<uint64_t>(t) * S * H;
@@ -2547,7 +2547,7 @@ void hix2_mistral5_wide_read_rmsnorm_fwht_i8(Hix2Mistral5WideReadNormFwhtArgs ar
 
     am = hix2_kir::wave_max_f32(am);
     if (lane == 0u) s_am[wave] = am;
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     float tok_am = s_am[0];
     #pragma unroll
@@ -2587,7 +2587,7 @@ void hix2_mistral5_wide_write_v4_f16(Hix2Mistral5WideWriteArgs args) {
         s_rfac[tid] = 1.0f - args.max_forget * m5_sigmoid_f32(-rl);
         s_wfac[tid] = 2.0f * m5_sigmoid_f32(wl);
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     const uint64_t y_idx = static_cast<uint64_t>(t) * H + d8;
     const uint4 yv0 = *reinterpret_cast<G_CPTR(uint4)>(reinterpret_cast<G_CPTR(uint16_t)>(args.y0_va) + y_idx);

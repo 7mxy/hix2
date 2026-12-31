@@ -73,9 +73,9 @@ __device__ __forceinline__ float fq4_block_max_256_f32(float v, float* lds_red) 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t lane = tid & 31u;
     const uint32_t wave = tid >> 5;
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     if (lane == 0u) lds_red[wave] = v;
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     float mx = 0.0f;
     #pragma unroll
     for (int w = 0; w < 8; ++w) {
@@ -246,7 +246,7 @@ __device__ __forceinline__ void fq4_gemv_a8_run(const Hix2Fq4GemvA8Args& args) {
                 s_red[row_slot][sk_idx][m] = (m < m_cnt) ? acc[m] : 0.0f;
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         if (sk_idx == 0u && lane < m_cnt) {
             const uint32_t m = lane;
             const float tot =
@@ -388,7 +388,7 @@ __device__ __forceinline__ void fq4_gemv_a8_k32_core_m(
             s_red[m][wave_u][lane] = f_acc[m];
         }
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     if (wave_u == 0u) {
         #pragma unroll
         for (uint32_t m = 0u; m < MaxM; ++m) {
@@ -541,7 +541,7 @@ __device__ __forceinline__ void fq4_gemm_a8_wmma_run(const Hix2Fq4GemmA8Args& ar
     if (tid < 64u) {
         x_sc_lds[tid] = (tid < count) ? reinterpret_cast<G_CPTR(float)>(args.x_sc_va)[m0 + tid] : 0.0f;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     const uint32_t n_groups = args.k_cols >> 8;
     const uint32_t k_words = args.k_cols >> 2;
@@ -590,7 +590,7 @@ __device__ __forceinline__ void fq4_gemm_a8_wmma_run(const Hix2Fq4GemmA8Args& ar
                     x_lds[tm][kw] = 0u;
                 }
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
 
             #pragma unroll 1
             for (uint32_t kt_loc = 0u; kt_loc < 4u; ++kt_loc) {
@@ -613,7 +613,7 @@ __device__ __forceinline__ void fq4_gemm_a8_wmma_run(const Hix2Fq4GemmA8Args& ar
                 c_lo = hix2_wmma_i32_s8(a, b_lo, c_lo);
                 c_hi = hix2_wmma_i32_s8(a, b_hi, c_hi);
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
 
         const float ws_lo = (col_lo < args.n_rows) ? hix2_h_bits2f(w_sc_base[static_cast<uint64_t>(col_lo) * n_groups + g]) : 0.0f;
@@ -628,7 +628,7 @@ __device__ __forceinline__ void fq4_gemm_a8_wmma_run(const Hix2Fq4GemmA8Args& ar
             f_lo[i] += ws_lo * (xm * static_cast<float>(c_lo[i]) + wo_lo * xg);
             f_hi[i] += ws_hi * (xm * static_cast<float>(c_hi[i]) + wo_hi * xg);
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
     }
 
     const bool store_lo = (col_lo < args.n_rows);
@@ -705,7 +705,7 @@ __device__ __forceinline__ void fq4_gemm_a8_wmma_k32_core(
     if (tid < 64u) {
         x_gsum_lds[0][tid] = (tid < count) ? x_gsum_ptr[static_cast<uint64_t>(m0 + tid) * n_groups] : 0.0f;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     float facc[2][2][8];
     hix2_i32x8 c[2][2];
@@ -813,7 +813,7 @@ __device__ __forceinline__ void fq4_gemm_a8_wmma_k32_core(
             if (sub == 3u && tid < 64u) {
                 x_gsum_lds[(g + 1u) & 1u][tid] = next_gsum;
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
     }
 
@@ -931,7 +931,7 @@ __device__ __forceinline__ void fq4_gemm_a8_wmma_128x128_k32_run(const Hix2Fq4Ge
     if (tid < 128u) {
         x_gsum_lds[0][tid] = (tid < count) ? x_gsum_ptr[static_cast<uint64_t>(m0 + tid) * n_groups] : 0.0f;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     float facc[4][2][8];
     hix2_i32x8 c[4][2];
@@ -1035,7 +1035,7 @@ __device__ __forceinline__ void fq4_gemm_a8_wmma_128x128_k32_run(const Hix2Fq4Ge
             if (sub == 3u && tid < 128u) {
                 x_gsum_lds[(g + 1u) & 1u][tid] = next_gsum;
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
     }
 
@@ -1091,7 +1091,7 @@ __device__ __forceinline__ void fq4_gemm_a8_wmma_m16_k32_core(
     if (tid < 16u) {
         x_sc_lds[tid] = (tid < m_lim) ? x_sc[tid] : 0.0f;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     float f_lo[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float f_hi[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -1163,7 +1163,7 @@ __device__ __forceinline__ void fq4_gemm_a8_wmma_m16_k32_core(
                     s_red[m_sub][wave][n_hi_32] = f_hi[i];
                 }
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             const uint32_t m_out = m_base + wave;
             if (m_out < m_lim) {
                 const float tot =
@@ -1171,7 +1171,7 @@ __device__ __forceinline__ void fq4_gemm_a8_wmma_m16_k32_core(
                      s_red[wave][4][lane] + s_red[wave][5][lane] + s_red[wave][6][lane] + s_red[wave][7][lane]) * out_mult;
                 fq4_store_elem(out_va, static_cast<uint64_t>(m_out) * row_stride + row_col, out_f32, tot);
             }
-            if (half == 0u && m_lim > 8u) __syncthreads();
+            if (half == 0u && m_lim > 8u) hix2_kir::kir_lds_barrier();
         }
     }
 }
@@ -1197,6 +1197,14 @@ __device__ __forceinline__ void fq4_gemm_a8_wmma_m16_k32_core(
 //    UseWmma=true uses RDNA3 v_wmma_i32_16x16x16_iu8 (#if HIX2_RDNA3)
 //    UseWmma=false uses Wave32 v_dot4_i32_i8 (gfx1030 + gfx1100 WMMA-OFF)
 // ---------------------------------------------------------------------------
+__device__ __forceinline__ void fq4_nowmma_lds_barrier() {
+    if constexpr (kTargetArch.l3_infinity_cache_mb == 0) {
+        __syncthreads(); // RDNA1 LLVM SIInsertWaitcnts needs workgroup acquire to avoid K-loop vscnt inflation (24->82, +16.9%).
+    } else {
+        hix2_kir::kir_lds_barrier();
+    }
+}
+
 template <bool UseSlc>
 __device__ __forceinline__ void fq4_gemm_a8_nowmma_run(const Hix2Fq4GemmA8Args& args) {
     const uint32_t m0 = static_cast<uint32_t>(blockIdx.x) * 64u;
@@ -1217,7 +1225,7 @@ __device__ __forceinline__ void fq4_gemm_a8_nowmma_run(const Hix2Fq4GemmA8Args& 
     if (tid < 64u) {
         x_sc_lds[tid] = (tid < count) ? reinterpret_cast<G_CPTR(float)>(args.x_sc_va)[m0 + tid] : 0.0f;
     }
-    __syncthreads();
+    fq4_nowmma_lds_barrier();
 
     const uint32_t n_groups = args.k_cols >> 8;
     const uint32_t k_words = args.k_cols >> 2;
@@ -1264,7 +1272,7 @@ __device__ __forceinline__ void fq4_gemm_a8_nowmma_run(const Hix2Fq4GemmA8Args& 
                     x_lds[tm][kw] = 0u;
                 }
             }
-            __syncthreads();
+            fq4_nowmma_lds_barrier();
 
             #pragma unroll 1
             for (uint32_t kt_loc = 0u; kt_loc < 4u; ++kt_loc) {
@@ -1287,7 +1295,7 @@ __device__ __forceinline__ void fq4_gemm_a8_nowmma_run(const Hix2Fq4GemmA8Args& 
                     __builtin_amdgcn_sched_barrier(0);
                 }
             }
-            __syncthreads();
+            fq4_nowmma_lds_barrier();
         }
 
         if (w_row_valid) {
@@ -1301,7 +1309,7 @@ __device__ __forceinline__ void fq4_gemm_a8_nowmma_run(const Hix2Fq4GemmA8Args& 
                 f_acc[tm] += ws * (xm * static_cast<float>(acc[tm]) + wo * xg);
             }
         }
-        __syncthreads();
+        fq4_nowmma_lds_barrier();
     }
 
     if (w_row_valid) {
@@ -1397,7 +1405,7 @@ __device__ __forceinline__ void fq4_gemm_a8_nowmma_k32_core(
     if (tid < 64u) {
         x_gsum_lds[0][tid] = (tid < count) ? x_gsum_ptr[static_cast<uint64_t>(m0 + tid) * n_groups] : 0.0f;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     float f_acc[16] = {
         0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
@@ -1471,7 +1479,7 @@ __device__ __forceinline__ void fq4_gemm_a8_nowmma_k32_core(
             if (sub == 3u && tid < 64u) {
                 x_gsum_lds[(g + 1u) & 1u][tid] = next_gsum;
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
     }
 
@@ -1581,7 +1589,7 @@ __device__ __forceinline__ void fq4_gemm_a8_nowmma_m16_k32_core(
     if (tid < 16u) {
         x_sc_lds[tid] = (tid < m_lim) ? x_sc[tid] : 0.0f;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     float f_acc[16] = {
         0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
@@ -1642,7 +1650,7 @@ __device__ __forceinline__ void fq4_gemm_a8_nowmma_m16_k32_core(
                     s_red[m_sub][wave][lane] = f_acc[m];
                 }
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             const uint32_t m_out = m_base + wave;
             if (m_out < m_lim) {
                 const float tot =
@@ -1650,7 +1658,7 @@ __device__ __forceinline__ void fq4_gemm_a8_nowmma_m16_k32_core(
                      s_red[wave][4][lane] + s_red[wave][5][lane] + s_red[wave][6][lane] + s_red[wave][7][lane]) * out_mult;
                 fq4_store_elem(out_va, static_cast<uint64_t>(m_out) * row_stride + row_col, out_f32, tot);
             }
-            if (half == 0u && m_lim > 8u) __syncthreads();
+            if (half == 0u && m_lim > 8u) hix2_kir::kir_lds_barrier();
         }
     }
 }

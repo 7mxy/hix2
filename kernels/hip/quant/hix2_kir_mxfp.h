@@ -526,7 +526,7 @@ __device__ __forceinline__ void kir_mxfp4_gemv_cta_sk4_f16_impl(Hix2Mxfp4GemmArg
         const float ws = hix2_wave_sum_f32(acc[m]);
         if (lane == 0u) s_red[row_local][sk_part][m] = ws;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     if (sk_part == 0u && lane < M_TILE && n < args.n_rows && (m_base + lane) < args.m_tokens) {
         const float total = s_red[row_local][0][lane] + s_red[row_local][1][lane] +
@@ -1364,14 +1364,14 @@ __device__ __forceinline__ void kir_mxfp4_gemm_impl(Hix2Mxfp4GemmArgs args) {
                 s_bsc[tid] = 0.0f;
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         if constexpr (W4A8) {
             tile.compute_i8<BK, LDS_PAD>(s_a8, s_b8, s_asc, s_bsc);
         } else {
             tile.compute_f16<BK, LDS_PAD>(s_a16, s_b16, s_bsc);
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
     }
 
     tile.store_dense(args, m0, n0, M, N);
@@ -1544,7 +1544,7 @@ __device__ __forceinline__ void kir_mxfp4_moe_gemm_impl(Hix2Mxfp4MoeArgs args) {
         s_tok_ids[tid] = id;
         s_tok_rows[tid] = id / static_cast<int32_t>(args.top_k);
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     MxfpTile32x64<> tile;
     tile.init(tid, wave, lane);
@@ -1588,10 +1588,10 @@ __device__ __forceinline__ void kir_mxfp4_moe_gemm_impl(Hix2Mxfp4MoeArgs args) {
                 s_bsc[tid] = 0.0f;
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         tile.compute_f16<BK, LDS_PAD>(s_a16, s_b16, s_bsc);
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
     }
 
     G_CPTR(float) topk_w = reinterpret_cast<G_CPTR(float)>(args.topk_weights_va);
@@ -1907,10 +1907,10 @@ __device__ __forceinline__ void kir_mxfp8_gemm_impl(Hix2Mxfp8GemmArgs args) {
                 s_bsc[1][tid] = 0.0f;
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         tile.compute_f16_opt_split<BK, LDS_PAD, W8A8>(s_a16, s_b16, s_bsc, s_asc, split_half);
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
     }
 
     tile.store_dense(args, m0, n0, M, N);
@@ -2091,7 +2091,7 @@ __device__ __forceinline__ void kir_mxfp8_moe_gemm_impl(Hix2Mxfp8MoeArgs args) {
         s_tok_ids[tid] = id;
         s_tok_rows[tid] = id / static_cast<int32_t>(args.top_k);
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     MxfpTile32x64<> tile;
     tile.init(tid, wave, lane);
@@ -2148,10 +2148,10 @@ __device__ __forceinline__ void kir_mxfp8_moe_gemm_impl(Hix2Mxfp8MoeArgs args) {
                 s_bsc[1][tid] = 0.0f;
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         tile.compute_f16_opt_split<BK, LDS_PAD, false>(s_a16, s_b16, s_bsc, s_bsc, split_half);
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
     }
 
     G_CPTR(float) topk_w = reinterpret_cast<G_CPTR(float)>(args.topk_weights_va);
@@ -2218,7 +2218,7 @@ __device__ __forceinline__ void kir_mxfp_bn128_core_impl(
             s_tok_ids[tid] = id;
             s_tok_rows[tid] = id / static_cast<int32_t>(top_k);
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
     }
 
     MxfpTileBn128<BM> tile;
@@ -2320,10 +2320,10 @@ __device__ __forceinline__ void kir_mxfp_bn128_core_impl(
             }
             if (half_k == 0u || split_half) s_bsc[half_k][n_loc] = 0.0f;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         tile.compute_f16(s_a, s_b, s_bsc, split_half);
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
     }
 
     G_CPTR(float) topk_w = reinterpret_cast<G_CPTR(float)>(topk_weights_va);
@@ -2653,7 +2653,7 @@ __device__ __forceinline__ void kir_mxfp8_w8a8_sdot4_gemm_64x128_impl(Hix2Mxfp8G
             load_raw_tile(0u, bw0, sb0, aw0, sa0);
             store_tile(0u, bw0, sb0, aw0, sa0);
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         for (uint32_t g32 = 0u; g32 < groups32; ++g32) {
             const uint32_t cur = g32 & 1u;
@@ -2692,7 +2692,7 @@ __device__ __forceinline__ void kir_mxfp8_w8a8_sdot4_gemm_64x128_impl(Hix2Mxfp8G
                         acc[3][4], acc[3][5], acc[3][6], acc[3][7]);
             }
             if (has_nxt) {
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
             }
         }
     }

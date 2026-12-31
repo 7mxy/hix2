@@ -8,6 +8,16 @@
 #include "hix2_kir_ds41_indexer_narrow.h"
 
 namespace {
+
+// Workgroup LDS-only barrier without global/L0 cache invalidation (__syncthreads emits
+// buffer_gl0_inv + s_waitcnt_vscnt on RDNA1/2, flushing CU L0 cache on every pure-LDS tile).
+__device__ __forceinline__ void ds41_mla_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
 constexpr uint32_t kDs41WaveSize = static_cast<uint32_t>(hix2_kir::kTargetArch.wave_size);
 constexpr uint32_t kDs41Block256 = 256u;
 constexpr uint32_t kDs41Waves256 = kDs41Block256 / kDs41WaveSize;
@@ -310,7 +320,7 @@ void hix2_ds41_indexer_score_b8(Hix2Ds41IndexerScoreArgs a) {
             s_q[h][l] = *reinterpret_cast<G_CPTR(uint2)>(q_tok + static_cast<uint64_t>(h) * a.head_dim + l * 4u);
         }
     }
-    __syncthreads();
+    ds41_mla_lds_barrier();
 
     if (row >= a.max_kv_stride) return;
     const uint32_t causal_len = (a.ratio > 0u) ? ((a.start_pos + m + 1u) / a.ratio) : a.kv_len;
@@ -360,7 +370,7 @@ void hix2_ds41_indexer_score_bm32(Hix2Ds41IndexerScoreArgs a) {
 
     __shared__ uint32_t s_any;
     if (tid == 0u) s_any = 0u;
-    __syncthreads();
+    ds41_mla_lds_barrier();
 
     bool valid = false;
     if (row < a.max_kv_stride && lane < m_count) {
@@ -378,7 +388,7 @@ void hix2_ds41_indexer_score_bm32(Hix2Ds41IndexerScoreArgs a) {
     if (lane == 0u && wave_m_mask != 0u) {
         atomicOr(&s_any, 1u);
     }
-    __syncthreads();
+    ds41_mla_lds_barrier();
     if (s_any == 0u) return;
 
     const uint32_t c0 = lane * 4u;
@@ -411,7 +421,7 @@ void hix2_ds41_indexer_score_bm32(Hix2Ds41IndexerScoreArgs a) {
                 static_cast<uint64_t>(m0 + lane) * a.n_heads + (h0 + wave);
             s_w[wave][lane] = hix2_h_bits2f(*w_ptr) * a.weight_scale;
         }
-        __syncthreads();
+        ds41_mla_lds_barrier();
 
         if (wave_m_mask != 0u) {
             for (uint32_t h_in = 0u; h_in < hc; ++h_in) {
@@ -453,7 +463,7 @@ void hix2_ds41_indexer_score_bm32(Hix2Ds41IndexerScoreArgs a) {
                 }
             }
         }
-        __syncthreads();
+        ds41_mla_lds_barrier();
     }
 
     if (row < a.max_kv_stride && lane < m_count && ((wave_m_mask >> lane) & 1u) != 0u) {
@@ -546,7 +556,7 @@ __device__ __forceinline__ void ds41_pick_radix_bucket_desc(
     }
     const uint32_t wsum = ds41_wave_sum_u32(my_sum);
     if (lane == 0u) s_cnt[wave] = wsum;
-    __syncthreads();
+    ds41_mla_lds_barrier();
     if (tid == 0u) {
         uint32_t tot = 0u;
         #pragma unroll
@@ -568,7 +578,7 @@ __device__ __forceinline__ void ds41_pick_radix_bucket_desc(
             }
         }
     }
-    __syncthreads();
+    ds41_mla_lds_barrier();
     if (s_early == 0u && wave == s_wh) {
         const uint32_t rev_sum = static_cast<uint32_t>(__shfl(static_cast<int>(my_sum), static_cast<int>(31u - lane), HIX2_WAVE_SIZE));
         const uint32_t rev_inc = ds41_wave_inc_scan_u32(rev_sum, lane);
@@ -588,7 +598,7 @@ __device__ __forceinline__ void ds41_pick_radix_bucket_desc(
             }
         }
     }
-    __syncthreads();
+    ds41_mla_lds_barrier();
 }
 
 template <uint32_t PER>
@@ -612,7 +622,7 @@ __device__ __forceinline__ void ds41_pick_bucket_asc(
     }
     const uint32_t wsum = ds41_wave_sum_u32(my_sum);
     if (lane == 0u) s_cnt[wave] = wsum;
-    __syncthreads();
+    ds41_mla_lds_barrier();
     if (tid == 0u) {
         s_win = NB;
         s_wh = 8u;
@@ -628,7 +638,7 @@ __device__ __forceinline__ void ds41_pick_bucket_asc(
             acc += c;
         }
     }
-    __syncthreads();
+    ds41_mla_lds_barrier();
     if (wave == s_wh) {
         const uint32_t inc = ds41_wave_inc_scan_u32(my_sum, lane);
         const uint32_t prev = inc - my_sum;
@@ -645,7 +655,7 @@ __device__ __forceinline__ void ds41_pick_bucket_asc(
             }
         }
     }
-    __syncthreads();
+    ds41_mla_lds_barrier();
 }
 
 __device__ __forceinline__ uint32_t ds41_block_prefix_rank(
@@ -658,7 +668,7 @@ __device__ __forceinline__ uint32_t ds41_block_prefix_rank(
     const uint32_t eq = match ? 1u : 0u;
     const uint32_t winc = ds41_wave_inc_scan_u32(eq, lane);
     if (lane == 31u) s_cnt[wave] = winc;
-    __syncthreads();
+    ds41_mla_lds_barrier();
     uint32_t woff = 0u;
     uint32_t sum_all = 0u;
     #pragma unroll
@@ -705,7 +715,7 @@ __device__ __forceinline__ void ds41_warp_bitonic_sort_asc(
         v = ds41_bitonic_warp_step<1>(v, (g & 32u) == 0u, lane);
         s_sort[base + lane] = v;
     }
-    __syncthreads();
+    ds41_mla_lds_barrier();
 
     const uint32_t half = n2 >> 1;
     for (uint32_t k = 64u; k <= n2; k <<= 1) {
@@ -722,7 +732,7 @@ __device__ __forceinline__ void ds41_warp_bitonic_sort_asc(
                     s_sort[ixj] = vi;
                 }
             }
-            __syncthreads();
+            ds41_mla_lds_barrier();
         }
         // Finish j = 16..1 in registers via Wave32 ds_swizzle (zero barriers).
         for (uint32_t base = wave * 32u; base < n2; base += 256u) {
@@ -735,7 +745,7 @@ __device__ __forceinline__ void ds41_warp_bitonic_sort_asc(
             v = ds41_bitonic_warp_step<1>(v, dir_asc, lane);
             s_sort[base + lane] = v;
         }
-        __syncthreads();
+        ds41_mla_lds_barrier();
     }
 }
 
@@ -827,26 +837,26 @@ __device__ __forceinline__ void ds41_indexer_topk_radix_impl(
                             base_slot = atomicAdd(&s_cand_emit, tail_len);
                             s_wh = base_slot;
                         }
-                        __syncthreads();
+                        ds41_mla_lds_barrier();
                         base_slot = s_wh;
                         for (uint32_t j = tid; j < tail_len; j += kDs41Block256) {
                             if (base_slot + j < out_cand_cap) {
                                 out_cand_idx[base_slot + j] = static_cast<int32_t>(last_r0 + j);
                             }
                         }
-                        __syncthreads();
+                        ds41_mla_lds_barrier();
                     }
 
                     const uint32_t rem_target = (target_b > 0u) ? (target_b - 1u) : 0u;
                     if (rem_target > 0u) {
                         if (tid == 0u) { s_krem = rem_target; s_early = 0u; }
                         for (uint32_t i = tid; i < kDs41TopkHistBins; i += kDs41Block256) s_u.hist[i] = 0u;
-                        __syncthreads();
+                        ds41_mla_lds_barrier();
                         for (uint32_t b = tid; b < last_b; b += kDs41Block256) {
                             const uint32_t key = ds41_score_ord(ds41_block_max(sc, b, bs, count));
                             if (key != 0u) atomicAdd(&s_u.hist[key >> kDs41TopkShift1], 1u);
                         }
-                        __syncthreads();
+                        ds41_mla_lds_barrier();
                         ds41_pick_radix_bucket_desc<kDs41TopkPerThread>(s_u.hist, tid, wave, lane, s_cnt, s_wh, s_rem_w, s_win, s_krem, s_early);
                         const uint32_t b1 = s_win;
 
@@ -854,22 +864,22 @@ __device__ __forceinline__ void ds41_indexer_topk_radix_impl(
                         if (s_early == 0u) {
                             const uint32_t b1_rem = s_krem;
                             const uint32_t b1_cnt = s_u.hist[b1];
-                            __syncthreads();
+                            ds41_mla_lds_barrier();
                             if (b1_cnt == b1_rem) {
                                 thresh_ord = (b1 << kDs41TopkShift1);
                             } else {
                                 for (uint32_t i = tid; i < kDs41TopkHistBins; i += kDs41Block256) s_u.hist[i] = 0u;
-                                __syncthreads();
+                                ds41_mla_lds_barrier();
                                 for (uint32_t b = tid; b < last_b; b += kDs41Block256) {
                                     const uint32_t key = ds41_score_ord(ds41_block_max(sc, b, bs, count));
                                     if ((key >> kDs41TopkShift1) == b1) atomicAdd(&s_u.hist[(key >> kDs41TopkShift2) & kDs41TopkBinMask], 1u);
                                 }
-                                __syncthreads();
+                                ds41_mla_lds_barrier();
                                 ds41_pick_radix_bucket_desc<kDs41TopkPerThread>(s_u.hist, tid, wave, lane, s_cnt, s_wh, s_rem_w, s_win, s_krem, s_early);
                                 const uint32_t b2 = s_win;
                                 const uint32_t b2_cnt = s_u.hist[b2];
                                 const uint32_t b2_rem = s_krem;
-                                __syncthreads();
+                                ds41_mla_lds_barrier();
                                 if (s_early != 0u) {
                                     thresh_ord = 0u;
                                 } else if (b2_cnt == b2_rem || b2_cnt <= 1u) {
@@ -877,12 +887,12 @@ __device__ __forceinline__ void ds41_indexer_topk_radix_impl(
                                 } else {
                                     const uint32_t p2 = (b1 << kDs41TopkRadixBits) | b2;
                                     s_u.hist[tid] = 0u;
-                                    __syncthreads();
+                                    ds41_mla_lds_barrier();
                                     for (uint32_t b = tid; b < last_b; b += kDs41Block256) {
                                         const uint32_t key = ds41_score_ord(ds41_block_max(sc, b, bs, count));
                                         if ((key >> kDs41TopkShift2) == p2) atomicAdd(&s_u.hist[key & kDs41TopkLsbMask], 1u);
                                     }
-                                    __syncthreads();
+                                    ds41_mla_lds_barrier();
                                     ds41_pick_radix_bucket_desc<kDs41TopkLsbPerThread>(s_u.hist, tid, wave, lane, s_cnt, s_wh, s_rem_w, s_win, s_krem, s_early);
                                     thresh_ord = (b1 << kDs41TopkShift1) | (b2 << kDs41TopkShift2) | s_win;
                                 }
@@ -890,7 +900,7 @@ __device__ __forceinline__ void ds41_indexer_topk_radix_impl(
                         }
 
                         if (tid == 0u) s_emit = 0u;
-                        __syncthreads();
+                        ds41_mla_lds_barrier();
                         auto emit_block = [&](uint32_t b) {
                             const uint32_t r0 = b * bs;
                             const uint32_t r1 = (r0 + bs < count) ? (r0 + bs) : count;
@@ -915,7 +925,7 @@ __device__ __forceinline__ void ds41_indexer_topk_radix_impl(
                                 if (old < rem_target) emit_block(b);
                             }
                         }
-                        __syncthreads();
+                        ds41_mla_lds_barrier();
 
                         const uint32_t emit_b = s_emit;
                         if (emit_b < rem_target) {
@@ -923,12 +933,12 @@ __device__ __forceinline__ void ds41_indexer_topk_radix_impl(
                             const uint32_t raw_bb = (last_b + kDs41TopkHistBins - 1u) >> kDs41TopkRadixBits;
                             const uint32_t blk_B = (raw_bb > 0u) ? raw_bb : 1u;
                             for (uint32_t i = tid; i < kDs41TopkHistBins; i += kDs41Block256) s_u.hist[i] = 0u;
-                            __syncthreads();
+                            ds41_mla_lds_barrier();
                             for (uint32_t b = tid; b < last_b; b += kDs41Block256) {
                                 const uint32_t key = ds41_score_ord(ds41_block_max(sc, b, bs, count));
                                 if (key == thresh_ord) atomicAdd(&s_u.hist[b / blk_B], 1u);
                             }
-                            __syncthreads();
+                            ds41_mla_lds_barrier();
                             ds41_pick_bucket_asc<kDs41TopkPerThread>(s_u.hist, need_b, tid, wave, lane, s_cnt, s_wh, s_rem_w, s_win, s_krem);
                             const uint32_t win_b = s_win;
                             const uint32_t rem_win = s_krem;
@@ -948,7 +958,7 @@ __device__ __forceinline__ void ds41_indexer_topk_radix_impl(
                                     const uint32_t rank = ds41_block_prefix_rank(match, emitted_w, wave, lane, s_cnt, tot_blk);
                                     if (match && rank < rem_win) emit_block(b);
                                     emitted_w += tot_blk;
-                                    __syncthreads();
+                                    ds41_mla_lds_barrier();
                                     if (emitted_w >= rem_win) break;
                                 }
                             }
@@ -1001,7 +1011,7 @@ __device__ __forceinline__ void ds41_indexer_topk_radix_impl(
     if constexpr (UseCandList) {
         if (eff_n <= topk) {
             if (tid == 0u) s_emit = 0u;
-            __syncthreads();
+            ds41_mla_lds_barrier();
             for (uint32_t j = tid; j < eff_n; j += 256u) {
                 const int32_t r = in_cand_idx[j];
                 if (r >= 0 && static_cast<uint32_t>(r) < count) {
@@ -1017,7 +1027,7 @@ __device__ __forceinline__ void ds41_indexer_topk_radix_impl(
                 for (uint32_t i = tid; i < n2; i += 256u) {
                     s_u.sort_buf[i] = (i < emitted) ? out_idx[i] : 0x7FFFFFFF;
                 }
-                __syncthreads();
+                ds41_mla_lds_barrier();
                 ds41_warp_bitonic_sort_asc(s_u.sort_buf, n2, tid, wave, lane);
                 for (uint32_t i = tid; i < topk; i += 256u) {
                     out_idx[i] = (i < emitted) ? s_u.sort_buf[i] : -1;
@@ -1060,7 +1070,7 @@ __device__ __forceinline__ void ds41_indexer_topk_radix_impl(
 
     if (tid == 0u) { s_krem = k_sel; s_early = 0u; }
     for (uint32_t i = tid; i < kDs41TopkHistBins; i += kDs41Block256) s_u.hist[i] = 0u;
-    __syncthreads();
+    ds41_mla_lds_barrier();
     if (sc_aligned4) {
         if (use_coarse) {
             for (uint32_t b = wave; b < n_coarse; b += kDs41Waves256) {
@@ -1140,7 +1150,7 @@ __device__ __forceinline__ void ds41_indexer_topk_radix_impl(
             if (read_cand_entry(j, row, k0) && k0 != 0u) atomicAdd(&s_u.hist[k0 >> kDs41TopkShift1], 1u);
         }
     }
-    __syncthreads();
+    ds41_mla_lds_barrier();
     ds41_pick_radix_bucket_desc<kDs41TopkPerThread>(s_u.hist, tid, wave, lane, s_cnt, s_wh, s_rem_w, s_win, s_krem, s_early);
     const uint32_t b1 = s_win;
 
@@ -1149,14 +1159,14 @@ __device__ __forceinline__ void ds41_indexer_topk_radix_impl(
     if (s_early == 0u) {
         const uint32_t b1_cnt = s_u.hist[b1];
         const uint32_t b1_rem = s_krem;
-        __syncthreads();
+        ds41_mla_lds_barrier();
         if (b1_cnt == b1_rem) {
             thresh_ord = (b1 << kDs41TopkShift1);
         } else {
             const uint32_t b1_lo_hi = (b1 << (kDs41TopkShift1 - 16u));
             const uint32_t b1_hi_hi = b1_lo_hi | ((1u << (kDs41TopkShift1 - 16u)) - 1u);
             for (uint32_t i = tid; i < kDs41TopkHistBins; i += kDs41Block256) s_u.hist[i] = 0u;
-            __syncthreads();
+            ds41_mla_lds_barrier();
             if (sc_aligned4) {
                 if (use_coarse) {
                     for (uint32_t b = wave; b < n_coarse; b += kDs41Waves256) {
@@ -1212,12 +1222,12 @@ __device__ __forceinline__ void ds41_indexer_topk_radix_impl(
                     }
                 }
             }
-            __syncthreads();
+            ds41_mla_lds_barrier();
             ds41_pick_radix_bucket_desc<kDs41TopkPerThread>(s_u.hist, tid, wave, lane, s_cnt, s_wh, s_rem_w, s_win, s_krem, s_early);
             const uint32_t b2 = s_win;
             const uint32_t b2_cnt = s_u.hist[b2];
             const uint32_t b2_rem = s_krem;
-            __syncthreads();
+            ds41_mla_lds_barrier();
 
             if (s_early != 0u) {
                 thresh_ord = 0u;
@@ -1228,7 +1238,7 @@ __device__ __forceinline__ void ds41_indexer_topk_radix_impl(
                 const uint32_t p2 = (b1 << kDs41TopkRadixBits) | b2;
                 const uint32_t p2_hi = p2 >> (16u - kDs41TopkShift2);
                 s_u.hist[tid] = 0u;
-                __syncthreads();
+                ds41_mla_lds_barrier();
                 if (sc_aligned4) {
                     if (use_coarse) {
                         for (uint32_t b = wave; b < n_coarse; b += kDs41Waves256) {
@@ -1284,7 +1294,7 @@ __device__ __forceinline__ void ds41_indexer_topk_radix_impl(
                         }
                     }
                 }
-                __syncthreads();
+                ds41_mla_lds_barrier();
                 ds41_pick_radix_bucket_desc<kDs41TopkLsbPerThread>(s_u.hist, tid, wave, lane, s_cnt, s_wh, s_rem_w, s_win, s_krem, s_early);
                 thresh_ord = (b1 << kDs41TopkShift1) | (b2 << kDs41TopkShift2) | s_win;
             }
@@ -1294,7 +1304,7 @@ __device__ __forceinline__ void ds41_indexer_topk_radix_impl(
     // 3. Parallel emit of all strictly-greater entries into out_idx (coarse-pruned + blind-emit for bmin_hi > t_hi).
     const uint32_t t_hi = thresh_ord >> 16;
     if (tid == 0u) s_emit = 0u;
-    __syncthreads();
+    ds41_mla_lds_barrier();
     auto emit_row = [&](int32_t r_val) {
         const uint32_t slot = atomicAdd(&s_emit, 1u);
         if (slot < k_sel) out_idx[slot] = r_val;
@@ -1373,7 +1383,7 @@ __device__ __forceinline__ void ds41_indexer_topk_radix_impl(
         const uint32_t raw_rb = (eff_n + kDs41TopkHistBins - 1u) >> kDs41TopkRadixBits;
         const uint32_t row_B = (raw_rb > 4u) ? ((raw_rb + 3u) & ~3u) : 4u;
         for (uint32_t i = tid; i < kDs41TopkHistBins; i += kDs41Block256) s_u.hist[i] = 0u;
-        __syncthreads();
+        ds41_mla_lds_barrier();
         if (sc_aligned4) {
             const uint32_t b_shift_div = row_B >> 2;
             if (use_coarse) {
@@ -1430,7 +1440,7 @@ __device__ __forceinline__ void ds41_indexer_topk_radix_impl(
                 }
             }
         }
-        __syncthreads();
+        ds41_mla_lds_barrier();
         ds41_pick_bucket_asc<kDs41TopkPerThread>(s_u.hist, need, tid, wave, lane, s_cnt, s_wh, s_rem_w, s_win, s_krem);
         const uint32_t win_b = s_win;
         const uint32_t rem_win = s_krem;
@@ -1502,7 +1512,7 @@ __device__ __forceinline__ void ds41_indexer_topk_radix_impl(
                 const uint32_t rank = ds41_block_prefix_rank(match, emitted_w, wave, lane, s_cnt, tot_blk);
                 if (match && rank < rem_win) emit_row(row);
                 emitted_w += tot_blk;
-                __syncthreads();
+                ds41_mla_lds_barrier();
                 if (emitted_w >= rem_win) break;
             }
         }
@@ -1517,7 +1527,7 @@ __device__ __forceinline__ void ds41_indexer_topk_radix_impl(
         for (uint32_t i = tid; i < n2; i += kDs41Block256) {
             s_u.sort_buf[i] = (i < emitted) ? out_idx[i] : 0x7FFFFFFF;
         }
-        __syncthreads();
+        ds41_mla_lds_barrier();
         ds41_warp_bitonic_sort_asc(s_u.sort_buf, n2, tid, wave, lane);
         for (uint32_t i = tid; i < topk; i += kDs41Block256) {
             out_idx[i] = (i < emitted) ? s_u.sort_buf[i] : -1;
@@ -1695,7 +1705,7 @@ void hix2_ds41_indexer_score_i8_bm64(Hix2Ds41IndexerScoreI8Args a) {
     __shared__ uint32_t s_any;
     if (has_cand_mask) {
         if (tid == 0u) s_any = 0u;
-        __syncthreads();
+        ds41_mla_lds_barrier();
         const uint32_t mr = tid >> 2;
         const uint32_t cg = tid & 3u;
         uint32_t any_row = 0u;
@@ -1721,7 +1731,7 @@ void hix2_ds41_indexer_score_i8_bm64(Hix2Ds41IndexerScoreI8Args a) {
             }
         }
         if (any_row != 0u) atomicOr(&s_any, 1u);
-        __syncthreads();
+        ds41_mla_lds_barrier();
         if (s_any == 0u) {
             G_PTR(float) out_sc = reinterpret_cast<G_PTR(float)>(a.out_scores_va);
             for (uint32_t idx = tid; idx < m_count * r_count; idx += kDs41Block256) {
@@ -1819,7 +1829,7 @@ void hix2_ds41_indexer_score_i8_bm64(Hix2Ds41IndexerScoreI8Args a) {
         load_q_head(0u, q_init0, q_init1, qw_init);
         store_q_head(q_init0, q_init1, qw_init);
     }
-    __syncthreads();
+    ds41_mla_lds_barrier();
 
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & (kDs41WaveSize - 1u);
@@ -1908,9 +1918,9 @@ void hix2_ds41_indexer_score_i8_bm64(Hix2Ds41IndexerScoreI8Args a) {
             uint4 q_pref0, q_pref1;
             float qw_pref = 0.0f;
             load_q_head(h + 1u, q_pref0, q_pref1, qw_pref);
-            __syncthreads();
+            ds41_mla_lds_barrier();
             store_q_head(q_pref0, q_pref1, qw_pref);
-            __syncthreads();
+            ds41_mla_lds_barrier();
         }
     }
 
@@ -2025,7 +2035,7 @@ void hix2_ds41_indexer_score_i8_bm32_bn64_h4(Hix2Ds41IndexerScoreI8Args a) {
 
     if (!all_causal_full) {
         if (tid == 0u) s_any = 0u;
-        __syncthreads();
+        ds41_mla_lds_barrier();
         if (tid < 64u) {
             const uint32_t mr = tid >> 1;
             const uint32_t cg = tid & 1u;
@@ -2066,7 +2076,7 @@ void hix2_ds41_indexer_score_i8_bm32_bn64_h4(Hix2Ds41IndexerScoreI8Args a) {
             s_cand[mr][cg] = mask;
             if (mask != 0u) atomicOr(&s_any, 1u);
         }
-        __syncthreads();
+        ds41_mla_lds_barrier();
         if (s_any == 0u) {
             for (uint32_t idx = tid; idx < m_count * r_count; idx += kDs41Block256) {
                 const uint32_t mr = idx / r_count;
@@ -2159,7 +2169,7 @@ void hix2_ds41_indexer_score_i8_bm32_bn64_h4(Hix2Ds41IndexerScoreI8Args a) {
         load_q_group4(0u, q_pref, qw_pref);
         store_q_group4(q_pref, qw_pref);
     }
-    __syncthreads();
+    ds41_mla_lds_barrier();
 
     const uint32_t wm = wave >> 2;   // 0..1 (16 M-rows/wave)
     const uint32_t wn = wave & 3u;   // 0..3 (16 N-cols/wave)
@@ -2223,9 +2233,9 @@ void hix2_ds41_indexer_score_i8_bm32_bn64_h4(Hix2Ds41IndexerScoreI8Args a) {
         }
 
         if (has_next) {
-            __syncthreads();
+            ds41_mla_lds_barrier();
             store_q_group4(q_pref, qw_pref);
-            __syncthreads();
+            ds41_mla_lds_barrier();
         }
     }
 
@@ -2306,7 +2316,7 @@ void hix2_ds41_indexer_score_i8_compact(Hix2Ds41IndexerScoreI8CompactArgs a) {
             s_qw[tid] = 0.0f;
         }
     }
-    __syncthreads();
+    ds41_mla_lds_barrier();
 
     const uint32_t in_n = s_in_n;
     const uint32_t wave_j0 = blockIdx.x * 128u + wave * 16u;
@@ -2513,7 +2523,7 @@ void hix2_ds41_sparse_mla(Hix2Ds41SparseMlaArgs a) {
         s_high[wave] = high;
         s_denom[wave] = denom;
     }
-    __syncthreads();
+    ds41_mla_lds_barrier();
 
     const float sink_val = reinterpret_cast<G_CPTR(float)>(a.sink_va)[head];
     const float max_high = fmaxf(fmaxf(s_high[0], s_high[1]), fmaxf(fmaxf(s_high[2], s_high[3]), sink_val));
@@ -2528,7 +2538,7 @@ void hix2_ds41_sparse_mla(Hix2Ds41SparseMlaArgs a) {
             s_acc[wave][d + 3u] = acc[b * 4 + 3] * corr_w;
         }
     }
-    __syncthreads();
+    ds41_mla_lds_barrier();
 
     float tot_denom = ds41_exp_f32(sink_val - max_high);
     #pragma unroll
@@ -2733,7 +2743,7 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
             uint32_t p_valid = 0u;
             prefetch_f16_regs(0u, resolve_swa_row(swa_lo + wave, swa_wpos), swa_aligned16, p_kv0, p_kv1, p_valid);
             store_f16_regs_to_lds(0u, swa_aligned16, p_kv0, p_kv1, p_valid);
-            __syncthreads();
+            ds41_mla_lds_barrier();
 
             uint32_t cur_buf = 0u;
             for (uint32_t k_base = swa_lo; k_base < swa_hi; k_base += 8u) {
@@ -2801,7 +2811,7 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
                 }
                 if (has_next) {
                     store_f16_regs_to_lds(nxt_buf, swa_aligned16, p_kv0, p_kv1, p_valid);
-                    __syncthreads();
+                    ds41_mla_lds_barrier();
                 }
                 cur_buf = nxt_buf;
             }
@@ -2813,7 +2823,7 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
             prefetch_f16_regs(0u, resolve_swa_row(k_base + wave, swa_wpos), swa_aligned16, p_kv0, p_kv1, p_valid);
             store_f16_regs_to_lds(0u, swa_aligned16, p_kv0, p_kv1, p_valid);
             advance_wpos(swa_wpos);
-            __syncthreads();
+            ds41_mla_lds_barrier();
 
             if (head < n_heads) {
                 const uint32_t rem = swa_hi - k_base;
@@ -2869,7 +2879,7 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
                     }
                 }
             }
-            __syncthreads();
+            ds41_mla_lds_barrier();
         }
     }
 
@@ -2879,7 +2889,7 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
 
     if (sel_lo < sel_hi && main_kv_va != 0ull && sel_ptr != nullptr) {
         if constexpr (!MainKvI8) {
-            if (swa_lo < swa_hi) __syncthreads();
+            if (swa_lo < swa_hi) ds41_mla_lds_barrier();
             G_CPTR(uint16_t) main_ptr = reinterpret_cast<G_CPTR(uint16_t)>(main_kv_va);
             const bool main_aligned16 = (head_dim == 512u) && ((main_kv_va & 15ull) == 0ull);
             auto resolve_f16_row = [&](uint32_t s_idx) __attribute__((always_inline)) -> G_CPTR(uint16_t) {
@@ -2908,7 +2918,7 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
             uint32_t p_valid = 0u;
             prefetch_f16_regs(0u, resolve_f16_row(sel_lo + wave), main_aligned16, p_kv0, p_kv1, p_valid);
             store_f16_regs_to_lds(0u, main_aligned16, p_kv0, p_kv1, p_valid);
-            __syncthreads();
+            ds41_mla_lds_barrier();
 
             uint32_t cur_buf = 0u;
             for (uint32_t s_base = sel_lo; s_base < sel_hi; s_base += 8u) {
@@ -2977,7 +2987,7 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
                 }
                 if (has_next) {
                     store_f16_regs_to_lds(nxt_buf, main_aligned16, p_kv0, p_kv1, p_valid);
-                    __syncthreads();
+                    ds41_mla_lds_barrier();
                 }
                 cur_buf = nxt_buf;
             }
@@ -3080,7 +3090,7 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
             uint32_t p_valid = 0u;
             prefetch_i8_regs(0u, sel_lo, p_kv4, p_km, p_valid);
             store_i8_regs_to_lds(0u, p_kv4, p_km, p_valid);
-            __syncthreads();
+            ds41_mla_lds_barrier();
 
             uint32_t cur_buf = 0u;
             for (uint32_t s_base = sel_lo; s_base < sel_hi; s_base += 8u) {
@@ -3149,7 +3159,7 @@ __device__ __forceinline__ void ds41_sparse_mla_mqa8_impl(
                 }
                 if (has_next) {
                     store_i8_regs_to_lds(nxt_buf, p_kv4, p_km, p_valid);
-                    __syncthreads();
+                    ds41_mla_lds_barrier();
                 }
                 cur_buf = nxt_buf;
             }
@@ -3314,14 +3324,14 @@ void hix2_ds41_sparse_mla_splitk_reduce(Hix2Ds41SparseMlaMqaArgs a) {
         }
         l_max = hix2_wave_max_f32(l_max);
         if (lane == 0u) s_red[wave] = l_max;
-        __syncthreads();
+        ds41_mla_lds_barrier();
         if (tid == 0u) {
             float mx = sink_val;
             #pragma unroll
             for (uint32_t w = 0u; w < 8u; ++w) mx = fmaxf(mx, s_red[w]);
             s_max_h = mx;
         }
-        __syncthreads();
+        ds41_mla_lds_barrier();
         const float max_h = s_max_h;
         float w_sum = 0.0f;
         if (tid < split_k) {
@@ -3336,14 +3346,14 @@ void hix2_ds41_sparse_mla_splitk_reduce(Hix2Ds41SparseMlaMqaArgs a) {
         }
         w_sum = hix2_wave_sum_f32(w_sum);
         if (lane == 0u) s_red[wave] = w_sum;
-        __syncthreads();
+        ds41_mla_lds_barrier();
         if (tid == 0u) {
             float tot_d = ds41_exp_f32(sink_val - max_h);
             #pragma unroll
             for (uint32_t w = 0u; w < 8u; ++w) tot_d += s_red[w];
             s_inv_d = 1.0f / tot_d;
         }
-        __syncthreads();
+        ds41_mla_lds_barrier();
 
         const uint32_t d0 = tid * 2u;
         if (d0 + 1u < a.head_dim) {

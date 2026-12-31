@@ -71,6 +71,111 @@ __device__ __forceinline__ void kir_qsa_sort_u32_asc_256(
     kir_qsa_lds_barrier();
     uint32_t n_pad = 1u;
     while (n_pad < count && n_pad < buf_cap) n_pad <<= 1;
+#if defined(HIX2_RDNA) || (defined(HIX2_WAVE_SIZE) && HIX2_WAVE_SIZE == 32)
+    // Wave32 register/shuffle bitonic sort for n_pad == 512 using s_buf[0..1023]
+    // as a ping-pong buffer: cuts 46 LDS barriers down to 7.
+    if (n_pad == 512u && buf_cap >= 1024u) {
+        const uint32_t lane = tid & 31u;
+        const uint32_t wave = tid >> 5;
+        const uint32_t i0 = wave * 64u + lane;
+        const uint32_t i1 = i0 + 32u;
+        uint32_t v0 = (i0 < count) ? sel_blocks[i0] : 0xFFFFFFFFu;
+        uint32_t v1 = (i1 < count) ? sel_blocks[i1] : 0xFFFFFFFFu;
+
+        auto cas_pair = [](uint32_t& a, uint32_t& b, bool asc) __attribute__((always_inline)) {
+            if ((a > b) == asc) {
+                const uint32_t t = a;
+                a = b;
+                b = t;
+            }
+        };
+        auto cas_shfl = [lane](uint32_t& v, uint32_t j, bool asc) __attribute__((always_inline)) {
+            const uint32_t o = static_cast<uint32_t>(__shfl_xor(static_cast<int>(v), static_cast<int>(j), HIX2_WAVE_SIZE));
+            const bool take_max = (((lane & j) != 0u) == asc);
+            v = take_max ? ((v > o) ? v : o) : ((v < o) ? v : o);
+        };
+        auto wave_tail = [&](bool asc) __attribute__((always_inline)) {
+            cas_pair(v0, v1, asc);
+            #pragma unroll
+            for (uint32_t j = 16u; j > 0u; j >>= 1) {
+                cas_shfl(v0, j, asc);
+                cas_shfl(v1, j, asc);
+            }
+        };
+        auto lds_step = [&](const uint32_t* src, uint32_t* dst, uint32_t j, bool asc) __attribute__((always_inline)) {
+            const uint32_t o0 = src[i0 ^ j];
+            const uint32_t o1 = src[i1 ^ j];
+            const uint32_t a0 = src[i0];
+            const uint32_t a1 = src[i1];
+            const bool take_max = (((i0 & j) != 0u) == asc);
+            dst[i0] = take_max ? ((a0 > o0) ? a0 : o0) : ((a0 < o0) ? a0 : o0);
+            dst[i1] = take_max ? ((a1 > o1) ? a1 : o1) : ((a1 < o1) ? a1 : o1);
+        };
+        auto lds_load_merge64 = [&](const uint32_t* src, bool asc) __attribute__((always_inline)) {
+            const uint32_t a0 = src[i0];
+            const uint32_t a1 = src[i1];
+            const uint32_t o0 = src[i0 ^ 64u];
+            const uint32_t o1 = src[i1 ^ 64u];
+            const bool take_max = (((i0 & 64u) != 0u) == asc);
+            v0 = take_max ? ((a0 > o0) ? a0 : o0) : ((a0 < o0) ? a0 : o0);
+            v1 = take_max ? ((a1 > o1) ? a1 : o1) : ((a1 < o1) ? a1 : o1);
+        };
+
+        // k = 2..32: purely intra-wave.
+        #pragma unroll
+        for (uint32_t k = 2u; k <= 32u; k <<= 1) {
+            const bool asc0 = ((i0 & k) == 0u);
+            const bool asc1 = ((i1 & k) == 0u);
+            #pragma unroll
+            for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+                cas_shfl(v0, j, asc0);
+                cas_shfl(v1, j, asc1);
+            }
+        }
+        // k = 64: purely intra-wave (pairs v0/v1 across +/-32).
+        wave_tail((i0 & 64u) == 0u);
+
+        uint32_t* b0 = s_buf;
+        uint32_t* b1 = s_buf + 512u;
+
+        // k = 128
+        {
+            const bool asc = ((i0 & 128u) == 0u);
+            b0[i0] = v0;
+            b0[i1] = v1;
+            kir_qsa_lds_barrier();
+            lds_load_merge64(b0, asc);
+            wave_tail(asc);
+        }
+        // k = 256
+        {
+            const bool asc = ((i0 & 256u) == 0u);
+            b1[i0] = v0;
+            b1[i1] = v1;
+            kir_qsa_lds_barrier();
+            lds_step(b1, b0, 128u, asc);
+            kir_qsa_lds_barrier();
+            lds_load_merge64(b0, asc);
+            wave_tail(asc);
+        }
+        // k = 512 (final ascending sort)
+        {
+            b1[i0] = v0;
+            b1[i1] = v1;
+            kir_qsa_lds_barrier();
+            lds_step(b1, b0, 256u, true);
+            kir_qsa_lds_barrier();
+            lds_step(b0, b1, 128u, true);
+            kir_qsa_lds_barrier();
+            lds_load_merge64(b1, true);
+            wave_tail(true);
+        }
+
+        if (i0 < count) sel_blocks[i0] = v0;
+        if (i1 < count) sel_blocks[i1] = v1;
+        return;
+    }
+#endif
     for (uint32_t i = tid; i < n_pad; i += 256u) {
         s_buf[i] = (i < count) ? sel_blocks[i] : 0xFFFFFFFFu;
     }
@@ -377,16 +482,21 @@ __device__ __forceinline__ void kir_qsa_idx_topk_select_d128(ArgsT args) {
     const uint32_t n_vec_round = (n_vec8 + 255u) & ~255u;
     G_CPTR(uint4) scores_v4 = reinterpret_cast<G_CPTR(uint4)>(scores_u16 + lead);
 
+    auto hist_p1_word = [&](uint32_t word, uint32_t* h) __attribute__((always_inline)) {
+        // ReLU indexer outputs are heavily zero-sparse: skip bucket 0 atomics entirely
+        // and derive bucket 0's count from n_vis - tot_nz after the scan.
+        if (word == 0u) return;
+        const uint32_t h0 = (word >> 4) & 2047u;
+        const uint32_t h1 = word >> 20;
+        if (h0 != 0u) atomicAdd(&h[h0], 1u);
+        if (h1 != 0u) atomicAdd(&h[h1], 1u);
+    };
     auto hist_p1_full = [&](uint4 v) __attribute__((always_inline)) {
         uint32_t* h = s_u.s_hist_p1[w_half];
-        atomicAdd(&h[(v.x >> 4) & 2047u], 1u);
-        atomicAdd(&h[(v.x >> 20) & 2047u], 1u);
-        atomicAdd(&h[(v.y >> 4) & 2047u], 1u);
-        atomicAdd(&h[(v.y >> 20) & 2047u], 1u);
-        atomicAdd(&h[(v.z >> 4) & 2047u], 1u);
-        atomicAdd(&h[(v.z >> 20) & 2047u], 1u);
-        atomicAdd(&h[(v.w >> 4) & 2047u], 1u);
-        atomicAdd(&h[(v.w >> 20) & 2047u], 1u);
+        hist_p1_word(v.x, h);
+        hist_p1_word(v.y, h);
+        hist_p1_word(v.z, h);
+        hist_p1_word(v.w, h);
     };
 
     for (uint32_t b = tid; b < 4096u; b += 256u) s_u.s_hist_p1[b >> 11][b & 2047u] = 0u;
@@ -399,8 +509,8 @@ __device__ __forceinline__ void kir_qsa_idx_topk_select_d128(ArgsT args) {
     kir_qsa_lds_barrier();
 
     if (tid < lead) {
-        const uint32_t k = static_cast<uint32_t>(scores_u16[tid]);
-        atomicAdd(&s_u.s_hist_p1[w_half][(k >> 4) & 2047u], 1u);
+        const uint32_t b = static_cast<uint32_t>(scores_u16[tid]) >> 4;
+        if (b != 0u) atomicAdd(&s_u.s_hist_p1[w_half][b], 1u);
     }
     for (uint32_t vi = tid; vi < n_vec_full2; vi += 512u) {
         const uint4 v0 = scores_v4[vi];
@@ -412,8 +522,8 @@ __device__ __forceinline__ void kir_qsa_idx_topk_select_d128(ArgsT args) {
         if (vi < n_vec8) hist_p1_full(scores_v4[vi]);
     }
     if (tail0 + tid < n_vis) {
-        const uint32_t k = static_cast<uint32_t>(scores_u16[tail0 + tid]);
-        atomicAdd(&s_u.s_hist_p1[w_half][(k >> 4) & 2047u], 1u);
+        const uint32_t b = static_cast<uint32_t>(scores_u16[tail0 + tid]) >> 4;
+        if (b != 0u) atomicAdd(&s_u.s_hist_p1[w_half][b], 1u);
     }
     kir_qsa_lds_barrier();
 
@@ -425,7 +535,8 @@ __device__ __forceinline__ void kir_qsa_idx_topk_select_d128(ArgsT args) {
         s_u.s_hist_p1[0][b] = c;
         grp_sum += c;
     }
-    const uint32_t grp_exc = hix2_block256_exc_scan_u32(grp_sum, tid, s_wave_scan2[0], nullptr);
+    uint32_t tot_nz = 0u;
+    const uint32_t grp_exc = hix2_block256_exc_scan_u32(grp_sum, tid, s_wave_scan2[0], &tot_nz);
     if (grp_exc < max_sel && grp_exc + grp_sum >= max_sel) {
         uint32_t cur = grp_exc;
         #pragma unroll
@@ -440,6 +551,10 @@ __device__ __forceinline__ void kir_qsa_idx_topk_select_d128(ArgsT args) {
             }
             cur += c;
         }
+    } else if (tid == 255u && grp_exc + grp_sum < max_sel) {
+        s_bkt0 = 0u;
+        s_gt0_tot = tot_nz;
+        s_cand0_tot = n_vis - tot_nz;
     }
     kir_qsa_lds_barrier();
 
@@ -449,8 +564,10 @@ __device__ __forceinline__ void kir_qsa_idx_topk_select_d128(ArgsT args) {
     const uint32_t rem_k = max_sel - gt0_tot;
 
     if (cand0_tot == rem_k && max_sel <= kCandCap) {
+        const uint32_t thr_lo = bkt0 << 4;
         auto emit_word_a = [&](uint32_t word, uint32_t bi_base) __attribute__((always_inline)) {
-            if (((word & 0xFFFFu) >> 4) >= bkt0) sel_blocks[atomicAdd(&s_gt_cnt, 1u)] = bi_base;
+            if (bkt0 != 0u && word == 0u) return;
+            if ((word & 0xFFF0u) >= thr_lo) sel_blocks[atomicAdd(&s_gt_cnt, 1u)] = bi_base;
             if ((word >> 20) >= bkt0) sel_blocks[atomicAdd(&s_gt_cnt, 1u)] = bi_base + 1u;
         };
         if (tid < lead && (static_cast<uint32_t>(scores_u16[tid]) >> 4) >= bkt0) {
@@ -473,15 +590,16 @@ __device__ __forceinline__ void kir_qsa_idx_topk_select_d128(ArgsT args) {
     }
 
     if (cand0_tot <= kCandCap && max_sel <= kCandCap) {
+        const uint32_t thr_lo = bkt0 << 4;
         auto gather_word_b = [&](uint32_t word, uint32_t bi_base) __attribute__((always_inline)) {
-            const uint32_t k0 = word & 0xFFFFu;
-            const uint32_t h0 = k0 >> 4;
-            if (h0 > bkt0) {
+            if (bkt0 != 0u && word == 0u) return;
+            const uint32_t lo_hi = word & 0xFFF0u;
+            if (lo_hi > thr_lo) {
                 sel_blocks[atomicAdd(&s_gt_cnt, 1u)] = bi_base;
-            } else if (h0 == bkt0) {
+            } else if (lo_hi == thr_lo) {
                 const uint32_t cp = atomicAdd(&s_cand_cnt, 1u);
                 s_u.lds.s_cand_idx[cp] = bi_base;
-                s_u.lds.s_cand_key[cp] = k0 & 15u;
+                s_u.lds.s_cand_key[cp] = word & 15u;
             }
             const uint32_t k1 = word >> 16;
             const uint32_t h1 = k1 >> 4;

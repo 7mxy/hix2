@@ -798,3 +798,108 @@ test "streaming frame serializer/deserializer round-trips and rejects corruption
         try std.testing.expectError(error.StreamTotalsMismatch, sw_bad.finish());
     }
 }
+
+test "fsm_check: PdSnapshotHeader round-trip, single-bit CRC32C tamper, and validateCompatible properties" {
+    const fc = @import("util").fsm_check;
+
+    const Case = struct {
+        tp_size: u16,
+        tp_rank: u16,
+        pp_size: u16,
+        pp_stage: u16,
+        layer_start: u16,
+        layer_end: u16,
+        seq_len: u64,
+        salt: u64,
+        flip_byte: usize,
+        flip_bit: u3,
+        arch_other: u32,
+    };
+    const gen = struct {
+        fn f(rng: *fc.Rng) Case {
+            const tp_size: u16 = @intCast(rng.rangeUsize(8) + 1);
+            const pp_size: u16 = @intCast(rng.rangeUsize(4) + 1);
+            const l0: u16 = @intCast(rng.rangeUsize(32));
+            const l1: u16 = l0 + @as(u16, @intCast(rng.rangeUsize(32) + 1));
+            return .{
+                .tp_size = tp_size,
+                .tp_rank = @intCast(rng.rangeUsize(tp_size)),
+                .pp_size = pp_size,
+                .pp_stage = @intCast(rng.rangeUsize(pp_size)),
+                .layer_start = l0,
+                .layer_end = l1,
+                .seq_len = rng.nextU64() & 0xFFFF_F,
+                .salt = rng.nextU64(),
+                .flip_byte = rng.rangeUsize(HEADER_BYTES),
+                .flip_bit = @intCast(rng.rangeUsize(8)),
+                .arch_other = @intCast(rng.rangeUsize(7)),
+            };
+        }
+    }.f;
+    const shrink = struct {
+        fn f(c: Case, attempt: usize) ?Case {
+            return switch (attempt) {
+                0 => if (fc.shrinkU64Toward(c.flip_byte, 0, 0)) |v| blk: {
+                    var n = c;
+                    n.flip_byte = @intCast(v);
+                    break :blk n;
+                } else null,
+                1 => if (fc.shrinkU64Toward(c.flip_byte, 0, 1)) |v| blk: {
+                    var n = c;
+                    n.flip_byte = @intCast(v);
+                    break :blk n;
+                } else null,
+                else => null,
+            };
+        }
+    }.f;
+    const prop = struct {
+        fn f(c: Case) bool {
+            var h: PdSnapshotHeader = .{
+                .quant_kind = @backingInt(QuantKind.fitq),
+                .kv_dtype = @backingInt(KvDtype.fp16),
+                .model_fingerprint = @splat(0x42),
+                .tp_rank = c.tp_rank,
+                .tp_size = c.tp_size,
+                .pp_stage = c.pp_stage,
+                .pp_size = c.pp_size,
+                .layer_start = c.layer_start,
+                .layer_end = c.layer_end,
+                .seq_len = c.seq_len,
+                .num_frames = 1,
+                .payload_bytes = 64,
+                .sender_arch = @backingInt(ArchTag.gfx1030),
+            };
+            h.setSteerSaltU128(c.salt);
+            var wire: [HEADER_BYTES]u8 = undefined;
+            const with_crc = h.encodeRecomputed(&wire);
+            const dec = PdSnapshotHeader.decode(&wire) catch return false;
+            if (!std.mem.eql(u8, std.mem.asBytes(&with_crc), std.mem.asBytes(&dec))) return false;
+
+            // Cross-arch and cross-PP compatibility permitted.
+            var recv = dec;
+            recv.sender_arch = c.arch_other;
+            recv.pp_stage = 0;
+            recv.pp_size = 1;
+            validateCompatible(dec, recv) catch return false;
+
+            // Steer salt mismatch must always fail closed.
+            var bad_salt = recv;
+            bad_salt.setSteerSaltU128(c.salt ^ 1);
+            if (validateCompatible(dec, bad_salt)) |_| return false else |err| {
+                if (err != error.SteerSaltMismatch) return false;
+            }
+
+            // Flipping any single bit anywhere in the 128-byte header triggers HeaderCrcMismatch.
+            var tampered = wire;
+            tampered[c.flip_byte] ^= (@as(u8, 1) << c.flip_bit);
+            if (PdSnapshotHeader.decode(&tampered)) |_| return false else |err| {
+                if (err != error.HeaderCrcMismatch) return false;
+            }
+            return true;
+        }
+    }.f;
+
+    const res = fc.forAllShrink(Case, 0x9D01_7001, 512, 32, gen, shrink, prop);
+    try std.testing.expect(res == .passed);
+}

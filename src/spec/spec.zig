@@ -2031,6 +2031,127 @@ test "spec sampling edge cases: +inf/-inf/NaN, zero-sum, temp<=0, empty, and det
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), tie_probs[4], 1e-12);
 }
 
+test "adaptive_cost shrinking properties and bounded FSM invariants" {
+    const fc = util.fsm_check;
+    const Input = struct {
+        p1: f64,
+        pr: f64,
+        num_reqs: u32,
+        cap: u32,
+        min_tokens: u32,
+        may_stop: bool,
+    };
+    const gen = struct {
+        fn f(rng: *fc.Rng) Input {
+            return .{
+                .p1 = rng.nextF64Unit(),
+                .pr = rng.nextF64Unit(),
+                .num_reqs = @intCast(rng.rangeUsize(8) + 1),
+                .cap = @intCast(rng.rangeUsize(12) + 1),
+                .min_tokens = @intCast(rng.rangeUsize(5)),
+                .may_stop = rng.nextBool(),
+            };
+        }
+    }.f;
+    const shrink = struct {
+        fn f(x: Input, attempt: usize) ?Input {
+            return switch (attempt) {
+                0 => if (fc.shrinkU32Toward(x.min_tokens, 0, 0)) |v| .{ .p1 = x.p1, .pr = x.pr, .num_reqs = x.num_reqs, .cap = x.cap, .min_tokens = v, .may_stop = x.may_stop } else null,
+                1 => if (fc.shrinkU32Toward(x.cap, 1, 0)) |v| .{ .p1 = x.p1, .pr = x.pr, .num_reqs = x.num_reqs, .cap = v, .min_tokens = x.min_tokens, .may_stop = x.may_stop } else null,
+                2 => if (fc.shrinkF64TowardZero(x.p1, 1)) |v| .{ .p1 = v, .pr = x.pr, .num_reqs = x.num_reqs, .cap = x.cap, .min_tokens = x.min_tokens, .may_stop = x.may_stop } else null,
+                else => null,
+            };
+        }
+    }.f;
+    const prop = struct {
+        fn f(x: Input) bool {
+            // expectedTokens is finite and non-decreasing in k.
+            var prev = adaptive_cost.expectedTokens(x.p1, x.pr, 0);
+            if (!std.math.isFinite(prev) or prev < 1.0) return false;
+            for (1..x.cap + 1) |k| {
+                const cur = adaptive_cost.expectedTokens(x.p1, x.pr, @intCast(k));
+                if (!std.math.isFinite(cur) or cur + 1e-12 < prev) return false;
+                prev = cur;
+            }
+            const ests = [_]adaptive_cost.AcceptanceEstimate{.{ .first = x.p1, .rest = x.pr }};
+            const chosen = adaptive_cost.selectBestKFromEstimates(
+                &adaptive_cost.v620_tp4_mtp_cost,
+                x.num_reqs,
+                x.cap,
+                &ests,
+                x.may_stop,
+                .{ .min_tokens = x.min_tokens },
+            );
+            if (chosen > x.cap) return false;
+            const floor = @min(x.min_tokens, x.cap);
+            if (floor > 0 and chosen < floor) return false;
+            return true;
+        }
+    }.f;
+
+    const res = fc.forAllShrink(Input, 0xAC05_7001, 512, 64, gen, shrink, prop);
+    try std.testing.expect(res == .passed);
+
+    // Bounded FSM over AdaptiveSpecTokens(2) verifying acceptance bounds and min_tokens=2 floor.
+    const State = struct {
+        obs_r0: u8,
+        acc_r0: u8,
+        obs_r1: u8,
+        acc_r1: u8,
+    };
+    const Action = enum { r0_miss, r0_hit, r1_miss, r1_hit, forget_r0 };
+    const acts = [_]Action{ .r0_miss, .r0_hit, .r1_miss, .r1_hit, .forget_r0 };
+    const step = struct {
+        fn f(s: State, a: Action) ?State {
+            var n = s;
+            switch (a) {
+                .r0_miss => if (n.obs_r0 < 3) {
+                    n.obs_r0 += 1;
+                } else return null,
+                .r0_hit => if (n.obs_r0 < 3) {
+                    n.obs_r0 += 1;
+                    n.acc_r0 += 1;
+                } else return null,
+                .r1_miss => if (n.obs_r1 < 3) {
+                    n.obs_r1 += 1;
+                } else return null,
+                .r1_hit => if (n.obs_r1 < 3) {
+                    n.obs_r1 += 1;
+                    n.acc_r1 += 1;
+                } else return null,
+                .forget_r0 => if (n.obs_r0 > 0) {
+                    n.obs_r0 = 0;
+                    n.acc_r0 = 0;
+                } else return null,
+            }
+            return n;
+        }
+    }.f;
+    const inv = struct {
+        fn f(s: State) bool {
+            var ctrl: adaptive_cost.AdaptiveSpecTokens(2) = .{
+                .cost = &adaptive_cost.v620_tp4_mtp_cost,
+                .min_tokens = 2,
+            };
+            for (0..s.obs_r0) |i| ctrl.observe(10, 4, if (i < s.acc_r0) 4 else 0);
+            for (0..s.obs_r1) |i| ctrl.observe(20, 4, if (i < s.acc_r1) 4 else 0);
+            const a0 = ctrl.acceptance(10);
+            const a1 = ctrl.acceptance(20);
+            if (!std.math.isFinite(a0.first) or a0.first < 0.0 or a0.first > 1.0) return false;
+            if (!std.math.isFinite(a0.rest) or a0.rest < 0.0 or a0.rest > 1.0) return false;
+            if (!std.math.isFinite(a1.first) or a1.first < 0.0 or a1.first > 1.0) return false;
+            if (!std.math.isFinite(a1.rest) or a1.rest < 0.0 or a1.rest > 1.0) return false;
+            const k = ctrl.choose(&.{ 10, 20 }, 4);
+            return k >= 2 and k <= 4;
+        }
+    }.f;
+
+    var bfs = try fc.exploreBfs(State, Action, std.testing.allocator, .{ .obs_r0 = 0, .acc_r0 = 0, .obs_r1 = 0, .acc_r1 = 0 }, &acts, step, inv, .{ .max_states = 512, .max_depth = 12 });
+    defer bfs.deinit(std.testing.allocator);
+    try std.testing.expect(bfs == .ok);
+    try std.testing.expect(bfs.ok.visited_states >= 50);
+}
+
 test {
     _ = suffix_recycle;
     _ = litetree;

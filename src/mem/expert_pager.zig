@@ -8031,3 +8031,126 @@ test "Wave B2 SymmetricMoEPayloadMask elides immutable zero-point payloads (6 ->
     sl.fixed_draft_zp_va = 0xABCD0000;
     try std.testing.expect(sl.isDraftZpElided());
 }
+
+test "fsm_check: SymmetricMoEPayloadMask property and VramBudgetArbiter bounded FSM" {
+    const fc = util.fsm_check;
+
+    // 1. Property test over all SymmetricMoEPayloadMask bit combinations & zero/nonzero lengths.
+    const MaskCase = struct { bits: u8, zero_mask: u8 };
+    const gen_m = struct {
+        fn f(rng: *fc.Rng) MaskCase {
+            return .{ .bits = @truncate(rng.nextU32() & 0x3F), .zero_mask = @truncate(rng.nextU32() & 0x3F) };
+        }
+    }.f;
+    const shrink_m = struct {
+        fn f(c: MaskCase, attempt: usize) ?MaskCase {
+            return switch (attempt) {
+                0 => if (c.bits > 0) .{ .bits = c.bits & (c.bits - 1), .zero_mask = c.zero_mask } else null,
+                1 => if (c.zero_mask > 0) .{ .bits = c.bits, .zero_mask = c.zero_mask & (c.zero_mask - 1) } else null,
+                else => null,
+            };
+        }
+    }.f;
+    const prop_m = struct {
+        fn f(c: MaskCase) bool {
+            const mask: SymmetricMoEPayloadMask = @bitCast(c.bits);
+            var src: [6]abi.Hix2BlitDesc = undefined;
+            for (&src, 0..) |*d, i| {
+                const is_zero = ((c.zero_mask >> @intCast(i)) & 1) != 0;
+                d.* = .{
+                    .dst_va = 0x1000 + i * 0x100,
+                    .src_va = 0x2000 + i * 0x100,
+                    .nbytes = if (is_zero) 0 else 64 + i,
+                    .flags = 0,
+                };
+            }
+            var out: [6]abi.Hix2BlitDesc = undefined;
+            const kept = mask.filterDescs(&src, &out);
+            if (kept.len > mask.activeCount()) return false;
+            var expected_len: usize = 0;
+            for (0..6) |i| {
+                const keep_bit = ((c.bits >> @intCast(i)) & 1) != 0;
+                if (keep_bit and src[i].nbytes > 0) {
+                    if (kept[expected_len].dst_va != src[i].dst_va) return false;
+                    if (kept[expected_len].nbytes == 0) return false;
+                    expected_len += 1;
+                }
+            }
+            return kept.len == expected_len;
+        }
+    }.f;
+    const mask_res = fc.forAllShrink(MaskCase, 0xE591_0001, 512, 32, gen_m, shrink_m, prop_m);
+    try std.testing.expect(mask_res == .passed);
+
+    // 2. Exhaustive bounded-BFS model check of VramBudgetArbiter (total=4, reserve=1 => usable=3).
+    const State = struct {
+        kv: u8,
+        exp: u8,
+        phase: vram_arbiter.WorkloadPhase,
+    };
+    const Action = enum {
+        grant_kv,
+        grant_exp,
+        rel_kv,
+        rel_exp,
+        reclaim_kv,
+        handoff_to_kv,
+        handoff_to_exp,
+    };
+    const acts = [_]Action{
+        .grant_kv,
+        .grant_exp,
+        .rel_kv,
+        .rel_exp,
+        .reclaim_kv,
+        .handoff_to_kv,
+        .handoff_to_exp,
+    };
+    const step = struct {
+        fn f(s: State, a: Action) ?State {
+            var arb = vram_arbiter.VramBudgetArbiter.init(4, 1) catch return null;
+            arb.active_phase = s.phase;
+            arb.grant(.kv_tier0, s.kv) catch return null;
+            arb.grant(.expert_pager, s.exp) catch return null;
+            switch (a) {
+                .grant_kv => arb.grant(.kv_tier0, 1) catch return null,
+                .grant_exp => arb.grant(.expert_pager, 1) catch return null,
+                .rel_kv => arb.releaseChecked(.kv_tier0, 1) catch return null,
+                .rel_exp => arb.releaseChecked(.expert_pager, 1) catch return null,
+                .reclaim_kv => _ = arb.grantWithReclaim(.kv_tier0, 1, 1) catch return null,
+                .handoff_to_kv => _ = arb.handoffPhase(.expert_pager, .kv_tier0, 1, .decode_kv_urgent) catch return null,
+                .handoff_to_exp => _ = arb.handoffPhase(.kv_tier0, .expert_pager, 1, .decode_moe_urgent) catch return null,
+            }
+            return .{
+                .kv = @intCast(arb.classBytes(.kv_tier0)),
+                .exp = @intCast(arb.classBytes(.expert_pager)),
+                .phase = arb.active_phase,
+            };
+        }
+    }.f;
+    const inv = struct {
+        fn f(s: State) bool {
+            var arb = vram_arbiter.VramBudgetArbiter.init(4, 1) catch return false;
+            arb.active_phase = s.phase;
+            arb.grant(.kv_tier0, s.kv) catch return false;
+            arb.grant(.expert_pager, s.exp) catch return false;
+            return arb.invariantHolds() and
+                arb.assertPhaseHandoffInvariant() and
+                arb.freeBytes() + arb.totalAllocated() == arb.usableBytes();
+        }
+    }.f;
+
+    var bfs = try fc.exploreBfs(
+        State,
+        Action,
+        std.testing.allocator,
+        .{ .kv = 0, .exp = 0, .phase = .decode_kv_urgent },
+        &acts,
+        step,
+        inv,
+        .{ .max_states = 256, .max_depth = 16 },
+    );
+    defer bfs.deinit(std.testing.allocator);
+    try std.testing.expect(bfs == .ok);
+    try std.testing.expectEqual(@as(usize, 20), bfs.ok.visited_states); // 10 (kv+exp<=3) pairs x 2 phases
+}

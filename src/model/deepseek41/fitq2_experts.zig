@@ -1805,7 +1805,8 @@ pub const Forward = struct {
             .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
             ._pad = 0,
         };
-        try device.submitKernelEx(q, self.kernels.quant_a8_blk128, .{ tokens, 1, 1 }, .{ 256, 1, 1 }, fitq.quantDynLdsBytes(bank.gate_up_rot_in), std.mem.asBytes(&quant), null, .{
+        const quant_lds: u32 = if (self.kernels.is_metal) 0 else fitq.quantDynLdsBytes(bank.gate_up_rot_in);
+        try device.submitKernelEx(q, self.kernels.quant_a8_blk128, .{ tokens, 1, 1 }, .{ 256, 1, 1 }, quant_lds, std.mem.asBytes(&quant), null, .{
             .barrier = !(bank.deferred_gate and dispatch == .grouped_verify),
             .flush_doorbell = false,
         });

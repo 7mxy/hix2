@@ -995,6 +995,7 @@ static inline int32_t fitq2_resolve_local_eid(int32_t eid_raw, uint32_t packed_e
     return static_cast<int32_t>(eid_u);
 }
 
+template <bool Clamped = false>
 static inline void fitq2_swiglu_load_unrot128_group(
     device const uint16_t* gp,
     device const uint16_t* up,
@@ -1008,7 +1009,8 @@ static inline void fitq2_swiglu_load_unrot128_group(
     uint32_t k_cols,
     uint32_t col_base,
     uint32_t lane,
-    thread float (&out4)[4]) {
+    thread float (&out4)[4],
+    float clamp_limit = 0.0f) {
     const uint32_t col = col_base + lane * 4u;
     float g[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -1040,12 +1042,24 @@ static inline void fitq2_swiglu_load_unrot128_group(
     const uint32_t isw = (w2_rot_in > 1u && w2_isig != nullptr && col + 3u < k_cols) ? w2_isig[col >> 5] : 0u;
     #pragma unroll
     for (uint32_t i = 0u; i < 4u; ++i) {
-        float v = hix2_silu_f32(g[i]) * u[i];
+        float gi = g[i];
+        float ui = u[i];
+        if constexpr (Clamped) {
+            if (clamp_limit > 0.0f) {
+                gi = metal::min(gi, clamp_limit);
+                ui = metal::clamp(ui, -clamp_limit, clamp_limit);
+            }
+        }
+        float v = hix2_silu_f32(gi) * ui;
+        if constexpr (Clamped) {
+            v = hix2_h_bits2f(hix2_f2h_bits(v));
+        }
         if (w2_rot_in > 1u && w2_isig != nullptr) v = fitq2_apply_sign_word(v, isw, col + i);
         out4[i] = v;
     }
 }
 
+template <bool Clamped = false>
 struct Fitq2MetalSwigluLoad4 {
     device const uint16_t* gp;
     device const uint16_t* up;
@@ -1057,13 +1071,15 @@ struct Fitq2MetalSwigluLoad4 {
     device const uint32_t* w2_isig;
     uint32_t w2_rot_in;
     uint32_t k_cols;
+    float clamp_limit;
     inline void operator()(uint32_t col_base, uint32_t lane, thread float (&out4)[4]) const {
-        fitq2_swiglu_load_unrot128_group(
+        fitq2_swiglu_load_unrot128_group<Clamped>(
             gp, up, gate_osig, gate_rot_out, up_osig, up_osig_bit_off, up_rot_out,
-            w2_isig, w2_rot_in, k_cols, col_base, lane, out4);
+            w2_isig, w2_rot_in, k_cols, col_base, lane, out4, clamp_limit);
     }
 };
 
+template <bool Clamped = false>
 static inline void fitq2_swiglu_quant_a8_blk128_core(
     uint64_t gate_up_va,
     uint64_t out_i8_va,
@@ -1081,7 +1097,8 @@ static inline void fitq2_swiglu_quant_a8_blk128_core(
     device const uint32_t* w2_isig,
     uint32_t w2_rot_in,
     uint32_t tid,
-    threadgroup float* tg_buf) {
+    threadgroup float* tg_buf,
+    float clamp_limit = 0.0f) {
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
     device const uint16_t* gp = reinterpret_cast<device const uint16_t*>(gate_up_va) + uint64_t(p) * stride;
@@ -1094,9 +1111,9 @@ static inline void fitq2_swiglu_quant_a8_blk128_core(
         for (uint32_t kb = wave; kb < k_blk; kb += 8u) {
             const uint32_t col = kb * 128u + lane * 4u;
             float v[4];
-            fitq2_swiglu_load_unrot128_group(
+            fitq2_swiglu_load_unrot128_group<Clamped>(
                 gp, up, gate_osig, gate_rot_out, up_osig, up_osig_bit_off, up_rot_out,
-                w2_isig, w2_rot_in, k_cols, kb * 128u, lane, v);
+                w2_isig, w2_rot_in, k_cols, kb * 128u, lane, v, clamp_limit);
             fitq2_fwht_block_simd_regs(v, lane, w2_rot_in);
             fitq2_quantize_blk128_simd(v, out_w, out_sc_row, out_sum_row, kb, col, k_cols, lane);
         }
@@ -1106,9 +1123,9 @@ static inline void fitq2_swiglu_quant_a8_blk128_core(
     if (gate_rot_out <= 128u && up_rot_out <= 128u &&
         (w2_rot_in == 256u || w2_rot_in == 512u || w2_rot_in == 1024u) &&
         (k_cols & (w2_rot_in - 1u)) == 0u) {
-        Fitq2MetalSwigluLoad4 ld{
+        Fitq2MetalSwigluLoad4<Clamped> ld{
             gp, up, gate_osig, gate_rot_out, up_osig, up_osig_bit_off, up_rot_out,
-            w2_isig, w2_rot_in, k_cols,
+            w2_isig, w2_rot_in, k_cols, clamp_limit,
         };
         fitq2_fwht_quant_blk128_simd_cross(ld, tg_buf, out_w, out_sc_row, out_sum_row, k_cols, k_blk, w2_rot_in, tid);
         return;
@@ -1124,9 +1141,9 @@ static inline void fitq2_swiglu_quant_a8_blk128_core(
                 const uint32_t col = c0 + loc;
                 if (loc < chunk) {
                     float v[4];
-                    fitq2_swiglu_load_unrot128_group(
+                    fitq2_swiglu_load_unrot128_group<Clamped>(
                         gp, up, gate_osig, gate_rot_out, up_osig, up_osig_bit_off, up_rot_out,
-                        w2_isig, w2_rot_in, k_cols, c0 + tile * 128u, lane, v);
+                        w2_isig, w2_rot_in, k_cols, c0 + tile * 128u, lane, v, clamp_limit);
                     if (col + 3u < k_cols) {
                         #pragma unroll
                         for (uint32_t i = 0u; i < 4u; ++i) tg_buf[loc + i] = v[i];
@@ -1145,19 +1162,19 @@ static inline void fitq2_swiglu_quant_a8_blk128_core(
                     float x0[4], x1[4];
                     float x2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                     float x3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                    fitq2_swiglu_load_unrot128_group(
+                    fitq2_swiglu_load_unrot128_group<Clamped>(
                         gp, up, gate_osig, gate_rot_out, up_osig, up_osig_bit_off, up_rot_out,
-                        w2_isig, w2_rot_in, k_cols, r0 + tile * 128u, lane, x0);
-                    fitq2_swiglu_load_unrot128_group(
+                        w2_isig, w2_rot_in, k_cols, r0 + tile * 128u, lane, x0, clamp_limit);
+                    fitq2_swiglu_load_unrot128_group<Clamped>(
                         gp, up, gate_osig, gate_rot_out, up_osig, up_osig_bit_off, up_rot_out,
-                        w2_isig, w2_rot_in, k_cols, r0 + 4096u + tile * 128u, lane, x1);
+                        w2_isig, w2_rot_in, k_cols, r0 + 4096u + tile * 128u, lane, x1, clamp_limit);
                     if (b_sub != 2u) {
-                        fitq2_swiglu_load_unrot128_group(
+                        fitq2_swiglu_load_unrot128_group<Clamped>(
                             gp, up, gate_osig, gate_rot_out, up_osig, up_osig_bit_off, up_rot_out,
-                            w2_isig, w2_rot_in, k_cols, r0 + 8192u + tile * 128u, lane, x2);
-                        fitq2_swiglu_load_unrot128_group(
+                            w2_isig, w2_rot_in, k_cols, r0 + 8192u + tile * 128u, lane, x2, clamp_limit);
+                        fitq2_swiglu_load_unrot128_group<Clamped>(
                             gp, up, gate_osig, gate_rot_out, up_osig, up_osig_bit_off, up_rot_out,
-                            w2_isig, w2_rot_in, k_cols, r0 + 12288u + tile * 128u, lane, x3);
+                            w2_isig, w2_rot_in, k_cols, r0 + 12288u + tile * 128u, lane, x3, clamp_limit);
                     }
                     #pragma unroll
                     for (uint32_t i = 0u; i < 4u; ++i) {
@@ -1170,10 +1187,13 @@ static inline void fitq2_swiglu_quant_a8_blk128_core(
     }
 }
 
-kernel void hix2_fitq2_swiglu_quant_a8_blk128(
-    constant Hix2FitqSwigluQuantA8Args& args [[buffer(0)]],
-    uint3 tg_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
+template <bool Clamped>
+static inline void fitq2_swiglu_quant_a8_blk128_entry(
+    constant Hix2FitqSwigluQuantA8Args& args,
+    uint3 tg_id,
+    uint tid,
+    threadgroup float* tg_buf,
+    float clamp_limit) {
     const uint32_t p = tg_id.x;
     if (p >= args.n_pairs) return;
     const uint32_t k_cols = args.k_cols;
@@ -1211,12 +1231,27 @@ kernel void hix2_fitq2_swiglu_quant_a8_blk128(
         w2_isig = (d2->sign_in_va != 0ull) ? reinterpret_cast<device const uint32_t*>(d2->sign_in_va) : nullptr;
     }
 
-    threadgroup float tg_buf[4096];
-    fitq2_swiglu_quant_a8_blk128_core(
+    fitq2_swiglu_quant_a8_blk128_core<Clamped>(
         args.gate_up_va, args.out_i8_va, args.out_sc_va, args.out_sum_va,
         p, k_cols, k_blk, stride,
         w13_osig, w13_rot_out, w13_osig, k_cols, w13_rot_out,
-        w2_isig, w2_rot_in, tid, tg_buf);
+        w2_isig, w2_rot_in, tid, tg_buf, clamp_limit);
+}
+
+kernel void hix2_fitq2_swiglu_quant_a8_blk128(
+    constant Hix2FitqSwigluQuantA8Args& args [[buffer(0)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float tg_buf[4096];
+    fitq2_swiglu_quant_a8_blk128_entry<false>(args, tg_id, tid, tg_buf, 0.0f);
+}
+
+kernel void hix2_fitq2_clamped_swiglu_quant_a8_blk128(
+    constant Hix2FitqClampedSwigluQuantA8Args& args [[buffer(0)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float tg_buf[4096];
+    fitq2_swiglu_quant_a8_blk128_entry<true>(args.swiglu, tg_id, tid, tg_buf, args.limit);
 }
 
 kernel void hix2_fitq2_swiglu_quant_a8_blk128_dual(

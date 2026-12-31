@@ -541,7 +541,7 @@ pub fn validateRunnerConfigEx(
     allow_no_engram: bool,
     backend_kind: hal.BackendKind,
 ) !void {
-    const is_native_fitq2 = mc.quant_format == .fitq and mc.quant_version == 2 and backend_kind == .kfd_aql;
+    const is_native_fitq2 = mc.quant_format == .fitq and mc.quant_version == 2 and (backend_kind == .kfd_aql or backend_kind == .metal);
     if (!is_native_fitq2 and !mc.quant_format.isHi2V6() and !mc.quant_format.isMxfp() and !mc.quant_format.isTrellisMx()) {
         return error.UnsupportedQuantMethod;
     }
@@ -710,7 +710,9 @@ pub const KvState = struct {
         const backup_bytes = @as(usize, mc.num_hidden_layers) * max_v * kv_dim * 2 +
             n_owners * max_v * kv_dim * 2 * 2 + 1024;
         const use_ring = (rcfg.kv_resident_tokens > 0) and (backend_kind != .metal) and (backend_kind != .cpu);
-        const use_rkv = (!use_ring) and (backend_kind != .metal) and isMlaRkvSupported(rcfg.kv_mode, @intCast(kv_dim), mc.qk_rope_head_dim);
+        const use_rkv = (!use_ring) and (backend_kind != .cpu) and
+            isMlaRkvSupported(rcfg.kv_mode, @intCast(kv_dim), mc.qk_rope_head_dim) and
+            (backend_kind != .metal or (kv_dim == 512 and mc.qk_rope_head_dim == 64));
         const use_kv_i8 = (!use_ring) and (!use_rkv) and rcfg.kv_i8 and (backend_kind != .metal) and ((kv_dim & 31) == 0);
         const main_rb: usize = kvMainRowBytesForMode(@intCast(kv_dim), mc.qk_rope_head_dim, if (use_rkv) rcfg.kv_mode else .fp16, use_kv_i8);
         var comp_bytes: usize = 0;
@@ -801,7 +803,9 @@ pub const KvState = struct {
         const max_v: usize = mtp_mod.MAX_DRAFT_BLOCK + 1;
         const n_owners: usize = @min(@as(usize, @max(mc.kv_source_layer_ids_len, 1)), 16);
         const use_ring = (rcfg.kv_resident_tokens > 0) and !is_mtl and !is_cpu;
-        const use_rkv = (!use_ring) and !is_mtl and isMlaRkvSupported(rcfg.kv_mode, @intCast(kv_dim), mc.qk_rope_head_dim);
+        const use_rkv = (!use_ring) and !is_cpu and
+            isMlaRkvSupported(rcfg.kv_mode, @intCast(kv_dim), mc.qk_rope_head_dim) and
+            (!is_mtl or (kv_dim == 512 and mc.qk_rope_head_dim == 64));
         const use_kv_i8 = (!use_ring) and (!use_rkv) and rcfg.kv_i8 and !is_mtl and ((kv_dim & 31) == 0);
         const eff_kv_mode: kv_pager.KvCacheMode = if (use_rkv) rcfg.kv_mode else if (use_kv_i8) .int8_per32 else .fp16;
         const main_rb: u32 = kvMainRowBytesForMode(@intCast(kv_dim), mc.qk_rope_head_dim, if (use_rkv) rcfg.kv_mode else .fp16, use_kv_i8);
@@ -1472,6 +1476,21 @@ pub const Ds41Kernels = struct {
         }
 
         if (is_metal) {
+            try kernel_bundle.loadOptionalInto(&out, device, mla_mod, .{
+                .sparse_mla_splitk_reduce = "hix2_ds41_sparse_mla_splitk_reduce",
+                .kv_quant_rkv = "hix2_ds41_kv_quant_rkv",
+                .kv_quant_fp8_e4m3 = "hix2_ds41_kv_quant_fp8_e4m3",
+                .kv_quant_fp8_e5m2 = "hix2_ds41_kv_quant_fp8_e5m2",
+                .sparse_mla_rkv_8b = "hix2_ds41_sparse_mla_rkv_8b",
+                .sparse_mla_rkv_8b_gen = "hix2_ds41_sparse_mla_rkv_8b_gen",
+                .sparse_mla_rkv_8b_pf_sdot4 = "hix2_ds41_sparse_mla_rkv_8b_pf_sdot4",
+                .sparse_mla_rkv_6b = "hix2_ds41_sparse_mla_rkv_6b",
+                .sparse_mla_rkv_5b = "hix2_ds41_sparse_mla_rkv_5b",
+                .sparse_mla_rkv_4b = "hix2_ds41_sparse_mla_rkv_4b",
+                .sparse_mla_rkv_hi4 = "hix2_ds41_sparse_mla_rkv_hi4",
+                .sparse_mla_rkv_fp8_e4m3 = "hix2_ds41_sparse_mla_rkv_fp8_e4m3",
+                .sparse_mla_rkv_fp8_e5m2 = "hix2_ds41_sparse_mla_rkv_fp8_e5m2",
+            }, .allow_missing);
             out.metal = try test_ops.MetalKernels.load(allocator, io, device, hsaco_dir);
             if (qmode == .trellismx) {
                 const tm_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_trellismx.hsaco");
@@ -2813,10 +2832,10 @@ pub const Runner = struct {
             const cand_cap = @min(max_comp_len, @as(usize, mc.candidate_topk_blocks) * @as(usize, mc.candidate_block_size));
             tot += m * cand_cap * 4 + m * 4 + 512; // compact cand_idx + cand_cnt
         }
+        tot += m * @as(usize, mc.head_dim) * 2 + 256; // comp_kv_stage_va for kv_i8 / rkv / ring
         if (!is_metal) {
             tot += m * h + m * 4 + 512; // router_x_i8 + router_x_sc
             tot += m * @as(usize, mc.indexer_n_heads) * @as(usize, mc.indexer_head_dim) + m * @as(usize, mc.indexer_n_heads) * 4 + 512; // q_idx_i8 + q_idx_sc
-            tot += m * @as(usize, mc.head_dim) * 2 + 256; // comp_kv_stage_va for kv_i8 / ring
             tot += @as(usize, megakernel.MEGA_MAX_M) * @as(usize, megakernel.MEGA_MAX_CTAS) * 4 * 2 + 512; // mega argmax val/idx
         }
         const sel_alloc_rows: usize = computeSelAllocRows(m, @max(tp_world, 1));
@@ -3030,9 +3049,7 @@ pub const Runner = struct {
                     if (el.wkv == .fitq2) engram_fitq_k = @max(engram_fitq_k, el.wkv.fitq2.desc.k_cols);
                 }
             }
-            if (needs_fitq2_experts and is_metal) return error.UnsupportedFitq2DeepSeekBackend;
             const dense_fitq_k: u32 = denseFitq2MaxK(w_r);
-            if (dense_fitq_k > 0 and is_metal) return error.UnsupportedFitq2DeepSeekBackend;
             const fitq2_kernels: ?fitq_loader_common.Fitq2Kernels = if (needs_fitq2_experts or engram_fitq_k > 0 or dense_fitq_k > 0)
                 try fitq_loader_common.Fitq2Kernels.load(allocator, io, device, dev_i, hsaco_dir)
             else
@@ -3209,7 +3226,7 @@ pub const Runner = struct {
             const grouped_va = (try arena.alloc(m * o_tot_loc * 2, 256)).va;
             const delta_va = (try arena.alloc(m * h * 2, 256)).va;
             const comp_kv_tmp_va = (try arena.alloc(m * mc.head_dim * 2, 256)).va;
-            const comp_kv_stage_va: u64 = if (!is_metal) (try arena.alloc(m * mc.head_dim * 2, 256)).va else 0;
+            const comp_kv_stage_va: u64 = (try arena.alloc(m * mc.head_dim * 2, 256)).va;
             const comp_gate_tmp_va = (try arena.alloc(m * mc.head_dim * 2, 256)).va;
             const span_eids_s: VramSlice = if (span_cap_n >= 2) try arena.alloc(span_cap_n * span_sub_eids_bytes, 256) else .{ .va = 0, .offset = 0, .size = 0 };
             const span_eweights_s: VramSlice = if (span_cap_n >= 2) try arena.alloc(span_cap_n * span_sub_eweights_bytes, 256) else .{ .va = 0, .offset = 0, .size = 0 };
@@ -8045,7 +8062,81 @@ pub const Runner = struct {
         var did_ring_win_store: bool = false;
         var did_ring_spotlight: bool = false;
 
-        if (mtl != null and mtl.?.kv_quant_i8_g32 != null and mtl.?.sparse_mla_mqa_i8_nax != null and head_dim == 512 and
+        if (rkv.main_kv_is_rkv and (self.is_metal or head_dim <= 512)) {
+            const rkv_mla_k = (switch (rkv.kv_mode) {
+                .hi2_8b => if (head_dim == 512 and mc.qk_rope_head_dim == 64)
+                    (if (slot_m > 8) (rk.k.sparse_mla_rkv_8b_pf_sdot4 orelse rk.k.sparse_mla_rkv_8b) else rk.k.sparse_mla_rkv_8b)
+                else
+                    rk.k.sparse_mla_rkv_8b_gen,
+                .hi2_6b => rk.k.sparse_mla_rkv_6b,
+                .hi2_5b => rk.k.sparse_mla_rkv_5b,
+                .hi2_4b => rk.k.sparse_mla_rkv_4b,
+                .hi4_kv => rk.k.sparse_mla_rkv_hi4,
+                .fp8_e4m3 => rk.k.sparse_mla_rkv_fp8_e4m3,
+                .fp8_e5m2 => rk.k.sparse_mla_rkv_fp8_e5m2,
+                else => null,
+            }) orelse return error.MissingRkvKernel;
+            const split_k: u32 = selectMlaSplitK(rk.live_cus, n_heads_loc, slot_m, idx_topk, rk.mla_max_split_k);
+            const eff_split_k: u32 = if (slot_m <= 8 and rk.k.sparse_mla_splitk_reduce != null) split_k else 1;
+            const main_va_rkv = if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0;
+            const sink_va_rkv = if (kv_owner_opt) |ko| rkv.main_kv_sink_vas[ko] else 0;
+            const rkv_args = abi.Hix2Ds41SparseMlaRkvArgs{
+                .q_va = slot_q_va,
+                .window_va = win_layer_va,
+                .recent_kv_va = slot_kv_va,
+                .main_kv_va = main_va_rkv,
+                .sink_kv_va = sink_va_rkv,
+                .selected_va = sel_base_va,
+                .sink_va = lay.attn_sink_va,
+                .out_va = slot_o_va,
+                .partial_o_va = rk.mla_part_o_va,
+                .partial_lse_va = rk.mla_part_lse_va,
+                .m_tokens = slot_m,
+                .start_pos = slot_pos,
+                .n_heads = n_heads_loc,
+                .head_dim = head_dim,
+                .rope_dim = mc.qk_rope_head_dim,
+                .window_cap = slot_kv.window_cap,
+                .ratio = ratio,
+                .selected_k = idx_topk,
+                .selected_stride = idx_topk,
+                .prefill_kv_len = slot_m,
+                .split_k = eff_split_k,
+                .scale = mla_scale,
+                .kv_mode = @backingInt(rkv.kv_mode),
+                .row_bytes = rkv.main_kv_row_bytes,
+                .sink_rows = @intCast(RKV_SINK_ROWS),
+                .pad0 = 0,
+            };
+            try self.sub(rk, rkv_mla_k, .{ (n_heads_loc + 7) / 8, slot_m, eff_split_k }, .{ 256, 1, 1 }, rkv_args);
+            if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_rkv_pos });
+            if (eff_split_k > 1) {
+                const red_args = abi.Hix2Ds41SparseMlaMqaArgs{
+                    .q_va = slot_q_va,
+                    .window_va = win_layer_va,
+                    .recent_kv_va = slot_kv_va,
+                    .main_kv_va = main_va_rkv,
+                    .selected_va = sel_base_va,
+                    .sink_va = lay.attn_sink_va,
+                    .out_va = slot_o_va,
+                    .partial_o_va = rk.mla_part_o_va,
+                    .partial_lse_va = rk.mla_part_lse_va,
+                    .m_tokens = slot_m,
+                    .start_pos = slot_pos,
+                    .n_heads = n_heads_loc,
+                    .head_dim = head_dim,
+                    .window_cap = slot_kv.window_cap,
+                    .ratio = ratio,
+                    .selected_k = idx_topk,
+                    .selected_stride = idx_topk,
+                    .prefill_kv_len = slot_m,
+                    .split_k = eff_split_k,
+                    .scale = mla_scale,
+                    .pad0 = 0,
+                };
+                try self.sub(rk, rk.k.sparse_mla_splitk_reduce.?, .{ n_heads_loc, slot_m, 1 }, .{ 256, 1, 1 }, red_args);
+            }
+        } else if (mtl != null and mtl.?.kv_quant_i8_g32 != null and mtl.?.sparse_mla_mqa_i8_nax != null and head_dim == 512 and
             (kv_owner_opt == null or rkv.main_kv_i8_vas[kv_owner_opt.?] != 0))
         {
             const split_k: u32 = if (slot_m == 1) 16 else if (slot_m <= 8) 8 else 1;
@@ -8302,80 +8393,6 @@ pub const Runner = struct {
                     m_off += sub_m;
                 }
                 if (need_mid_win_store) did_ring_win_store = true;
-            } else if (rkv.main_kv_is_rkv) {
-                const rkv_mla_k = (switch (rkv.kv_mode) {
-                    .hi2_8b => if (head_dim == 512 and mc.qk_rope_head_dim == 64)
-                        (if (slot_m > 8) (rk.k.sparse_mla_rkv_8b_pf_sdot4 orelse rk.k.sparse_mla_rkv_8b) else rk.k.sparse_mla_rkv_8b)
-                    else
-                        rk.k.sparse_mla_rkv_8b_gen,
-                    .hi2_6b => rk.k.sparse_mla_rkv_6b,
-                    .hi2_5b => rk.k.sparse_mla_rkv_5b,
-                    .hi2_4b => rk.k.sparse_mla_rkv_4b,
-                    .hi4_kv => rk.k.sparse_mla_rkv_hi4,
-                    .fp8_e4m3 => rk.k.sparse_mla_rkv_fp8_e4m3,
-                    .fp8_e5m2 => rk.k.sparse_mla_rkv_fp8_e5m2,
-                    else => null,
-                }) orelse return error.MissingRkvKernel;
-                const split_k: u32 = selectMlaSplitK(rk.live_cus, n_heads_loc, slot_m, idx_topk, rk.mla_max_split_k);
-                const eff_split_k: u32 = if (slot_m <= 8) split_k else 1;
-                const main_va_rkv = if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0;
-                const sink_va_rkv = if (kv_owner_opt) |ko| rkv.main_kv_sink_vas[ko] else 0;
-                const rkv_args = abi.Hix2Ds41SparseMlaRkvArgs{
-                    .q_va = slot_q_va,
-                    .window_va = win_layer_va,
-                    .recent_kv_va = slot_kv_va,
-                    .main_kv_va = main_va_rkv,
-                    .sink_kv_va = sink_va_rkv,
-                    .selected_va = sel_base_va,
-                    .sink_va = lay.attn_sink_va,
-                    .out_va = slot_o_va,
-                    .partial_o_va = rk.mla_part_o_va,
-                    .partial_lse_va = rk.mla_part_lse_va,
-                    .m_tokens = slot_m,
-                    .start_pos = slot_pos,
-                    .n_heads = n_heads_loc,
-                    .head_dim = head_dim,
-                    .rope_dim = mc.qk_rope_head_dim,
-                    .window_cap = slot_kv.window_cap,
-                    .ratio = ratio,
-                    .selected_k = idx_topk,
-                    .selected_stride = idx_topk,
-                    .prefill_kv_len = slot_m,
-                    .split_k = eff_split_k,
-                    .scale = mla_scale,
-                    .kv_mode = @backingInt(rkv.kv_mode),
-                    .row_bytes = rkv.main_kv_row_bytes,
-                    .sink_rows = @intCast(RKV_SINK_ROWS),
-                    .pad0 = 0,
-                };
-                try self.sub(rk, rkv_mla_k, .{ (n_heads_loc + 7) / 8, slot_m, eff_split_k }, .{ 256, 1, 1 }, rkv_args);
-                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_rkv_pos });
-                if (eff_split_k > 1) {
-                    const red_args = abi.Hix2Ds41SparseMlaMqaArgs{
-                        .q_va = slot_q_va,
-                        .window_va = win_layer_va,
-                        .recent_kv_va = slot_kv_va,
-                        .main_kv_va = main_va_rkv,
-                        .selected_va = sel_base_va,
-                        .sink_va = lay.attn_sink_va,
-                        .out_va = slot_o_va,
-                        .partial_o_va = rk.mla_part_o_va,
-                        .partial_lse_va = rk.mla_part_lse_va,
-                        .m_tokens = slot_m,
-                        .start_pos = slot_pos,
-                        .n_heads = n_heads_loc,
-                        .head_dim = head_dim,
-                        .window_cap = slot_kv.window_cap,
-                        .ratio = ratio,
-                        .selected_k = idx_topk,
-                        .selected_stride = idx_topk,
-                        .prefill_kv_len = slot_m,
-                        .split_k = eff_split_k,
-                        .scale = mla_scale,
-                        .pad0 = 0,
-                    };
-                    try self.sub(rk, rk.k.sparse_mla_splitk_reduce.?, .{ n_heads_loc, slot_m, 1 }, .{ 256, 1, 1 }, red_args);
-                }
             } else {
                 if (li == 0) rk.mat_kv_valid = false;
                 const split_k: u32 = selectMlaSplitK(rk.live_cus, n_heads_loc, slot_m, idx_topk, rk.mla_max_split_k);
@@ -11613,7 +11630,7 @@ pub const Runner = struct {
                 const rk = &self.ranks[0];
                 const lay = &rk.w.layers[li];
                 switch (lay.experts) {
-                    .fitq2 => return error.UnsupportedFitq2DeepSeekBackend,
+                    .fitq2 => |bank| try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, mc.swiglu_limit, rk.eids_va, bank.n_experts_local, pairs, false, null),
                     .trellismx => |tb| {
                         const inter_loc = tb.w1_rows_local;
                         const max_act_u = @min(pairs, ne);

@@ -1,5 +1,6 @@
 // HIX2-KIR-METAL: DeepSeek-V4.1 Sparse MLA (YaRN tail RoPE, SWA Window, 2:1 Compressor, Indexer Top-K, Sparse Attention)
 #include "../common/hix2_metal_common.h"
+#include "../common/hix2_metal_rkv_gqa.h"
 
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400) && defined(__HAVE_TENSOR__)
 #include <metal_tensor>
@@ -1327,23 +1328,28 @@ kernel void hix2_ds41_sparse_mla_splitk_reduce(
     }
     float tot_d = exp(reinterpret_cast<device const float*>(a.sink_va)[head] - max_h);
     float acc0 = 0.0f, acc1 = 0.0f;
+    const uint64_t hd = (a.head_dim > 0u) ? uint64_t(a.head_dim) : 512ull;
     device const float* po_base = reinterpret_cast<device const float*>(a.partial_o_va) +
-        (uint64_t(m) * split_k * a.n_heads + head) * 512ull;
-    const uint64_t sp_stride = uint64_t(a.n_heads) * 512ull;
+        (uint64_t(m) * split_k * a.n_heads + head) * hd;
+    const uint64_t sp_stride = uint64_t(a.n_heads) * hd;
     for (uint32_t s = 0u; s < split_k; ++s) {
         const float2 lse = lse_ptr[uint64_t(s) * a.n_heads];
         if (lse.y > 0.0f) {
             const float w = exp(lse.x - max_h);
             tot_d += lse.y * w;
-            acc0 += po_base[uint64_t(s) * sp_stride + d0 + 0u] * w;
-            acc1 += po_base[uint64_t(s) * sp_stride + d0 + 1u] * w;
+            if (d0 + 1u < hd) {
+                acc0 += po_base[uint64_t(s) * sp_stride + d0 + 0u] * w;
+                acc1 += po_base[uint64_t(s) * sp_stride + d0 + 1u] * w;
+            }
         }
     }
-    const float inv_d = 1.0f / tot_d;
-    device uint16_t* out_row = reinterpret_cast<device uint16_t*>(a.out_va) +
-        (uint64_t(m) * a.n_heads + head) * 512ull;
-    out_row[d0 + 0u] = hix2_f2h_bits(acc0 * inv_d);
-    out_row[d0 + 1u] = hix2_f2h_bits(acc1 * inv_d);
+    if (d0 + 1u < hd) {
+        const float inv_d = 1.0f / tot_d;
+        device uint16_t* out_row = reinterpret_cast<device uint16_t*>(a.out_va) +
+            (uint64_t(m) * a.n_heads + head) * hd;
+        out_row[d0 + 0u] = hix2_f2h_bits(acc0 * inv_d);
+        out_row[d0 + 1u] = hix2_f2h_bits(acc1 * inv_d);
+    }
 }
 
 kernel void hix2_ds41_copy_rows(
@@ -3221,3 +3227,874 @@ kernel void hix2_ds41_sparse_mla_mqa_i8_nax_64h(
     }
 }
 #endif
+
+// ============================================================================
+// DeepSeek-V4.1 Sparse MLA HI2-KV / HI4-KV / FP8 (E4M3FN + E5M2)
+// Reuses kernels/metal/common/hix2_metal_rkv{,_gqa}.h (zero copy-paste).
+// Mirrors kernels/hip/deepseek41/dsv41_rkv_mla.hip:
+//   - Exact FP16 k_pe tail (last rope_dim dims, 16 B-aligned).
+//   - Exact FP16 SWA window (Phase 1a) + S4 sink rows (Phase 1b) before FWHT-32.
+//   - Double-buffered TG tiles in rotated FWHT-32 basis (Phase 2, <= 9.7 KiB TG).
+// ============================================================================
+
+namespace hix2_ds41_rkv {
+
+using namespace hix2_metal;
+
+constant constexpr uint32_t kTileKeys = 8u;
+constant constexpr uint32_t kMaxSinkRows = 4u;
+constant constexpr uint32_t kFp8HeadDim = 512u;
+constant constexpr uint32_t kFp8RopeDim = 64u;
+constant constexpr uint32_t kFp8CGrp = 14u;
+
+static inline float exp_f32(float x) {
+    return metal::exp2(x * 1.4426950408889634f);
+}
+
+static inline uint32_t k_pe_off(uint32_t kv_mode, uint32_t c_dim) {
+    const uint32_t c_bytes = rkv_record_bytes(kv_mode, c_dim);
+    return (c_bytes + 15u) & ~15u;
+}
+
+static inline bool valid_geom(uint32_t head_dim, uint32_t rope_dim, uint32_t kv_mode) {
+    // Metal DSv4.1 RKV kernels and LDS tiles are sized for head_dim=512, rope_dim=64 (c_dim=448).
+    if (head_dim != 512u || rope_dim != 64u) return false;
+    const uint32_t bits = rkv_mode_bits(kv_mode);
+    return (bits == 8u || bits == 6u || bits == 5u || bits == 4u);
+}
+
+template <uint32_t Bits>
+static inline constexpr uint32_t mode_for_bits() {
+    return (Bits == 8u) ? kRkvModeHi2_8b
+         : (Bits == 6u) ? kRkvModeHi2_6b
+         : (Bits == 5u) ? kRkvModeHi2_5b
+                        : kRkvModeHi2_4b;
+}
+
+// Row stride in u32 for head_dim=512, rope_dim=64 (c_dim=448).
+template <uint32_t Bits>
+static inline constexpr uint32_t lds_row_u32() {
+    return (Bits == 8u) ? 152u : (Bits == 6u) ? 124u : (Bits == 5u) ? 112u : 96u;
+}
+
+template <uint32_t Bits>
+struct RkvLds {
+    enum : uint32_t { kRowU32 = lds_row_u32<Bits>() };
+    union {
+        uint2 k_f16[kTileKeys][128];
+        uint32_t k_rkv[2][kTileKeys][kRowU32];
+    } u;
+    uint8_t valid[2][kTileKeys];
+    atomic_uint sink_cnt[kMaxSinkRows];
+};
+
+struct Fp8Lds {
+    union {
+        uint2 k_f16[kTileKeys][128];
+        uint32_t k_fp8[2][kTileKeys][128];
+    } u;
+    float row_sc[2][kTileKeys];
+    uint8_t valid[2][kTileKeys];
+    atomic_uint sink_cnt[kMaxSinkRows];
+};
+
+static inline uint8_t f32_to_e5m2_rne(float x) {
+    const uint16_t h = hix2_f2h_bits(x);
+    const uint32_t sign = (h >> 8) & 0x80u;
+    const uint32_t mag = h & 0x7FFFu;
+    if (mag > 0x7C00u) return uint8_t(sign | 0x7Fu);
+    if (mag == 0x7C00u) return uint8_t(sign | 0x7Bu);
+    const uint32_t round_bit = 0x7Fu + ((mag >> 8) & 1u);
+    uint32_t q = (mag + round_bit) >> 8;
+    if (q > 0x7Bu) q = 0x7Bu;
+    return uint8_t(sign | q);
+}
+
+static inline uint8_t f32_to_e4m3fn_rne(float x) {
+    const uint32_t bits = as_type<uint32_t>(x);
+    const uint32_t sign = (bits >> 24) & 0x80u;
+    const float ax = metal::abs(x);
+    if (!(ax > 0.0f)) return uint8_t(sign);
+    const float clamped = (ax > 448.0f) ? 448.0f : ax;
+    const uint32_t cb = as_type<uint32_t>(clamped);
+    const int32_t exp_unb = int32_t((cb >> 23) & 0xFFu) - 127;
+    if (exp_unb < -6) {
+        const uint32_t man = uint32_t(metal::rint(clamped * 512.0f));
+        return uint8_t(sign | ((man > 8u) ? 8u : man));
+    }
+    const int32_t e = exp_unb + 7;
+    const uint32_t frac23 = cb & 0x7FFFFFu;
+    const uint32_t round_add = 0x07FFFFu + ((frac23 >> 20) & 1u);
+    uint32_t q = (uint32_t(e) << 3) | (frac23 >> 20);
+    if ((frac23 & 0x0FFFFFu) > (0x0FFFFFu - round_add)) {
+        q += 1u;
+    }
+    if (q > 0x7Eu) q = 0x7Eu;
+    return uint8_t(sign | q);
+}
+
+static inline uint2 e5m2x4_to_h2_pair(uint32_t w) {
+    const uint32_t p0 = ((w & 0x000000FFu) << 8) | ((w & 0x0000FF00u) << 16);
+    const uint32_t p1 = ((w & 0x00FF0000u) >> 8) | (w & 0xFF000000u);
+    return uint2(p0, p1);
+}
+
+static inline uint2 e4m3x4_to_h2_pair_scaled(uint32_t w) {
+    const uint2 p = e5m2x4_to_h2_pair(w);
+    return uint2(
+        (p.x & 0x80008000u) | ((p.x & 0x7F007F00u) >> 1),
+        (p.y & 0x80008000u) | ((p.y & 0x7F007F00u) >> 1));
+}
+
+static inline void online_softmax_update(
+    float score, thread float& high, thread float& denom, thread float* acc, thread float& p) {
+    if (score > high) {
+        const float corr = exp_f32(high - score);
+        denom *= corr;
+        for (int i = 0; i < 16; ++i) acc[i] *= corr;
+        high = score;
+        p = 1.0f;
+    } else {
+        p = exp_f32(score - high);
+    }
+    denom += p;
+}
+
+static inline void phase1b_attend_sinks(
+    uint32_t sel_lo,
+    uint32_t sel_hi,
+    uint32_t sink_rows,
+    uint32_t head_dim,
+    device const int32_t* sel_ptr,
+    device const uint16_t* sink_kv_ptr,
+    threadgroup atomic_uint* s_sink_cnt,
+    bool active,
+    uint tid,
+    uint32_t lane,
+    float scale,
+    thread const uint2* qp,
+    thread float* acc,
+    thread float& high,
+    thread float& denom) {
+    if (sel_lo >= sel_hi || sink_kv_ptr == nullptr || sel_ptr == nullptr) return;
+    if (sink_rows <= kMaxSinkRows) {
+        if (tid < kMaxSinkRows) {
+            atomic_store_explicit(&s_sink_cnt[tid], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint32_t s_idx = sel_lo + tid; s_idx < sel_hi; s_idx += 256u) {
+            const int32_t crow = sel_ptr[s_idx];
+            if (crow >= 0 && uint32_t(crow) < sink_rows) {
+                atomic_fetch_add_explicit(&s_sink_cnt[uint32_t(crow)], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active) {
+            for (uint32_t r = 0u; r < sink_rows; ++r) {
+                const uint32_t cnt = atomic_load_explicit(&s_sink_cnt[r], memory_order_relaxed);
+                if (cnt == 0u) continue;
+                device const uint16_t* srow = sink_kv_ptr + uint64_t(r) * head_dim;
+                float dot = 0.0f;
+                uint2 kv_reg[4];
+                for (int b = 0; b < 4; ++b) {
+                    const uint32_t d = uint32_t(b) * 128u + lane * 4u;
+                    kv_reg[b] = (d + 3u < head_dim) ? *reinterpret_cast<device const uint2*>(srow + d) : uint2(0u, 0u);
+                    dot = hix2_dot2_u32(qp[b].x, kv_reg[b].x, dot);
+                    dot = hix2_dot2_u32(qp[b].y, kv_reg[b].y, dot);
+                }
+                const float score = rkv_wave_sum_asc_f32(dot) * scale;
+                for (uint32_t ci = 0u; ci < cnt; ++ci) {
+                    float p = 0.0f;
+                    online_softmax_update(score, high, denom, acc, p);
+                    for (int b = 0; b < 4; ++b) {
+                        float k0, k1, k2, k3;
+                        hix2_unpack_h2_word(kv_reg[b].x, k0, k1);
+                        hix2_unpack_h2_word(kv_reg[b].y, k2, k3);
+                        acc[b * 4 + 0] = metal::fma(p, k0, acc[b * 4 + 0]);
+                        acc[b * 4 + 1] = metal::fma(p, k1, acc[b * 4 + 1]);
+                        acc[b * 4 + 2] = metal::fma(p, k2, acc[b * 4 + 2]);
+                        acc[b * 4 + 3] = metal::fma(p, k3, acc[b * 4 + 3]);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (!active) return;
+    for (uint32_t s_idx = sel_lo; s_idx < sel_hi; ++s_idx) {
+        const int32_t crow = sel_ptr[s_idx];
+        if (crow < 0 || uint32_t(crow) >= sink_rows) continue;
+        device const uint16_t* srow = sink_kv_ptr + uint64_t(uint32_t(crow)) * head_dim;
+        float dot = 0.0f;
+        uint2 kv_reg[4];
+        for (int b = 0; b < 4; ++b) {
+            const uint32_t d = uint32_t(b) * 128u + lane * 4u;
+            kv_reg[b] = (d + 3u < head_dim) ? *reinterpret_cast<device const uint2*>(srow + d) : uint2(0u, 0u);
+            dot = hix2_dot2_u32(qp[b].x, kv_reg[b].x, dot);
+            dot = hix2_dot2_u32(qp[b].y, kv_reg[b].y, dot);
+        }
+        const float score = rkv_wave_sum_asc_f32(dot) * scale;
+        float p = 0.0f;
+        online_softmax_update(score, high, denom, acc, p);
+        for (int b = 0; b < 4; ++b) {
+            float k0, k1, k2, k3;
+            hix2_unpack_h2_word(kv_reg[b].x, k0, k1);
+            hix2_unpack_h2_word(kv_reg[b].y, k2, k3);
+            acc[b * 4 + 0] = metal::fma(p, k0, acc[b * 4 + 0]);
+            acc[b * 4 + 1] = metal::fma(p, k1, acc[b * 4 + 1]);
+            acc[b * 4 + 2] = metal::fma(p, k2, acc[b * 4 + 2]);
+            acc[b * 4 + 3] = metal::fma(p, k3, acc[b * 4 + 3]);
+        }
+    }
+}
+
+static inline void store_output_or_split(
+    constant Hix2Ds41SparseMlaRkvArgs& a,
+    uint32_t m, uint32_t sp, uint32_t split_k, uint32_t head, uint32_t lane,
+    thread const float* acc, float high, float denom) {
+    if (split_k > 1u) {
+        const uint64_t lse_idx = (uint64_t(m) * split_k + sp) * a.n_heads + head;
+        reinterpret_cast<device float2*>(a.partial_lse_va)[lse_idx] = (denom > 0.0f)
+            ? float2(high, denom)
+            : float2(-1.0e30f, 0.0f);
+        if (denom > 0.0f) {
+            device float* po_row = reinterpret_cast<device float*>(a.partial_o_va) +
+                lse_idx * uint64_t(a.head_dim);
+            for (int b = 0; b < 4; ++b) {
+                const uint32_t d = uint32_t(b) * 128u + lane * 4u;
+                if (d + 3u < a.head_dim) {
+                    *reinterpret_cast<device float4*>(po_row + d) = float4(
+                        acc[b * 4 + 0], acc[b * 4 + 1], acc[b * 4 + 2], acc[b * 4 + 3]);
+                }
+            }
+        }
+        return;
+    }
+    const float sink_val = reinterpret_cast<device const float*>(a.sink_va)[head];
+    const float max_high = metal::max(high, sink_val);
+    const float corr_w = (denom > 0.0f) ? exp_f32(high - max_high) : 0.0f;
+    const float tot_denom = exp_f32(sink_val - max_high) + ((denom > 0.0f) ? (denom * corr_w) : 0.0f);
+    const float scale_out = (tot_denom > 0.0f) ? (corr_w / tot_denom) : 0.0f;
+
+    device uint16_t* out_row = reinterpret_cast<device uint16_t*>(a.out_va) +
+        (uint64_t(m) * a.n_heads + head) * a.head_dim;
+    for (int b = 0; b < 4; ++b) {
+        const uint32_t d = uint32_t(b) * 128u + lane * 4u;
+        if (d + 3u < a.head_dim) {
+            *reinterpret_cast<device uint2*>(out_row + d) = uint2(
+                rkv_gqa_pack_h2(acc[b * 4 + 0] * scale_out, acc[b * 4 + 1] * scale_out),
+                rkv_gqa_pack_h2(acc[b * 4 + 2] * scale_out, acc[b * 4 + 3] * scale_out));
+        }
+    }
+}
+
+template <uint32_t Bits, bool FastCDim448>
+static inline void sparse_mla_rkv_impl(
+    constant Hix2Ds41SparseMlaRkvArgs& a,
+    uint3 bg,
+    uint tid,
+    threadgroup RkvLds<Bits>& lds) {
+    constexpr uint32_t kMode = mode_for_bits<Bits>();
+    constexpr uint32_t kRowU32 = lds_row_u32<Bits>();
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g_in_b = lane >> 3;
+    const uint32_t t = lane & 7u;
+    const uint32_t head = bg.x * 8u + wave;
+    const uint32_t m = bg.y;
+    const uint32_t sp = bg.z;
+    const uint32_t split_k = (a.split_k > 0u) ? a.split_k : 1u;
+    if (m >= a.m_tokens || sp >= split_k) return;
+    if (!valid_geom(a.head_dim, a.rope_dim, kMode)) return;
+    if constexpr (FastCDim448) {
+        if ((a.head_dim - a.rope_dim) != 448u) return;
+    }
+    const bool active = (head < a.n_heads);
+
+    const uint32_t c_dim = FastCDim448 ? 448u : (a.head_dim - a.rope_dim);
+    const uint32_t c_grp = c_dim >> 5;
+    const uint32_t pe_off = k_pe_off(kMode, c_dim);
+    const uint32_t min_rb = pe_off + a.rope_dim * 2u;
+    const uint32_t row_bytes = (a.row_bytes >= min_rb) ? a.row_bytes : min_rb;
+    const uint32_t row_u4 = row_bytes >> 4;
+    const uint32_t fp16_u4 = a.head_dim >> 3;
+    const bool fast_rkv_lds = (row_u4 <= (kRowU32 >> 2)) && ((a.main_kv_va & 15ull) == 0ull);
+
+    const uint32_t cur_pos = a.start_pos + m;
+    const uint32_t swa_count = ((cur_pos + 1u) < a.window_cap) ? (cur_pos + 1u) : a.window_cap;
+    const uint32_t swa_first = cur_pos + 1u - swa_count;
+
+    device const int32_t* sel_ptr = (a.selected_va != 0ull)
+        ? (reinterpret_cast<device const int32_t*>(a.selected_va) + uint64_t(m) * a.selected_stride)
+        : nullptr;
+    const uint32_t sel_avail = (a.ratio > 0u && sel_ptr != nullptr) ? ((cur_pos + 1u) / a.ratio) : 0u;
+    const uint32_t sel_count = (sel_avail < a.selected_k) ? sel_avail : a.selected_k;
+    const uint32_t total_keys = swa_count + sel_count;
+    const uint32_t chunk = (total_keys + split_k - 1u) / split_k;
+    const uint32_t k_start = sp * chunk;
+    const uint32_t k_end = ((k_start + chunk) < total_keys) ? (k_start + chunk) : total_keys;
+
+    uint2 qp[4];
+    float acc[16];
+    device const uint16_t* q_ptr = active
+        ? (reinterpret_cast<device const uint16_t*>(a.q_va) + (uint64_t(m) * a.n_heads + head) * a.head_dim)
+        : nullptr;
+    for (int b = 0; b < 4; ++b) {
+        const uint32_t d = uint32_t(b) * 128u + lane * 4u;
+        acc[b * 4 + 0] = 0.0f; acc[b * 4 + 1] = 0.0f;
+        acc[b * 4 + 2] = 0.0f; acc[b * 4 + 3] = 0.0f;
+        qp[b] = (active && d + 3u < a.head_dim) ? *reinterpret_cast<device const uint2*>(q_ptr + d) : uint2(0u, 0u);
+    }
+
+    float high = -1.0e30f;
+    float denom = 0.0f;
+
+    // Phase 1a: Exact FP16 sliding window.
+    const uint32_t swa_lo = (k_start < swa_count) ? k_start : swa_count;
+    const uint32_t swa_hi = (k_end < swa_count) ? k_end : swa_count;
+    if (swa_lo < swa_hi) {
+        device const uint16_t* win_ptr = reinterpret_cast<device const uint16_t*>(a.window_va);
+        device const uint16_t* rec_ptr = reinterpret_cast<device const uint16_t*>(a.recent_kv_va);
+        for (uint32_t k_base = swa_lo; k_base < swa_hi; k_base += kTileKeys) {
+            const uint32_t rem = swa_hi - k_base;
+            const uint32_t n_kt = (rem < kTileKeys) ? rem : kTileKeys;
+            if (wave < n_kt) {
+                const uint32_t kpos = swa_first + k_base + wave;
+                device const uint16_t* k_row = (a.prefill_kv_len > 0u && kpos >= a.start_pos)
+                    ? (rec_ptr + uint64_t(kpos - a.start_pos) * a.head_dim)
+                    : (win_ptr + uint64_t(kpos % a.window_cap) * a.head_dim);
+                for (uint32_t ui = lane; ui < 64u; ui += 32u) {
+                    *reinterpret_cast<threadgroup uint4*>(&lds.u.k_f16[wave][ui * 2u]) =
+                        (ui < fp16_u4) ? reinterpret_cast<device const uint4*>(k_row)[ui] : uint4(0u);
+                }
+                if (lane == 0u) lds.valid[0][wave] = 1u;
+            } else if (lane == 0u) {
+                lds.valid[0][wave] = 0u;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (active) {
+                for (uint32_t kt = 0u; kt < n_kt; ++kt) {
+                    if (lds.valid[0][kt] == 0u) continue;
+                    float dot = 0.0f;
+                    for (int b = 0; b < 4; ++b) {
+                        const uint2 kv = lds.u.k_f16[kt][uint32_t(b) * 32u + lane];
+                        dot = hix2_dot2_u32(qp[b].x, kv.x, dot);
+                        dot = hix2_dot2_u32(qp[b].y, kv.y, dot);
+                    }
+                    const float score = rkv_wave_sum_asc_f32(dot) * a.scale;
+                    float p = 0.0f;
+                    online_softmax_update(score, high, denom, acc, p);
+                    for (int b = 0; b < 4; ++b) {
+                        const uint2 kv = lds.u.k_f16[kt][uint32_t(b) * 32u + lane];
+                        float k0, k1, k2, k3;
+                        hix2_unpack_h2_word(kv.x, k0, k1);
+                        hix2_unpack_h2_word(kv.y, k2, k3);
+                        acc[b * 4 + 0] = metal::fma(p, k0, acc[b * 4 + 0]);
+                        acc[b * 4 + 1] = metal::fma(p, k1, acc[b * 4 + 1]);
+                        acc[b * 4 + 2] = metal::fma(p, k2, acc[b * 4 + 2]);
+                        acc[b * 4 + 3] = metal::fma(p, k3, acc[b * 4 + 3]);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    // Phase 1b: Exact FP16 S4 sink rows hoisted before FWHT-32 basis change.
+    const uint32_t sel_lo = (k_start > swa_count) ? (k_start - swa_count) : 0u;
+    const uint32_t sel_hi = (k_end > swa_count) ? (k_end - swa_count) : 0u;
+    device const uint16_t* sink_kv_ptr = (a.sink_kv_va != 0ull && a.sink_rows > 0u)
+        ? reinterpret_cast<device const uint16_t*>(a.sink_kv_va)
+        : nullptr;
+    phase1b_attend_sinks(
+        sel_lo, sel_hi, a.sink_rows, a.head_dim, sel_ptr, sink_kv_ptr,
+        lds.sink_cnt, active, tid, lane, a.scale, qp, acc, high, denom);
+
+    // Phase 2: Double-buffered compressed HI2-KV / HI4-KV rows in rotated FWHT-32 basis.
+    if (sel_lo < sel_hi && a.main_kv_va != 0ull && sel_ptr != nullptr) {
+        if (active) {
+            for (int b = 0; b < 4; ++b) {
+                const uint32_t g = uint32_t(b) * 4u + g_in_b;
+                if (g < c_grp) {
+                    float q0, q1, q2, q3;
+                    hix2_unpack_h2_word(qp[b].x, q0, q1);
+                    hix2_unpack_h2_word(qp[b].y, q2, q3);
+                    rkv_fwht32_fwd_b4(q0, q1, q2, q3, g, lane);
+                    qp[b] = uint2(rkv_gqa_pack_h2(q0, q1), rkv_gqa_pack_h2(q2, q3));
+                    rkv_fwht32_fwd_b4(acc[b * 4 + 0], acc[b * 4 + 1], acc[b * 4 + 2], acc[b * 4 + 3], g, lane);
+                }
+            }
+        }
+        device const uint8_t* main_ptr = reinterpret_cast<device const uint8_t*>(a.main_kv_va);
+        const uint32_t skip_sink = (sink_kv_ptr != nullptr) ? a.sink_rows : 0u;
+        const uint32_t n_u32 = row_bytes >> 2;
+
+        auto load_tile = [&](uint32_t buf, uint32_t s_idx) {
+            if (s_idx >= sel_hi) {
+                if (lane == 0u) lds.valid[buf][wave] = 0u;
+                return;
+            }
+            const int32_t crow = sel_ptr[s_idx];
+            if (crow < 0 || uint32_t(crow) < skip_sink) {
+                if (lane == 0u) lds.valid[buf][wave] = 0u;
+                return;
+            }
+            device const uint8_t* rec = main_ptr + uint64_t(uint32_t(crow)) * row_bytes;
+            if (fast_rkv_lds) {
+                for (uint32_t ui = lane; ui < row_u4; ui += 32u) {
+                    *reinterpret_cast<threadgroup uint4*>(&lds.u.k_rkv[buf][wave][ui * 4u]) =
+                        reinterpret_cast<device const uint4*>(rec)[ui];
+                }
+            } else {
+                for (uint32_t wi = lane; wi < n_u32; wi += 32u) {
+                    lds.u.k_rkv[buf][wave][wi] = reinterpret_cast<device const uint32_t*>(rec)[wi];
+                }
+            }
+            if (lane == 0u) lds.valid[buf][wave] = 1u;
+        };
+
+        load_tile(0u, sel_lo + wave);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint32_t cur_buf = 0u;
+        for (uint32_t s_base = sel_lo; s_base < sel_hi; s_base += kTileKeys) {
+            const uint32_t nxt_buf = cur_buf ^ 1u;
+            const bool has_next = (s_base + kTileKeys < sel_hi);
+            if (has_next) {
+                load_tile(nxt_buf, s_base + kTileKeys + wave);
+            }
+            if (active) {
+                const uint32_t rem = sel_hi - s_base;
+                const uint32_t n_kt = (rem < kTileKeys) ? rem : kTileKeys;
+                for (uint32_t kt = 0u; kt < n_kt; ++kt) {
+                    if (lds.valid[cur_buf][kt] == 0u) continue;
+                    threadgroup const uint8_t* rec = reinterpret_cast<threadgroup const uint8_t*>(&lds.u.k_rkv[cur_buf][kt][0]);
+                    threadgroup const uint16_t* pe_ptr = reinterpret_cast<threadgroup const uint16_t*>(rec + pe_off);
+                    uint2 kh2[4];
+                    float dot = 0.0f;
+                    for (int b = 0; b < 4; ++b) {
+                        const uint32_t g = uint32_t(b) * 4u + g_in_b;
+                        if (g < c_grp) {
+                            uint32_t kw = 0u;
+                            float sc = 0.0f;
+                            if constexpr (FastCDim448) {
+                                rkv_decode_x4_i8_tg<Bits, 448u>(rec, g, t, kw, sc);
+                            } else {
+                                kw = *reinterpret_cast<threadgroup const uint32_t*>(rec + g * 32u + t * 4u);
+                                sc = hix2_h_bits2f(reinterpret_cast<threadgroup const uint16_t*>(rec + c_dim)[g]);
+                            }
+                            kh2[b] = rkv_i8x4_to_h2_pair<Bits>(kw, sc);
+                        } else {
+                            const uint32_t pe_d = (g - c_grp) * 32u + t * 4u;
+                            kh2[b] = (pe_d + 3u < a.rope_dim)
+                                ? *reinterpret_cast<threadgroup const uint2*>(pe_ptr + pe_d)
+                                : uint2(0u, 0u);
+                        }
+                        dot = hix2_dot2_u32(qp[b].x, kh2[b].x, dot);
+                        dot = hix2_dot2_u32(qp[b].y, kh2[b].y, dot);
+                    }
+                    const float score = rkv_wave_sum_asc_f32(dot) * a.scale;
+                    float p = 0.0f;
+                    online_softmax_update(score, high, denom, acc, p);
+                    for (int b = 0; b < 4; ++b) {
+                        float k0, k1, k2, k3;
+                        hix2_unpack_h2_word(kh2[b].x, k0, k1);
+                        hix2_unpack_h2_word(kh2[b].y, k2, k3);
+                        acc[b * 4 + 0] = metal::fma(p, k0, acc[b * 4 + 0]);
+                        acc[b * 4 + 1] = metal::fma(p, k1, acc[b * 4 + 1]);
+                        acc[b * 4 + 2] = metal::fma(p, k2, acc[b * 4 + 2]);
+                        acc[b * 4 + 3] = metal::fma(p, k3, acc[b * 4 + 3]);
+                    }
+                }
+            }
+            if (has_next) threadgroup_barrier(mem_flags::mem_threadgroup);
+            cur_buf = nxt_buf;
+        }
+        if (active) {
+            for (int b = 0; b < 4; ++b) {
+                const uint32_t g = uint32_t(b) * 4u + g_in_b;
+                if (g < c_grp) {
+                    rkv_fwht32_inv_b4(acc[b * 4 + 0], acc[b * 4 + 1], acc[b * 4 + 2], acc[b * 4 + 3], g, lane);
+                }
+            }
+        }
+    }
+
+    if (!active) return;
+    store_output_or_split(a, m, sp, split_k, head, lane, acc, high, denom);
+}
+
+template <bool IsE4M3, bool IsRot>
+static inline void fp8_quant_512_64_impl(
+    constant Hix2Ds41KvQuantRkvArgs& a,
+    uint3 bg,
+    uint tid,
+    threadgroup float* s_x,
+    threadgroup float* s_max) {
+    const uint32_t row = bg.x;
+    if (row >= a.n_rows || tid >= 256u) return;
+    if (a.head_dim != kFp8HeadDim || a.rope_dim != kFp8RopeDim) return;
+
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t min_rb = IsE4M3 ? 528u : 512u;
+    const uint32_t row_bytes = (a.row_bytes >= min_rb) ? a.row_bytes : min_rb;
+    const uint32_t src_stride = (a.src_stride > 0u) ? a.src_stride : kFp8HeadDim;
+
+    device const uint16_t* src = reinterpret_cast<device const uint16_t*>(a.src_f16_va) + uint64_t(row) * src_stride;
+    device uint8_t* dst = reinterpret_cast<device uint8_t*>(a.dst_rkv_va) + uint64_t(row) * row_bytes;
+
+    const uint32_t d0 = tid * 2u;
+    const uint16_t h0 = src[d0 + 0u];
+    const uint16_t h1 = src[d0 + 1u];
+
+    const uint32_t logical_row = a.row_start + row;
+    if (a.sink_f16_va != 0ull && logical_row < kMaxSinkRows) {
+        device uint16_t* srow = reinterpret_cast<device uint16_t*>(a.sink_f16_va) +
+            uint64_t(logical_row) * kFp8HeadDim;
+        srow[d0 + 0u] = h0;
+        srow[d0 + 1u] = h1;
+    }
+
+    float v0 = hix2_h_bits2f(h0);
+    float v1 = hix2_h_bits2f(h1);
+
+    if constexpr (IsRot) {
+        s_x[d0 + 0u] = v0;
+        s_x[d0 + 1u] = v1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint32_t g0 = wave;
+        if (g0 < kFp8CGrp) {
+            s_x[g0 * 32u + lane] = rkv_fwht32_fwd(s_x[g0 * 32u + lane], lane, g0);
+        }
+        const uint32_t g1 = wave + 8u;
+        if (g1 < kFp8CGrp) {
+            s_x[g1 * 32u + lane] = rkv_fwht32_fwd(s_x[g1 * 32u + lane], lane, g1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        v0 = s_x[d0 + 0u];
+        v1 = s_x[d0 + 1u];
+    }
+
+    if constexpr (IsE4M3) {
+        float am = metal::max(metal::abs(v0), metal::abs(v1));
+        am = rkv_wave_max_f32(am);
+        if (lane == 0u) s_max[wave] = am;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float m = s_max[0];
+            for (int w = 1; w < 8; ++w) m = metal::max(m, s_max[w]);
+            const float sc = (m > 0.0f) ? (m * (1.0f / 448.0f)) : 1.0f;
+            uint16_t sc_h = hix2_f2h_bits(sc);
+            if (m > 0.0f && (sc_h & 0x7FFFu) == 0u) sc_h = 0x0001u;
+            reinterpret_cast<device uint16_t*>(dst + 512u)[0] = sc_h;
+            const float sc_f = hix2_h_bits2f(sc_h);
+            s_max[0] = (m > 0.0f && sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv = s_max[0];
+        dst[d0 + 0u] = f32_to_e4m3fn_rne(v0 * inv);
+        dst[d0 + 1u] = f32_to_e4m3fn_rne(v1 * inv);
+    } else {
+        dst[d0 + 0u] = f32_to_e5m2_rne(v0);
+        dst[d0 + 1u] = f32_to_e5m2_rne(v1);
+    }
+}
+
+template <bool IsE4M3, bool IsRot>
+static inline void fp8_mla_512_64_impl(
+    constant Hix2Ds41SparseMlaRkvArgs& a,
+    uint3 bg,
+    uint tid,
+    threadgroup Fp8Lds& lds) {
+    constexpr uint32_t kMinRowBytes = IsE4M3 ? 528u : 512u;
+    const uint32_t row_bytes = (a.row_bytes >= kMinRowBytes) ? a.row_bytes : kMinRowBytes;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g_in_b = lane >> 3;
+    const uint32_t head = bg.x * 8u + wave;
+    const uint32_t m = bg.y;
+    const uint32_t sp = bg.z;
+    const uint32_t split_k = (a.split_k > 0u) ? a.split_k : 1u;
+    if (m >= a.m_tokens || sp >= split_k) return;
+    if (a.head_dim != kFp8HeadDim || a.rope_dim != kFp8RopeDim) return;
+    const bool active = (head < a.n_heads);
+
+    const uint32_t cur_pos = a.start_pos + m;
+    const uint32_t swa_count = ((cur_pos + 1u) < a.window_cap) ? (cur_pos + 1u) : a.window_cap;
+    const uint32_t swa_first = cur_pos + 1u - swa_count;
+
+    device const int32_t* sel_ptr = (a.selected_va != 0ull)
+        ? (reinterpret_cast<device const int32_t*>(a.selected_va) + uint64_t(m) * a.selected_stride)
+        : nullptr;
+    const uint32_t sel_avail = (a.ratio > 0u && sel_ptr != nullptr) ? ((cur_pos + 1u) / a.ratio) : 0u;
+    const uint32_t sel_count = (sel_avail < a.selected_k) ? sel_avail : a.selected_k;
+    const uint32_t total_keys = swa_count + sel_count;
+    const uint32_t chunk = (total_keys + split_k - 1u) / split_k;
+    const uint32_t k_start = sp * chunk;
+    const uint32_t k_end = ((k_start + chunk) < total_keys) ? (k_start + chunk) : total_keys;
+
+    uint2 qp[4];
+    float acc[16];
+    device const uint16_t* q_ptr = active
+        ? (reinterpret_cast<device const uint16_t*>(a.q_va) + (uint64_t(m) * a.n_heads + head) * kFp8HeadDim)
+        : nullptr;
+    for (int b = 0; b < 4; ++b) {
+        const uint32_t d = uint32_t(b) * 128u + lane * 4u;
+        acc[b * 4 + 0] = 0.0f; acc[b * 4 + 1] = 0.0f;
+        acc[b * 4 + 2] = 0.0f; acc[b * 4 + 3] = 0.0f;
+        qp[b] = active ? *reinterpret_cast<device const uint2*>(q_ptr + d) : uint2(0u, 0u);
+    }
+
+    float high = -1.0e30f;
+    float denom = 0.0f;
+
+    // Phase 1a: Exact FP16 sliding window.
+    const uint32_t swa_lo = (k_start < swa_count) ? k_start : swa_count;
+    const uint32_t swa_hi = (k_end < swa_count) ? k_end : swa_count;
+    if (swa_lo < swa_hi) {
+        device const uint16_t* win_ptr = reinterpret_cast<device const uint16_t*>(a.window_va);
+        device const uint16_t* rec_ptr = reinterpret_cast<device const uint16_t*>(a.recent_kv_va);
+        for (uint32_t k_base = swa_lo; k_base < swa_hi; k_base += kTileKeys) {
+            const uint32_t rem = swa_hi - k_base;
+            const uint32_t n_kt = (rem < kTileKeys) ? rem : kTileKeys;
+            if (wave < n_kt) {
+                const uint32_t kpos = swa_first + k_base + wave;
+                device const uint16_t* k_row = (a.prefill_kv_len > 0u && kpos >= a.start_pos)
+                    ? (rec_ptr + uint64_t(kpos - a.start_pos) * kFp8HeadDim)
+                    : (win_ptr + uint64_t(kpos % a.window_cap) * kFp8HeadDim);
+                for (uint32_t ui = lane; ui < 64u; ui += 32u) {
+                    *reinterpret_cast<threadgroup uint4*>(&lds.u.k_f16[wave][ui * 2u]) =
+                        reinterpret_cast<device const uint4*>(k_row)[ui];
+                }
+                if (lane == 0u) lds.valid[0][wave] = 1u;
+            } else if (lane == 0u) {
+                lds.valid[0][wave] = 0u;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (active) {
+                for (uint32_t kt = 0u; kt < n_kt; ++kt) {
+                    if (lds.valid[0][kt] == 0u) continue;
+                    float dot = 0.0f;
+                    for (int b = 0; b < 4; ++b) {
+                        const uint2 kv = lds.u.k_f16[kt][uint32_t(b) * 32u + lane];
+                        dot = hix2_dot2_u32(qp[b].x, kv.x, dot);
+                        dot = hix2_dot2_u32(qp[b].y, kv.y, dot);
+                    }
+                    const float score = rkv_wave_sum_asc_f32(dot) * a.scale;
+                    float p = 0.0f;
+                    online_softmax_update(score, high, denom, acc, p);
+                    for (int b = 0; b < 4; ++b) {
+                        const uint2 kv = lds.u.k_f16[kt][uint32_t(b) * 32u + lane];
+                        float k0, k1, k2, k3;
+                        hix2_unpack_h2_word(kv.x, k0, k1);
+                        hix2_unpack_h2_word(kv.y, k2, k3);
+                        acc[b * 4 + 0] = metal::fma(p, k0, acc[b * 4 + 0]);
+                        acc[b * 4 + 1] = metal::fma(p, k1, acc[b * 4 + 1]);
+                        acc[b * 4 + 2] = metal::fma(p, k2, acc[b * 4 + 2]);
+                        acc[b * 4 + 3] = metal::fma(p, k3, acc[b * 4 + 3]);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    // Phase 1b: Exact FP16 S4 sink rows hoisted before FWHT-32 basis change.
+    const uint32_t sel_lo = (k_start > swa_count) ? (k_start - swa_count) : 0u;
+    const uint32_t sel_hi = (k_end > swa_count) ? (k_end - swa_count) : 0u;
+    device const uint16_t* sink_kv_ptr = (a.sink_kv_va != 0ull && a.sink_rows > 0u)
+        ? reinterpret_cast<device const uint16_t*>(a.sink_kv_va)
+        : nullptr;
+    phase1b_attend_sinks(
+        sel_lo, sel_hi, a.sink_rows, kFp8HeadDim, sel_ptr, sink_kv_ptr,
+        lds.sink_cnt, active, tid, lane, a.scale, qp, acc, high, denom);
+
+    // Phase 2: Double-buffered FP8 (512 B = 1x uint4/lane).
+    if (sel_lo < sel_hi && a.main_kv_va != 0ull && sel_ptr != nullptr) {
+        if constexpr (IsRot) {
+            if (active) {
+                for (int b = 0; b < 4; ++b) {
+                    const uint32_t g = uint32_t(b) * 4u + g_in_b;
+                    if (g < kFp8CGrp) {
+                        float q0, q1, q2, q3;
+                        hix2_unpack_h2_word(qp[b].x, q0, q1);
+                        hix2_unpack_h2_word(qp[b].y, q2, q3);
+                        rkv_fwht32_fwd_b4(q0, q1, q2, q3, g, lane);
+                        qp[b] = uint2(rkv_gqa_pack_h2(q0, q1), rkv_gqa_pack_h2(q2, q3));
+                        rkv_fwht32_fwd_b4(acc[b * 4 + 0], acc[b * 4 + 1], acc[b * 4 + 2], acc[b * 4 + 3], g, lane);
+                    }
+                }
+            }
+        }
+        device const uint8_t* main_ptr = reinterpret_cast<device const uint8_t*>(a.main_kv_va);
+        const uint32_t skip_sink = (sink_kv_ptr != nullptr) ? a.sink_rows : 0u;
+
+        auto load_fp8 = [&](uint32_t buf, uint32_t s_idx) {
+            if (s_idx >= sel_hi) {
+                if (lane == 0u) lds.valid[buf][wave] = 0u;
+                return;
+            }
+            const int32_t crow = sel_ptr[s_idx];
+            if (crow < 0 || uint32_t(crow) < skip_sink) {
+                if (lane == 0u) lds.valid[buf][wave] = 0u;
+                return;
+            }
+            device const uint8_t* rec = main_ptr + uint64_t(uint32_t(crow)) * row_bytes;
+            *reinterpret_cast<threadgroup uint4*>(&lds.u.k_fp8[buf][wave][lane * 4u]) =
+                reinterpret_cast<device const uint4*>(rec)[lane];
+            if (lane == 0u) {
+                lds.valid[buf][wave] = 1u;
+                if constexpr (IsE4M3) {
+                    lds.row_sc[buf][wave] = hix2_h_bits2f(reinterpret_cast<device const uint16_t*>(rec + 512u)[0]) * 256.0f;
+                }
+            }
+        };
+
+        load_fp8(0u, sel_lo + wave);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint32_t cur_buf = 0u;
+        for (uint32_t s_base = sel_lo; s_base < sel_hi; s_base += kTileKeys) {
+            const uint32_t nxt_buf = cur_buf ^ 1u;
+            const bool has_next = (s_base + kTileKeys < sel_hi);
+            if (has_next) load_fp8(nxt_buf, s_base + kTileKeys + wave);
+            if (active) {
+                const uint32_t rem = sel_hi - s_base;
+                const uint32_t n_kt = (rem < kTileKeys) ? rem : kTileKeys;
+                for (uint32_t kt = 0u; kt < n_kt; ++kt) {
+                    if (lds.valid[cur_buf][kt] == 0u) continue;
+                    threadgroup const uint32_t* rec_u32 = &lds.u.k_fp8[cur_buf][kt][0];
+                    const float row_sc = IsE4M3 ? lds.row_sc[cur_buf][kt] : 1.0f;
+                    uint2 kh2[4];
+                    float dot = 0.0f;
+                    for (int b = 0; b < 4; ++b) {
+                        const uint32_t kw = rec_u32[uint32_t(b) * 32u + lane];
+                        kh2[b] = IsE4M3 ? e4m3x4_to_h2_pair_scaled(kw) : e5m2x4_to_h2_pair(kw);
+                        dot = hix2_dot2_u32(qp[b].x, kh2[b].x, dot);
+                        dot = hix2_dot2_u32(qp[b].y, kh2[b].y, dot);
+                    }
+                    const float score = rkv_wave_sum_asc_f32(dot) * (IsE4M3 ? (row_sc * a.scale) : a.scale);
+                    float p = 0.0f;
+                    online_softmax_update(score, high, denom, acc, p);
+                    const float p_pv = IsE4M3 ? (p * row_sc) : p;
+                    for (int b = 0; b < 4; ++b) {
+                        float k0, k1, k2, k3;
+                        hix2_unpack_h2_word(kh2[b].x, k0, k1);
+                        hix2_unpack_h2_word(kh2[b].y, k2, k3);
+                        acc[b * 4 + 0] = metal::fma(p_pv, k0, acc[b * 4 + 0]);
+                        acc[b * 4 + 1] = metal::fma(p_pv, k1, acc[b * 4 + 1]);
+                        acc[b * 4 + 2] = metal::fma(p_pv, k2, acc[b * 4 + 2]);
+                        acc[b * 4 + 3] = metal::fma(p_pv, k3, acc[b * 4 + 3]);
+                    }
+                }
+            }
+            if (has_next) threadgroup_barrier(mem_flags::mem_threadgroup);
+            cur_buf = nxt_buf;
+        }
+        if constexpr (IsRot) {
+            if (active) {
+                for (int b = 0; b < 4; ++b) {
+                    const uint32_t g = uint32_t(b) * 4u + g_in_b;
+                    if (g < kFp8CGrp) {
+                        rkv_fwht32_inv_b4(acc[b * 4 + 0], acc[b * 4 + 1], acc[b * 4 + 2], acc[b * 4 + 3], g, lane);
+                    }
+                }
+            }
+        }
+    }
+
+    if (!active) return;
+    store_output_or_split(a, m, sp, split_k, head, lane, acc, high, denom);
+}
+
+} // namespace hix2_ds41_rkv
+
+kernel void hix2_ds41_kv_quant_rkv(
+    constant Hix2Ds41KvQuantRkvArgs& a [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint32_t row = bg.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = bg.y * 8u + wave;
+    if (row >= a.n_rows || !hix2_ds41_rkv::valid_geom(a.head_dim, a.rope_dim, a.kv_mode)) return;
+    const uint32_t c_dim = a.head_dim - a.rope_dim;
+    const uint32_t c_grp = c_dim >> 5;
+    const uint32_t pe_grp = a.rope_dim >> 5;
+    if (g >= c_grp + pe_grp) return;
+
+    const uint32_t src_stride = (a.src_stride > 0u) ? a.src_stride : a.head_dim;
+    const uint32_t pe_off = hix2_ds41_rkv::k_pe_off(a.kv_mode, c_dim);
+    const uint32_t min_rb = pe_off + a.rope_dim * 2u;
+    const uint32_t row_bytes = (a.row_bytes >= min_rb) ? a.row_bytes : min_rb;
+
+    const uint16_t x_bits = reinterpret_cast<device const uint16_t*>(a.src_f16_va)[
+        uint64_t(row) * src_stride + g * 32u + lane];
+    const uint32_t logical_row = a.row_start + row;
+    if (a.sink_f16_va != 0ull && logical_row < hix2_ds41_rkv::kMaxSinkRows) {
+        reinterpret_cast<device uint16_t*>(a.sink_f16_va)[
+            uint64_t(logical_row) * a.head_dim + g * 32u + lane] = x_bits;
+    }
+
+    device uint8_t* dst_rec = reinterpret_cast<device uint8_t*>(a.dst_rkv_va) + uint64_t(row) * row_bytes;
+    if (g < c_grp) {
+        const float y = hix2_metal::rkv_fwht32_fwd(hix2_h_bits2f(x_bits), lane, g);
+        hix2_metal::rkv_encode_group32(y, lane, g, c_dim, a.kv_mode, dst_rec);
+    } else {
+        reinterpret_cast<device uint16_t*>(dst_rec + pe_off)[(g - c_grp) * 32u + lane] = x_bits;
+    }
+}
+
+#define DEFINE_DS41_RKV_MLA(NAME, BITS, FAST448)                                              \
+kernel void hix2_ds41_sparse_mla_rkv_##NAME(                                                  \
+    constant Hix2Ds41SparseMlaRkvArgs& a [[buffer(0)]],                                       \
+    uint3 bg [[threadgroup_position_in_grid]],                                                \
+    uint tid [[thread_index_in_threadgroup]]) {                                               \
+    threadgroup hix2_ds41_rkv::RkvLds<BITS> lds;                                              \
+    hix2_ds41_rkv::sparse_mla_rkv_impl<BITS, FAST448>(a, bg, tid, lds);                       \
+}
+
+DEFINE_DS41_RKV_MLA(8b, 8u, true)
+DEFINE_DS41_RKV_MLA(8b_gen, 8u, false)
+DEFINE_DS41_RKV_MLA(8b_pf_sdot4, 8u, true)
+DEFINE_DS41_RKV_MLA(6b, 6u, true)
+DEFINE_DS41_RKV_MLA(5b, 5u, true)
+DEFINE_DS41_RKV_MLA(4b, 4u, true)
+DEFINE_DS41_RKV_MLA(hi4, 4u, true)
+
+#undef DEFINE_DS41_RKV_MLA
+
+kernel void hix2_ds41_kv_quant_fp8_e4m3(
+    constant Hix2Ds41KvQuantRkvArgs& a [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_x[hix2_ds41_rkv::kFp8HeadDim];
+    threadgroup float s_max[8];
+    hix2_ds41_rkv::fp8_quant_512_64_impl<true, true>(a, bg, tid, s_x, s_max);
+}
+
+kernel void hix2_ds41_kv_quant_fp8_e5m2(
+    constant Hix2Ds41KvQuantRkvArgs& a [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_x[1];
+    threadgroup float s_max[1];
+    hix2_ds41_rkv::fp8_quant_512_64_impl<false, false>(a, bg, tid, s_x, s_max);
+}
+
+kernel void hix2_ds41_sparse_mla_rkv_fp8_e4m3(
+    constant Hix2Ds41SparseMlaRkvArgs& a [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup hix2_ds41_rkv::Fp8Lds lds;
+    hix2_ds41_rkv::fp8_mla_512_64_impl<true, true>(a, bg, tid, lds);
+}
+
+kernel void hix2_ds41_sparse_mla_rkv_fp8_e5m2(
+    constant Hix2Ds41SparseMlaRkvArgs& a [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup hix2_ds41_rkv::Fp8Lds lds;
+    hix2_ds41_rkv::fp8_mla_512_64_impl<false, false>(a, bg, tid, lds);
+}

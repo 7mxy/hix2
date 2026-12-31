@@ -1512,6 +1512,7 @@ pub const Fitq2Kernels = struct {
     has_v4_split: bool = false,
     has_twopass: bool = false,
     has_metal_nax_twopass: bool = false,
+    is_metal: bool = false,
     quant_a8_blk128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     swiglu_quant_a8_blk128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     swiglu_quant_a8_blk128_128t: ?hal.KernelDesc = null,
@@ -1761,13 +1762,15 @@ pub const Fitq2Kernels = struct {
         dev_idx: u32,
         hsaco_dir: []const u8,
     ) !Fitq2Kernels {
-        const mod_name = if (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET)
+        const is_mtl = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET);
+        const mod_name = if (is_mtl)
             "fitq2_metal.metallib"
         else
             "fitq2_quant.hsaco";
         const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, mod_name);
         var fk = try loadFromModule(device, mod);
-        if (device.gfxTarget(dev_idx) != hal.METAL_GFX_TARGET) {
+        fk.is_metal = is_mtl;
+        if (!is_mtl) {
             if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_fitq2_verify_tile.hsaco")) |verifier| {
                 fk.v4_lo.compact_sk4 = device.getKernel(verifier, "hix2_ds41_sk4_groups_lo") catch null;
                 fk.v4_lo.compact_groups = device.getKernel(verifier, "hix2_ds41_verify_groups_lo") catch null;

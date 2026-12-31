@@ -38,7 +38,6 @@ __device__ inline int row() {return (blockIdx.x*T+threadIdx.x)/32;}
 
 D7_OP(d7_hnorm) {
     int j=blockIdx.x;
-    if(!j&&!threadIdx.x) a.ids[0]=a.shortlist[0];
     normalize(a.base+(j+1)*D,a.hn,a.norm+j*D);
 }
 
@@ -60,7 +59,9 @@ D7_OP(d7_hoist) {
     }
 }
 D7_OP(d7_enorm) {
-    normalize(a.embed+a.ids[a.step-1]*D,a.en,a.norm);
+    unsigned previous=a.step==1?a.shortlist[0]:a.ids[a.step-1];
+    if(a.step==1&&!threadIdx.x)a.ids[0]=previous;
+    normalize(a.embed+previous*D,a.en,a.norm);
 }
 D7_OP(d7_gate) {
     const int r=row(), off=(a.step-1)*2*D+r;
@@ -74,7 +75,10 @@ D7_OP(d7_gate) {
 D7_OP(d7_lookup) {
     const unsigned i=blockIdx.x*T+threadIdx.x;
     const unsigned off=(a.step-1)*2*D+i;
-    const float *row=a.proj+a.ids[a.step-1]*2*D;
+    // The shortlist becomes valid only after all four output shards finish.
+    const unsigned previous=a.step==1?a.shortlist[0]:a.ids[a.step-1];
+    if(a.step==1&&!i)a.ids[0]=previous;
+    const float *row=a.proj+previous*2*D;
     float g=a.gu[off]+row[i];
     float u=a.gu[off+D]+row[D+i];
     a.act[i]=silu_f32(g)*u;

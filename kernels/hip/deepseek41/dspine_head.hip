@@ -1,11 +1,11 @@
-// DSpine2 b8 head for seven live slots. Split the vocabulary evenly and
+// DSpine2 b8 head for seven live slots. Split the vocabulary by row and
 // pack ordered FP16 keys for a deterministic two-pass radix selection.
 #include "hix2_common.h"
 #include "hix2_kir_mma.h"
 #include "hix2_kir_reduce.h"
 using namespace hix2_kir;
 namespace {
-constexpr int D=5120,V=129280,K=1024,M=7,W=4,T=512;
+constexpr int D=5120,V=129280,K=1024,M=7,T=512;
 struct Head {
     const float *base;
     const uint4 *head;
@@ -13,7 +13,7 @@ struct Head {
     unsigned short *keys;
     unsigned *ids;
     float *local;
-    unsigned rank;
+    unsigned start;
 };
 __device__ inline unsigned short key(float x) {
     unsigned short b=__builtin_bit_cast(unsigned short,(_Float16)x);
@@ -50,7 +50,7 @@ HEAD_OP(d7_head,256) {
     __syncthreads();
     if(threadIdx.x<8*M) {
         unsigned i=threadIdx.x;
-        a.keys[(i/8)*V+a.rank*(V/W)+blockIdx.x*8+i%8]=out[i];
+        a.keys[(i/8)*V+a.start+blockIdx.x*8+i%8]=out[i];
     }
 }
 

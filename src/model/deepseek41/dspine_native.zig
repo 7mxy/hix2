@@ -221,9 +221,9 @@ pub const Native = struct {
             banks[r] = .{ .local_history = try fr.floats(3 * captured * 512), .nkeys = try fr.floats(769), .global = try fr.floats(768 * 512), .source = 0, .freq = try fr.load("livefreq", (captured + 8) * 64, 4), .l36 = ep.buf.va + exchange + history, .l32 = ep.buf.va + exchange + history + picks };
             const rank_body = if (r == 0) body_mod else try dev.loadHsacoFile(a, io, @intCast(r), dir, "dspine_body.hsaco");
             try network.addRank(rank_body, fr, r, qs[r], &sigs[r], ep.buf.va, &self.sig);
-            const shard_size = V * D * 2 / 4;
+            const shard_size = head.prefix_rows * D * 2;
             if (r == 3) {
-                ha[r] = .{ .base = bases, .head = args.head + 3 * shard_size, .packed_va = try fr.floats(7 * D / 2), .keys = keys, .ids = short, .local = args.base, .rank = 3 };
+                ha[r] = .{ .base = bases, .head = args.head + 3 * shard_size, .packed_va = try fr.floats(7 * D / 2), .keys = keys, .ids = short, .local = args.base, .start = head.last };
                 continue;
             }
             const shard = try arenas[r].alloc(shard_size, 256);
@@ -238,7 +238,7 @@ pub const Native = struct {
                 try dev.copyH2D(arenas[r].buf, shard.offset + offset, b[off % chunk ..][0..len]);
                 offset += len;
             }
-            ha[r] = .{ .base = bases, .head = shard.va, .packed_va = try fr.floats(7 * D / 2), .keys = keys, .ids = short, .rank = @intCast(r) };
+            ha[r] = .{ .base = bases, .head = shard.va, .packed_va = try fr.floats(7 * D / 2), .keys = keys, .ids = short, .start = @intCast(r * head.prefix_rows) };
         }
         for (&arenas, 0..) |*m, r| std.debug.print("used {d} {d}\n", .{ r, m.usedBytes() + switch (r) {
             0 => mem.usedBytes() + bus.usedBytes() + ep.buf.size,
@@ -326,7 +326,10 @@ pub const Native = struct {
         try self.network.submit(in, self.bus.buf.va, &self.sig);
         try dev.waitSignal(self.q, &self.sig, 3_000_000_000);
         const projected = now();
-        for (0..4) |r| try self.hk[r].project(dev, self.qs[r], self.ha[r], &self.sigs[r]);
+        for (0..3) |r| try self.hk[r].project(dev, self.qs[r], self.ha[r], &self.sigs[r]);
+        // The local base is written by pack. No candidate IDs are consumed until select.
+        try self.hk[3].project(dev, self.qs[3], self.ha[3], null);
+        try self.kernels.prepare(dev, self.qs[3], self.args, &self.sigs[3]);
         for (0..4) |r| try dev.waitSignal(self.qs[r], &self.sigs[r], 3_000_000_000);
         const selected = now();
         try dev.launch(self.qs[3], self.hk[3].select, 7, 512, self.ha[3], null);

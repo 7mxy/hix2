@@ -49,9 +49,11 @@ pub const Kernels = struct {
             .pick = "d7_pick",
         });
     }
-    pub fn submit(self: *const Kernels, dev: hal.DeviceHAL, q: hal.QueueHandle, args: Args, sig: *hal.Signal) !void {
+    pub fn prepare(self: *const Kernels, dev: hal.DeviceHAL, q: hal.QueueHandle, args: Args, sig: *hal.Signal) !void {
         try dev.launch(q, self.hnorm, 6, 256, args, null);
-        try dev.launch(q, self.hoist, 2 * D / 8, 256, args, null);
+        try dev.launch(q, self.hoist, 2 * D / 8, 256, args, sig);
+    }
+    pub fn submit(self: *const Kernels, dev: hal.DeviceHAL, q: hal.QueueHandle, args: Args, sig: *hal.Signal) !void {
         var a = args;
         for (1..7) |j| {
             a.step = @intCast(j);

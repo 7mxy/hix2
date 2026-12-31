@@ -3135,7 +3135,6 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
 
         __shared__ __attribute__((aligned(16))) union {
             struct {
-                uint32_t s_a[(BN == 128u) ? 64u : 1u][(BN == 128u) ? 36u : 1u];
                 uint32_t lds_w[(BN == 128u) ? 32u : 1u][(BN == 128u) ? 128u : 1u];
             } pipe;
             float unrot[(BN == 128u) ? 32u : 1u][(BN == 128u) ? 132u : 1u];
@@ -3148,7 +3147,13 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                     : fitq2_make_lane_plan<CodeId>(dec_r, dec_half))
                 : Fitq2LanePlan{0u, 0u};
             const uint32_t my_sr = (tid < count) ? src_row_lds[tid] : 0u;
-            const uint32_t a_m_lane4 = m_base_wave + (lane & 3u);
+            const uint32_t m_base_u = hix2_readfirst_u32(m_base_wave);
+            const uint32_t count_u = hix2_readfirst_u32(count);
+            const uint32_t k_words_u = hix2_readfirst_u32(k_words);
+            const uint64_t xi_va = reinterpret_cast<uint64_t>(xi_base);
+            const uint64_t xi_base_u = static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(xi_va))) |
+                                       (static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(xi_va >> 32))) << 32);
+            using fitq2_c_u4_ptr = const uint4 __attribute__((address_space(4)))*;
 
             for (uint32_t kb = kb_begin; kb < kb_end; ++kb) {
                 if (tid < 64u) {
@@ -3173,15 +3178,6 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                         const uint32_t n_kt_kh = ((kt_e - kt_base) < 4u) ? (kt_e - kt_base) : 4u;
                         const uint32_t n_kw_kh = n_kt_kh * 4u;
                         const uint32_t kw_off = kh * 16u;
-
-                        uint4 xv = make_uint4(0u, 0u, 0u, 0u);
-                        if (x_tm < count && x_kw4 < n_kw_kh) {
-                            const uint32_t x_sr = src_row_lds[x_tm];
-                            xv = *reinterpret_cast<G_CPTR(uint4)>(
-                                xi_base + static_cast<uint64_t>(x_sr) * k_words +
-                                static_cast<uint64_t>(kt_base) * 4u + x_kw4);
-                        }
-                        *reinterpret_cast<uint4*>(&smem_bn128.pipe.s_a[x_tm][kw_off + x_kw4]) = xv;
 
                         if constexpr (M::isPlain8) {
                             #pragma unroll
@@ -3228,24 +3224,59 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                 auto run_sdot_half = [&](auto mi_half_tag) __attribute__((always_inline)) {
                     constexpr uint32_t MI_H = decltype(mi_half_tag)::value;
                     constexpr uint32_t m_half_off = MI_H * 4u;
-                    if (m_base_wave + m_half_off >= count) return;
+                    if (m_base_u + m_half_off >= count_u) return;
+                    const uint32_t kw_base_u = hix2_readfirst_u32(kt_b * 4u);
+                    const uint32_t n_kw_u = hix2_readfirst_u32(n_kw_kb);
+                    uint32_t sr_u[4];
+                    #pragma unroll
+                    for (uint32_t mi = 0u; mi < 4u; ++mi) {
+                        const uint32_t m_loc = m_base_u + m_half_off + mi;
+                        sr_u[mi] = hix2_readfirst_u32((m_loc < count_u) ? src_row_lds[m_loc] : 0xFFFFFFFFu);
+                    }
                     int32_t acc[4][4] = {};
-                    if (n_kw_kb == 32u) {
+                    if (n_kw_u == 32u) {
                         #pragma unroll 1
                         for (uint32_t k4 = 0u; k4 < 8u; ++k4) {
-                            fitq2_sdot_4x4_k4(
-                                smem_bn128.pipe.lds_w, smem_bn128.pipe.s_a,
-                                k4 * 4u, m_half_off, a_m_lane4, c_col_base, acc);
+                            const uint32_t kw0 = k4 * 4u;
+                            uint4 av[4];
+                            #pragma unroll
+                            for (uint32_t mi = 0u; mi < 4u; ++mi) {
+                                if (sr_u[mi] != 0xFFFFFFFFu) {
+                                    av[mi] = *reinterpret_cast<fitq2_c_u4_ptr>(
+                                        xi_base_u + (static_cast<uint64_t>(sr_u[mi]) * k_words_u + kw_base_u + kw0) * 4ull);
+                                } else {
+                                    av[mi] = make_uint4(0u, 0u, 0u, 0u);
+                                }
+                            }
+                            uint4 bv = *reinterpret_cast<const uint4*>(&smem_bn128.pipe.lds_w[kw0][c_col_base]);
+                            #pragma unroll
+                            for (uint32_t k = 0u; k < 4u; ++k) {
+                                const uint4 bv_cur = bv;
+                                if (k + 1u < 4u) {
+                                    bv = *reinterpret_cast<const uint4*>(&smem_bn128.pipe.lds_w[kw0 + k + 1u][c_col_base]);
+                                }
+                                #pragma unroll
+                                for (int mi = 0; mi < 4; ++mi) {
+                                    const uint32_t av_r = (k == 0u) ? av[mi].x : ((k == 1u) ? av[mi].y : ((k == 2u) ? av[mi].z : av[mi].w));
+                                    acc[mi][0] = sdot4_i8(static_cast<int32_t>(bv_cur.x), static_cast<int32_t>(av_r), acc[mi][0]);
+                                    acc[mi][1] = sdot4_i8(static_cast<int32_t>(bv_cur.y), static_cast<int32_t>(av_r), acc[mi][1]);
+                                    acc[mi][2] = sdot4_i8(static_cast<int32_t>(bv_cur.z), static_cast<int32_t>(av_r), acc[mi][2]);
+                                    acc[mi][3] = sdot4_i8(static_cast<int32_t>(bv_cur.w), static_cast<int32_t>(av_r), acc[mi][3]);
+                                }
+                            }
+                            __builtin_amdgcn_sched_barrier(0);
                         }
                     } else {
                         #pragma unroll 1
-                        for (uint32_t kw = 0u; kw < n_kw_kb; ++kw) {
-                            const uint32_t a_w = smem_bn128.pipe.s_a[m_half_off + a_m_lane4][kw];
+                        for (uint32_t kw = 0u; kw < n_kw_u; ++kw) {
                             const uint4 bv = *reinterpret_cast<const uint4*>(&smem_bn128.pipe.lds_w[kw][c_col_base]);
                             #pragma unroll
-                            for (int mi = 0; mi < 4; ++mi) {
-                                const uint32_t av_r = hix2_readfirst_u32(
-                                    static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(a_w), mi)));
+                            for (uint32_t mi = 0u; mi < 4u; ++mi) {
+                                uint32_t av_r = 0u;
+                                if (sr_u[mi] != 0xFFFFFFFFu) {
+                                    av_r = *reinterpret_cast<const uint32_t __attribute__((address_space(4)))*>(
+                                        xi_base_u + (static_cast<uint64_t>(sr_u[mi]) * k_words_u + kw_base_u + kw) * 4ull);
+                                }
                                 acc[mi][0] = sdot4_i8(static_cast<int32_t>(bv.x), static_cast<int32_t>(av_r), acc[mi][0]);
                                 acc[mi][1] = sdot4_i8(static_cast<int32_t>(bv.y), static_cast<int32_t>(av_r), acc[mi][1]);
                                 acc[mi][2] = sdot4_i8(static_cast<int32_t>(bv.z), static_cast<int32_t>(av_r), acc[mi][2]);
@@ -4014,7 +4045,6 @@ __device__ __forceinline__ void fitq2_i8_gemm_a8_bm64_bn128_impl(const Hix2Fitq2
 #else
     __shared__ __attribute__((aligned(16))) union {
         struct {
-            uint32_t s_a[64][36];
             uint32_t lds_w[32][132];
         } pipe;
         float unrot[32][132];
@@ -4022,13 +4052,17 @@ __device__ __forceinline__ void fitq2_i8_gemm_a8_bm64_bn128_impl(const Hix2Fitq2
     __shared__ float sh_xsc[64];
     __shared__ int32_t sh_xsum[64];
 
-    const uint32_t x_tm = tid >> 2;
-    const uint32_t x_kw4 = (tid & 3u) * 4u;
     const uint32_t p8_rr0 = tid >> 2;
     const uint32_t p8_kw4 = (tid & 3u) * 4u;
-    const uint32_t m_base_wave = wave * 8u;
-    const uint32_t a_m_lane4 = m_base_wave + (lane & 3u);
+    const uint32_t m_base_wave = hix2_readfirst_u32(wave * 8u);
     const uint32_t c_col_base = lane * 4u;
+    const uint32_t k_words_u = hix2_readfirst_u32(k_words);
+    const uint32_t start_u = hix2_readfirst_u32(start);
+    const uint32_t count_u = hix2_readfirst_u32(count);
+    const uint64_t xi_va = reinterpret_cast<uint64_t>(xi_base);
+    const uint64_t xi_base_u = static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(xi_va))) |
+                               (static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(xi_va >> 32))) << 32);
+    using fitq2_c_u4_ptr = const uint4 __attribute__((address_space(4)))*;
 
     float facc[8][4] = {};
     for (uint32_t kb = kb_begin; kb < kb_end; ++kb) {
@@ -4054,12 +4088,6 @@ __device__ __forceinline__ void fitq2_i8_gemm_a8_bm64_bn128_impl(const Hix2Fitq2
             const uint32_t n_kw_kh = n_kt_kh * 4u;
             const uint32_t kw_off = kh * 16u;
 
-            uint4 xv = make_uint4(0u, 0u, 0u, 0u);
-            if (x_tm < count && x_kw4 < n_kw_kh) {
-                xv = *reinterpret_cast<G_CPTR(uint4)>(
-                    xi_base + static_cast<uint64_t>(start + x_tm) * k_words +
-                    static_cast<uint64_t>(kt_base) * 4u + x_kw4);
-            }
             uint4 wv0 = make_uint4(0u, 0u, 0u, 0u);
             uint4 wv1 = make_uint4(0u, 0u, 0u, 0u);
             const uint32_t r0_w = rt * 128u + p8_rr0;
@@ -4076,7 +4104,6 @@ __device__ __forceinline__ void fitq2_i8_gemm_a8_bm64_bn128_impl(const Hix2Fitq2
                         static_cast<uint64_t>(kt_base) * 4u + p8_kw4);
                 }
             }
-            *reinterpret_cast<uint4*>(&smem_bn128.pipe.s_a[x_tm][kw_off + x_kw4]) = xv;
             smem_bn128.pipe.lds_w[kw_off + p8_kw4 + 0u][p8_rr0] = wv0.x;
             smem_bn128.pipe.lds_w[kw_off + p8_kw4 + 1u][p8_rr0] = wv0.y;
             smem_bn128.pipe.lds_w[kw_off + p8_kw4 + 2u][p8_rr0] = wv0.z;
@@ -4091,24 +4118,53 @@ __device__ __forceinline__ void fitq2_i8_gemm_a8_bm64_bn128_impl(const Hix2Fitq2
         auto run_sdot_half = [&](auto mi_half_tag) __attribute__((always_inline)) {
             constexpr uint32_t MI_H = decltype(mi_half_tag)::value;
             constexpr uint32_t m_half_off = MI_H * 4u;
-            if (m_base_wave + m_half_off >= count) return;
+            if (m_base_wave + m_half_off >= count_u) return;
+            const uint32_t kw_base_u = hix2_readfirst_u32(kt_b * 4u);
+            const uint32_t n_kw_u = hix2_readfirst_u32(n_kw_kb);
+            auto sload_a = [&](uint32_t mi, uint32_t kw0) __attribute__((always_inline)) -> uint4 {
+                const uint32_t m_loc = m_base_wave + m_half_off + mi;
+                if (m_loc >= count_u) return make_uint4(0u, 0u, 0u, 0u);
+                const uint64_t off = (static_cast<uint64_t>(start_u + m_loc) * k_words_u + kw_base_u + kw0) * 4ull;
+                return *reinterpret_cast<fitq2_c_u4_ptr>(xi_base_u + off);
+            };
             int32_t acc[4][4] = {};
-            if (n_kw_kb == 32u) {
+            if (n_kw_u == 32u) {
                 #pragma unroll 1
                 for (uint32_t k4 = 0u; k4 < 8u; ++k4) {
-                    fitq2_sdot_4x4_k4(
-                        smem_bn128.pipe.lds_w, smem_bn128.pipe.s_a,
-                        k4 * 4u, m_half_off, a_m_lane4, c_col_base, acc);
+                    const uint32_t kw0 = k4 * 4u;
+                    uint4 av[4];
+                    #pragma unroll
+                    for (uint32_t mi = 0u; mi < 4u; ++mi) av[mi] = sload_a(mi, kw0);
+                    uint4 bv = *reinterpret_cast<const uint4*>(&smem_bn128.pipe.lds_w[kw0][c_col_base]);
+                    #pragma unroll
+                    for (uint32_t k = 0u; k < 4u; ++k) {
+                        const uint4 bv_cur = bv;
+                        if (k + 1u < 4u) {
+                            bv = *reinterpret_cast<const uint4*>(&smem_bn128.pipe.lds_w[kw0 + k + 1u][c_col_base]);
+                        }
+                        #pragma unroll
+                        for (int mi = 0; mi < 4; ++mi) {
+                            const uint32_t av_r = (k == 0u) ? av[mi].x : ((k == 1u) ? av[mi].y : ((k == 2u) ? av[mi].z : av[mi].w));
+                            acc[mi][0] = sdot4_i8(static_cast<int32_t>(bv_cur.x), static_cast<int32_t>(av_r), acc[mi][0]);
+                            acc[mi][1] = sdot4_i8(static_cast<int32_t>(bv_cur.y), static_cast<int32_t>(av_r), acc[mi][1]);
+                            acc[mi][2] = sdot4_i8(static_cast<int32_t>(bv_cur.z), static_cast<int32_t>(av_r), acc[mi][2]);
+                            acc[mi][3] = sdot4_i8(static_cast<int32_t>(bv_cur.w), static_cast<int32_t>(av_r), acc[mi][3]);
+                        }
+                    }
+                    __builtin_amdgcn_sched_barrier(0);
                 }
             } else {
                 #pragma unroll 1
-                for (uint32_t kw = 0u; kw < n_kw_kb; ++kw) {
-                    const uint32_t a_w = smem_bn128.pipe.s_a[m_half_off + a_m_lane4][kw];
+                for (uint32_t kw = 0u; kw < n_kw_u; ++kw) {
                     const uint4 bv = *reinterpret_cast<const uint4*>(&smem_bn128.pipe.lds_w[kw][c_col_base]);
                     #pragma unroll
-                    for (int mi = 0; mi < 4; ++mi) {
-                        const uint32_t av_r = hix2_readfirst_u32(
-                            static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(a_w), mi)));
+                    for (uint32_t mi = 0u; mi < 4u; ++mi) {
+                        const uint32_t m_loc = m_base_wave + m_half_off + mi;
+                        uint32_t av_r = 0u;
+                        if (m_loc < count_u) {
+                            const uint64_t off = (static_cast<uint64_t>(start_u + m_loc) * k_words_u + kw_base_u + kw) * 4ull;
+                            av_r = *reinterpret_cast<const uint32_t __attribute__((address_space(4)))*>(xi_base_u + off);
+                        }
                         acc[mi][0] = sdot4_i8(static_cast<int32_t>(bv.x), static_cast<int32_t>(av_r), acc[mi][0]);
                         acc[mi][1] = sdot4_i8(static_cast<int32_t>(bv.y), static_cast<int32_t>(av_r), acc[mi][1]);
                         acc[mi][2] = sdot4_i8(static_cast<int32_t>(bv.z), static_cast<int32_t>(av_r), acc[mi][2]);

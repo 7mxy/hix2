@@ -2885,14 +2885,14 @@ fn buildAllHipModulesForArch(
         fitq2_audit_specs[bb + 0] = .{
             .name = "hix2_fitq2_" ++ fc ++ "_gemm_a8_bm64_bn128",
             .max_vgprs = bn128_vgprs,
-            .max_sgprs = "92",
+            .max_sgprs = "96",
             .require_insns = req_gemm_bn128,
             .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
         };
         fitq2_audit_specs[bb + 1] = .{
             .name = "hix2_fitq2_" ++ fc ++ "_gemm_a8_bm64_bn128_splitk",
             .max_vgprs = bn128_vgprs,
-            .max_sgprs = "92",
+            .max_sgprs = "96",
             .require_insns = req_gemm_bn128,
             .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
         };

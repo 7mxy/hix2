@@ -3272,7 +3272,14 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
             }
 
             const bool rt_ok = (b_rt < n_rt);
-            if constexpr (kMode == 0 || kMode == 1) {
+            if constexpr (kMode == 17 || kMode == 18 || kMode == 38 || kMode == 0 || kMode == 1) {
+                auto decode_lo = [&](uint32_t w, uint32_t& q03, uint32_t& q47) __attribute__((always_inline)) {
+                    if constexpr (kMode == 17) hix2_v6_decode_cid17_pre(lane, w, q03, q47);
+                    else if constexpr (kMode == 18) hix2_v6_decode_cid18_pre(lane, w, q03, q47);
+                    else if constexpr (kMode == 38) v7_decode_cid38_pre(lane, w, q03, q47);
+                    else if constexpr (kMode == 0) v7_decode_v6_p3sum_from_w(cid, lane, w, q03, q47);
+                    else v7_decode_v6_tri_from_w(cid, lane, w, 0u, q03, q47);
+                };
                 if constexpr (FusedUnrot128) {
                     #pragma unroll
                     for (uint32_t kb = 0u; kb < 4u; kb += 2u) {
@@ -3288,8 +3295,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                         for (uint32_t j = 0u; j < 2u; ++j) {
                             uint32_t q03 = 0u, q47 = 0u;
                             if (rt_ok && (kt0 + kb + j) < n_kt) {
-                                if constexpr (kMode == 0) v7_decode_v6_p3sum_from_w(cid, lane, wc[j], q03, q47);
-                                else v7_decode_v6_tri_from_w(cid, lane, wc[j], 0u, q03, q47);
+                                decode_lo(wc[j], q03, q47);
                             }
                             const uint32_t kk = ((kb + j) << 2) + (b_kh << 1);
                             smem.gemm.sB.store_col_pair(kk, b_row, q03, q47);
@@ -3308,8 +3314,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                     for (uint32_t j = 0u; j < 4u; ++j) {
                         uint32_t q03 = 0u, q47 = 0u;
                         if (rt_ok && (kt0 + j) < n_kt) {
-                            if constexpr (kMode == 0) v7_decode_v6_p3sum_from_w(cid, lane, wc[j], q03, q47);
-                            else v7_decode_v6_tri_from_w(cid, lane, wc[j], 0u, q03, q47);
+                            decode_lo(wc[j], q03, q47);
                         }
                         const uint32_t kk = (j << 2) + (b_kh << 1);
                         smem.gemm.sB.store_col_pair(kk, b_row, q03, q47);
@@ -3411,12 +3416,16 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
             __syncthreads();
         }
     };
-    struct Tag0 { enum { value = 0 }; };
     struct Tag1 { enum { value = 1 }; };
     struct Tag2 { enum { value = 2 }; };
     struct Tag3 { enum { value = 3 }; };
+    struct Tag17 { enum { value = 17 }; };
+    struct Tag18 { enum { value = 18 }; };
+    struct Tag38 { enum { value = 38 }; };
     if (fast_p3) {
-        run_kt_loop(Tag0{});
+        if (cid == 17u) run_kt_loop(Tag17{});
+        else if (cid == 18u) run_kt_loop(Tag18{});
+        else run_kt_loop(Tag38{});
     } else if (fast_tri) {
         run_kt_loop(Tag1{});
     } else if (fast_tri10) {

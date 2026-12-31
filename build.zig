@@ -236,6 +236,13 @@ fn buildHipHsacoModule(
         b.fmt("--offload-arch={s}", .{gpu_arch}),
         "-S",
     });
+    // Work around ROCm 10.2.0 / clang 24.0.0git pre-RA MachineScheduler miscompile on gfx1100
+    // (qwen4_hi2v7_slice emits sq_intr type 2 / token corruption under default -O3 and -O2;
+    // -fno-strict-aliasing and -enable-post-misched=0 still fail, -enable-misched=0 passes 82/82 + 2x71K needle).
+    if (std.mem.eql(u8, gpu_arch, "gfx1100") and std.mem.eql(u8, stem, "qwen4_hi2v7_slice")) {
+        s_cmd.addArg("-mllvm");
+        s_cmd.addArg("-enable-misched=0");
+    }
     s_cmd.addArg("-I");
     s_cmd.addDirectoryArg(b.path("abi"));
     s_cmd.addArg("-I");

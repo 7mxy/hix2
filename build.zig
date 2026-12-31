@@ -3666,6 +3666,7 @@ fn buildAllMetalModules(b: *std.Build, metal_step: *std.Build.Step, filter: *Hip
         .{ .src = "kernels/metal/lfm3/lfm3_audio.metal", .stem = "lfm3_audio" },
         .{ .src = "kernels/metal/glimmer/glimmer_ops.metal", .stem = "glimmer_ops" },
         .{ .src = "kernels/metal/qwen4/qwen4_ops.metal", .stem = "qwen4_ops" },
+        .{ .src = "kernels/metal/qwen4/dflash2.metal", .stem = "dflash2" },
         .{ .src = "kernels/metal/quant/hi2_v6_metal.metal", .stem = "hi2_v6" },
         .{ .src = "kernels/metal/quant/fitq2_metal.metal", .stem = "fitq2_metal" },
         .{ .src = "kernels/metal/quant/hi2_v7.metal", .stem = "hi2_v7" },

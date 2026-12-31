@@ -260,7 +260,7 @@ pub const GlimmerEngine = struct {
     ) !*GlimmerEngine {
         const cfg = normalizeConfigForKvO1(cfg_in);
         const is_metal = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET);
-        if (is_metal and (cfg.dflash2_model_spec != null or cfg.solospec_adapter_spec != null)) {
+        if (is_metal and cfg.solospec_adapter_spec != null) {
             return error.UnsupportedSpeculatorOnMetal;
         }
         const eng = try allocator.create(GlimmerEngine);

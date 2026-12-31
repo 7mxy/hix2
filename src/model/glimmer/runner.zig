@@ -217,7 +217,7 @@ pub const Runner = struct {
     ) !Runner {
         const info = try weights_mod.readVramInfoForStage(allocator, io, spec_path, ecfg.stage);
         const is_metal = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET);
-        if (is_metal and (ecfg.dflash2_model_spec != null or ecfg.solospec_adapter_spec != null)) {
+        if (is_metal and ecfg.solospec_adapter_spec != null) {
             return error.UnsupportedSpeculatorOnMetal;
         }
         const wmma_enabled = if (is_metal) blk_m: {
@@ -3524,20 +3524,17 @@ test "Metal GPU parity: Glimmer ops, HI2 v7 (cid 40/41/43), and FITQ 2.0" {
     );
     try std.testing.expectError(
         error.UnsupportedSpeculatorOnMetal,
-        types.loadKernelsFull(a, io, dev, 0, metallib_dir, false, false, false, false, true, false, false),
-    );
-    try std.testing.expectError(
-        error.UnsupportedSpeculatorOnMetal,
         types.loadKernelsFull(a, io, dev, 0, metallib_dir, false, false, false, false, false, true, false),
     );
 
-    // Load full Glimmer + FITQ 2.0 + HI2 v7 Metal kernel suite
-    const k = try types.loadKernelsFull(a, io, dev, 0, metallib_dir, false, true, true, false, false, false, false);
+    // Load full Glimmer + FITQ 2.0 + HI2 v7 + DFlash-2 Metal kernel suite
+    const k = try types.loadKernelsFull(a, io, dev, 0, metallib_dir, false, true, true, false, true, false, false);
     try std.testing.expect(k.is_metal);
     try std.testing.expect(k.fitq2.loaded);
     try std.testing.expect(k.fitq2.has_v4_split);
     try std.testing.expect(k.hi2_v7 != null);
     try std.testing.expect(k.hi2_v7.?.is_metal);
+    try std.testing.expect(k.dflash2.loaded);
     try std.testing.expect(k.hi2_v7.?.unrot_out_128 != null);
     try std.testing.expect(k.hi2_v7.?.f32_to_f16 != null);
     try std.testing.expect(k.qk_prep_onepass != null);

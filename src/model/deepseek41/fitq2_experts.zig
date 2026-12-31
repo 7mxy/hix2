@@ -15,6 +15,12 @@ pub const StaticPlacement = struct {
     vram_slots: u32,
     vram_bytes: usize,
     ram_bytes: usize,
+
+    pub fn checkHostBudget(self: StaticPlacement, expert_count: u32, config: ?pager_mod.MoeOffloadConfig) !void {
+        const cfg = config orelse return;
+        if (cfg.ram_slots_per_layer > 0 and expert_count - self.vram_slots > cfg.ram_slots_per_layer) return error.InsufficientFitq2ExpertRam;
+        if (cfg.ram_budget_mb > 0 and self.ram_bytes > try std.math.mul(usize, cfg.ram_budget_mb, 1024 * 1024)) return error.InsufficientFitq2ExpertRam;
+    }
 };
 
 pub const CompactPlacement = struct {
@@ -368,6 +374,14 @@ pub fn stagedTableBytes(expert_count: u32) usize {
     return 2 * @as(usize, expert_count) * @sizeOf(abi.Hix2FitqDesc) + 2 * 64;
 }
 
+/// Estimate the fixed VRAM ceiling before packing. Only the final layout
+/// (including a fixed fallback) may be admitted by checkHostBudget.
+pub fn compactBudget(page_bytes: []const usize, expert_count: u32, config: ?pager_mod.MoeOffloadConfig) !StaticPlacement {
+    var provisional = config;
+    if (provisional) |*cfg| cfg.ram_budget_mb = 0;
+    return staticPlacement(page_bytes, expert_count, provisional);
+}
+
 pub fn staticPlacement(page_bytes: []const usize, expert_count: u32, config: ?pager_mod.MoeOffloadConfig) !StaticPlacement {
     if (expert_count == 0 or page_bytes.len == 0) return error.InvalidFitq2ExpertPlacement;
     var page_bytes_sum: usize = 0;
@@ -388,15 +402,34 @@ pub fn staticPlacementForLayerBytes(layer_count: usize, page_bytes_sum: usize, e
     if (cfg.vram_budget_mb > 0) slots = @min(slots, try std.math.mul(usize, cfg.vram_budget_mb, mib) / page_bytes_sum);
     if (slots == 0) return error.InsufficientFitq2ExpertVram;
 
-    const ram_slots = expert_count - slots;
-    const ram_bytes = try std.math.mul(usize, ram_slots, page_bytes_sum);
-    if (cfg.ram_slots_per_layer > 0 and ram_slots > cfg.ram_slots_per_layer) return error.InsufficientFitq2ExpertRam;
-    if (cfg.ram_budget_mb > 0 and ram_bytes > try std.math.mul(usize, cfg.ram_budget_mb, mib)) return error.InsufficientFitq2ExpertRam;
-    return .{
+    const placement = StaticPlacement{
         .vram_slots = @intCast(slots),
         .vram_bytes = try std.math.mul(usize, slots, page_bytes_sum),
-        .ram_bytes = ram_bytes,
+        .ram_bytes = try std.math.mul(usize, expert_count - slots, page_bytes_sum),
     };
+    try placement.checkHostBudget(expert_count, config);
+    return placement;
+}
+
+test "FITQ2 compact host budget checks packed bytes, fallback and worst layer" {
+    const t = std.testing;
+    const mib = 1024 * 1024;
+    const pages = [_]usize{ 2 * mib, 2 * mib };
+    const sizes = @as([12]usize, @splat(mib));
+    var cfg: pager_mod.MoeOffloadConfig = .{ .vram_budget_mb = 12, .ram_budget_mb = 10 };
+    try t.expectError(error.InsufficientFitq2ExpertRam, staticPlacement(&pages, 6, cfg));
+    const budget = try compactBudget(&pages, 6, cfg);
+    try t.expectError(error.InsufficientFitq2ExpertRam, budget.checkHostBudget(6, cfg));
+    const layout = try CompactPlacement.packCounts(t.allocator, 6, &sizes, &pages, budget, &.{ 5, 2 });
+    defer layout.deinit(t.allocator);
+    try t.expectEqual(10 * mib, layout.placement.ram_bytes);
+    try layout.placement.checkHostBudget(6, cfg);
+    cfg.ram_budget_mb = 9;
+    try t.expectError(error.InsufficientFitq2ExpertRam, layout.placement.checkHostBudget(6, cfg));
+    cfg.ram_budget_mb = 12;
+    cfg.ram_slots_per_layer = 3;
+    try budget.checkHostBudget(6, cfg);
+    try t.expectError(error.InsufficientFitq2ExpertRam, layout.placement.checkHostBudget(6, cfg));
 }
 
 test "DeepSeek FITQ2 static expert placement accounts for unequal layer sizes and both tiers" {

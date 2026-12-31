@@ -39,3 +39,16 @@ test "D7 window bounds" {
     try std.testing.expect(!supported(4094, 10));
     try std.testing.expect(!supported(65536, 513));
 }
+
+test "D7 expert ranges have a unique owner and fit the kernel flag" {
+    var next: u32 = 0;
+    for (0..4) |rank| {
+        const slice = @import("dspine_body.zig").ExpertSlice.forRank(rank);
+        const flag = slice.packedRange();
+        try std.testing.expectEqual(next, flag & 255);
+        try std.testing.expectEqual(slice.count, flag >> 8);
+        try std.testing.expect(slice.count > 0);
+        next += slice.count;
+    }
+    try std.testing.expectEqual(@as(u32, 128), next);
+}

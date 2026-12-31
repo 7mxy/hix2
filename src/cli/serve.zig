@@ -2537,9 +2537,22 @@ fn fitq2StagedPoolMb(fp: anytype, initial_mb: usize, available: u64, floor: u64)
 
 fn defaultSymmetricPresetOffloadPct(kv_mode: kv_conv_pager.KvCacheMode) u8 {
     return switch (kv_mode) {
-        .hi4_kv, .hi2_5b, .hi2_8b => 74,
-        else => 76,
+        .hi4_kv, .hi2_4b, .hi2_5b, .hi2_6b, .hi2_8b, .fp8_e4m3, .fp8_e5m2 => 74,
+        .int8_per32 => 75,
+        .fp16 => 76,
     };
+}
+
+test "defaultSymmetricPresetOffloadPct reclaims freed KV VRAM for compact modes" {
+    try std.testing.expectEqual(@as(u8, 76), defaultSymmetricPresetOffloadPct(.fp16));
+    try std.testing.expectEqual(@as(u8, 75), defaultSymmetricPresetOffloadPct(.int8_per32));
+    try std.testing.expectEqual(@as(u8, 74), defaultSymmetricPresetOffloadPct(.fp8_e4m3));
+    try std.testing.expectEqual(@as(u8, 74), defaultSymmetricPresetOffloadPct(.fp8_e5m2));
+    try std.testing.expectEqual(@as(u8, 74), defaultSymmetricPresetOffloadPct(.hi4_kv));
+    try std.testing.expectEqual(@as(u8, 74), defaultSymmetricPresetOffloadPct(.hi2_4b));
+    try std.testing.expectEqual(@as(u8, 74), defaultSymmetricPresetOffloadPct(.hi2_5b));
+    try std.testing.expectEqual(@as(u8, 74), defaultSymmetricPresetOffloadPct(.hi2_6b));
+    try std.testing.expectEqual(@as(u8, 74), defaultSymmetricPresetOffloadPct(.hi2_8b));
 }
 
 /// Auto-select the preferred layer-batched prefill span sub-chunk count (4 -> 2)

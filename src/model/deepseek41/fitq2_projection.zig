@@ -253,6 +253,9 @@ pub const Projection = struct {
     desc: abi.Hix2FitqDesc,
     desc_va: u64,
     multi_row_gemv: bool = false,
+    // Match this projection's single-row CTA-SK4 reduction. Unsupported
+    // tiles use the one-row kernel with a separate workgroup per token.
+    greedy_order: bool = false,
     reuse8: bool = false,
     grid24: bool = false,
     row_select_world: usize = 0,
@@ -485,10 +488,11 @@ pub const Projection = struct {
             }
         }
         const matmul = kernels.forCode(self.desc.code);
-        const tile = verifyTile(matmul, tokens, k, n, self.multi_row_gemv);
-        const multi = multiRowGemv(matmul, tokens, self.multi_row_gemv);
+        const ordered = self.greedy_order and tokens >= 2 and tokens <= 8;
+        const tile = verifyTile(matmul, tokens, k, n, self.multi_row_gemv and !ordered);
+        const multi = multiRowGemv(matmul, tokens, self.multi_row_gemv and !ordered);
         const dispatch = if (self.row_select_world != 0 and tile != null) RowDispatch.select(true, self.row_select_world, device.gfxTarget(0) == hal.parseGfxTarget("gfx1030"), self.byte_desc_va != 0, self.desc.code, tokens, k, n) else RowDispatch.unchanged;
-        if (!dispatch.useWide(matmul) and (tokens <= 4 or multi != null or tile != null)) {
+        if (!dispatch.useWide(matmul) and (tokens <= 4 or ordered or multi != null or tile != null)) {
             const gemv = abi.Hix2FitqGemvA8Args{
                 .x_i8_va = scratch.activation.va,
                 .x_sc_va = scratch.scales.va,
@@ -503,7 +507,11 @@ pub const Projection = struct {
                 .out_f32 = 0,
                 .use_slc = 0,
             };
-            if (tile != null and self.byte_desc_va != 0) {
+            if (ordered and tokens >= 4 and k >= 512 and k % 128 == 0 and n % 32 == 0 and
+                matmul.tile_sk4 != null and matmul.gemv_a8_cta_sk4.symbol_ptr != 0)
+            {
+                try device.submitKernelEx(q, matmul.tile_sk4.?, .{ n / 32, (tokens + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gemv), null, opts);
+            } else if (tile != null and self.byte_desc_va != 0) {
                 var byte_args = gemv;
                 byte_args.desc_va = self.byte_desc_va;
                 try submitTiles(device, q, matmul.verify_bytes.?, byte_args, n, k, true, null, false, null, opts);

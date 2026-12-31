@@ -125,3 +125,28 @@ extern "C" __global__ __launch_bounds__(256, 2)
 void hix2_ds41_expand_tile_fq6(Hix2FitqGemvA8Args args) {
     hix2_kir::expand_tile<HIX2_FITQ_CODE_FQ6>(args);
 }
+
+extern "C" __global__ __launch_bounds__(128, 4)
+void hix2_ds41_sk4_fq4(Hix2FitqGemvA8Args args) {
+    hix2_kir::ds41_verify_tile<HIX2_FITQ_CODE_FQ4, 4, 8, true>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4)
+void hix2_ds41_sk4_fq5(Hix2FitqGemvA8Args args) {
+    hix2_kir::ds41_verify_tile<HIX2_FITQ_CODE_FQ5, 4, 8, true>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4)
+void hix2_ds41_sk4_fq5p5(Hix2FitqGemvA8Args args) {
+    hix2_kir::ds41_verify_tile<HIX2_FITQ_CODE_FQ5P5, 4, 8, true>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4)
+void hix2_ds41_sk4_fq6(Hix2FitqGemvA8Args args) {
+    hix2_kir::ds41_verify_tile<HIX2_FITQ_CODE_FQ6, 4, 8, true>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4)
+void hix2_ds41_sk4_groups_lo(Hix2FitqGemvA8GroupedArgs args) {
+    hix2_kir::ds41_verify_groups_lo<true>(args);
+}

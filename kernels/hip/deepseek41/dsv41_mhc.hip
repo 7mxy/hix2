@@ -104,6 +104,11 @@ void hix2_ds41_embed_gather(Hix2Ds41EmbedArgs a) {
 }
 
 extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_rmsnorm_ordered(Hix2Ds41RmsNormArgs a) {
+    hix2_kir::ds41_rmsnorm(a);
+}
+
+extern "C" __global__ __launch_bounds__(256)
 void hix2_ds41_rmsnorm(Hix2Ds41RmsNormArgs a) {
     const uint32_t m = hix2_readfirst_u32(blockIdx.x);
     if (m >= a.m_tokens) return;

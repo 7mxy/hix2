@@ -2758,23 +2758,26 @@ fn loadFitq2LptPerms(
     if (tp_world <= 1 or n_routed_experts == 0 or (n_routed_experts % tp_world) != 0) return null;
 
     // Strict precedence: HIX2_DS41_FITQ2_EXPERT_ORDER env > loaded ExpertProfile > fitq_stats.json.
-    if (util.env.getSlice("HIX2_DS41_FITQ2_EXPERT_ORDER") != null) {
-        return null;
-    }
-    if (expert_profile_path) |ep_path| {
-        const id = try checkpointIdentity(allocator, io, model_path, mc, .fitq2);
-        defer allocator.free(id.checkpoint_fingerprint);
-        if (try expert_profile_mod.ExpertProfile.loadWithBootstrapForCheckpoint(allocator, io, ep_path, expert_profile_save_path, id)) |prof_val| {
-            var prof = prof_val;
-            defer prof.deinit();
-            if (prof.has_counts) {
-                const counts = try prof.weightedCountsAlloc(allocator, expert_profile_mod.DEFAULT_PHASE_WEIGHTS);
-                defer allocator.free(counts);
-                return try buildPermsFromCounts(allocator, counts, num_layers, n_routed_experts, tp_world, "expert-profile");
+    const has_env_order = util.env.getSlice("HIX2_DS41_FITQ2_EXPERT_ORDER") != null;
+    switch (resolveFitq2OrderSource(has_env_order, expert_profile_path != null, true)) {
+        .env_order => return null,
+        .expert_profile => {
+            const ep_path = expert_profile_path.?;
+            const id = try checkpointIdentity(allocator, io, model_path, mc, .fitq2);
+            defer allocator.free(id.checkpoint_fingerprint);
+            if (try expert_profile_mod.ExpertProfile.loadWithBootstrapForCheckpoint(allocator, io, ep_path, expert_profile_save_path, id)) |prof_val| {
+                var prof = prof_val;
+                defer prof.deinit();
+                if (prof.has_counts) {
+                    const counts = try prof.weightedCountsAlloc(allocator, expert_profile_mod.DEFAULT_PHASE_WEIGHTS);
+                    defer allocator.free(counts);
+                    return try buildPermsFromCounts(allocator, counts, num_layers, n_routed_experts, tp_world, "expert-profile");
+                }
+                return try buildPermsFromOrder(allocator, prof.order(), num_layers, n_routed_experts, tp_world, "expert-profile-legacy");
             }
-            return try buildPermsFromOrder(allocator, prof.order(), num_layers, n_routed_experts, tp_world, "expert-profile-legacy");
-        }
-        // Missing file with load_path == save_path bootstraps cleanly from fitq_stats.json.
+            // Missing file with load_path == save_path bootstraps cleanly from fitq_stats.json.
+        },
+        .fitq_stats, .none => {},
     }
 
     const stats_path = try std.fmt.allocPrint(allocator, "{s}/fitq_stats.json", .{model_path});
@@ -2797,28 +2800,34 @@ fn loadFitq2HeatOrder(
     expert_profile_save_path: ?[]const u8,
 ) !?LoadedFitq2HeatOrder {
     // Strict precedence: HIX2_DS41_FITQ2_EXPERT_ORDER env > loaded ExpertProfile > fitq_stats.json.
-    if (util.env.getSlice("HIX2_DS41_FITQ2_EXPERT_ORDER")) |path| {
-        const json = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(2 * 1024 * 1024));
-        defer allocator.free(json);
-        const parsed = try std.json.parseFromSlice(Fitq2HeatOrder, allocator, json, .{});
-        errdefer parsed.deinit();
-        if (parsed.value.len != num_layers) return error.InvalidFitq2ExpertOrder;
-        return .{ .allocator = allocator, .parsed = parsed, .source_tag = "env:HIX2_DS41_FITQ2_EXPERT_ORDER" };
-    }
-    if (expert_profile_path) |ep_path| {
-        const id = try checkpointIdentity(allocator, io, model_path, mc, .fitq2);
-        defer allocator.free(id.checkpoint_fingerprint);
-        if (try expert_profile_mod.ExpertProfile.loadWithBootstrapForCheckpoint(allocator, io, ep_path, expert_profile_save_path, id)) |prof_val| {
-            var prof = prof_val;
-            defer prof.deinit();
-            if (prof.has_counts) {
-                const counts = try prof.weightedCountsAlloc(allocator, expert_profile_mod.DEFAULT_PHASE_WEIGHTS);
-                defer allocator.free(counts);
-                return try buildHeatOrderFromCounts(allocator, counts, num_layers, n_routed_experts, "expert-profile");
+    const env_order_path = util.env.getSlice("HIX2_DS41_FITQ2_EXPERT_ORDER");
+    switch (resolveFitq2OrderSource(env_order_path != null, expert_profile_path != null, true)) {
+        .env_order => {
+            const path = env_order_path.?;
+            const json = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(2 * 1024 * 1024));
+            defer allocator.free(json);
+            const parsed = try std.json.parseFromSlice(Fitq2HeatOrder, allocator, json, .{});
+            errdefer parsed.deinit();
+            if (parsed.value.len != num_layers) return error.InvalidFitq2ExpertOrder;
+            return .{ .allocator = allocator, .parsed = parsed, .source_tag = "env:HIX2_DS41_FITQ2_EXPERT_ORDER" };
+        },
+        .expert_profile => {
+            const ep_path = expert_profile_path.?;
+            const id = try checkpointIdentity(allocator, io, model_path, mc, .fitq2);
+            defer allocator.free(id.checkpoint_fingerprint);
+            if (try expert_profile_mod.ExpertProfile.loadWithBootstrapForCheckpoint(allocator, io, ep_path, expert_profile_save_path, id)) |prof_val| {
+                var prof = prof_val;
+                defer prof.deinit();
+                if (prof.has_counts) {
+                    const counts = try prof.weightedCountsAlloc(allocator, expert_profile_mod.DEFAULT_PHASE_WEIGHTS);
+                    defer allocator.free(counts);
+                    return try buildHeatOrderFromCounts(allocator, counts, num_layers, n_routed_experts, "expert-profile");
+                }
+                return try cloneHeatOrder(allocator, prof.order(), num_layers, n_routed_experts, "expert-profile-legacy");
             }
-            return try cloneHeatOrder(allocator, prof.order(), num_layers, n_routed_experts, "expert-profile-legacy");
-        }
-        // Missing file with load_path == save_path bootstraps cleanly from fitq_stats.json.
+            // Missing file with load_path == save_path bootstraps cleanly from fitq_stats.json.
+        },
+        .fitq_stats, .none => {},
     }
     const stats_path = try std.fmt.allocPrint(allocator, "{s}/fitq_stats.json", .{model_path});
     defer allocator.free(stats_path);

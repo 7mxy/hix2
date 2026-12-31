@@ -7,11 +7,29 @@
 
 namespace hix2_kir {
 
+// The one-token CTA-SK4 kernel accumulates blocks 0,4,8,... into
+// partial 0, then reduces partials 0 through 3 from left to right.
+// The original tiled kernels use a single partial in ascending K order.
+template <bool split4>
+struct Ds41VerifySum {
+    float partial[split4 ? 4 : 1] = {};
+
+    __device__ __forceinline__ void add(uint32_t i, float x) {
+        partial[split4 ? (i & 3u) : 0u] += x;
+    }
+
+    __device__ __forceinline__ float finish() const {
+        if constexpr (split4)
+            return ((partial[0] + partial[1]) + partial[2]) + partial[3];
+        return partial[0];
+    }
+};
+
 // Each Wave32 decodes one 128-element K block for the same 32 output
 // channels. Reuse every unpacked weight for up to eight input rows. Exchange
 // integer dot products in LDS, then assign a row per wave for the ordered
 // accumulation. Never add split floating-point partials in a different order.
-template <uint32_t CodeId, uint32_t rows = 4, uint32_t max_rows = 8>
+template <uint32_t CodeId, uint32_t rows = 4, uint32_t max_rows = 8, bool split4 = false>
 __device__ __forceinline__ void ds41_verify_tile(const Hix2FitqGemvA8Args& args) {
     static_assert(rows == 4 || rows == 8, "one Wave32 per row");
     constexpr uint32_t blocks = 8;
@@ -41,7 +59,7 @@ __device__ __forceinline__ void ds41_verify_tile(const Hix2FitqGemvA8Args& args)
     G_CPTR(float) scales = reinterpret_cast<G_CPTR(float)>(args.x_sc_va) + (row < args.m_tokens ? row : 0u) * nk;
     G_CPTR(int32_t) sums = reinterpret_cast<G_CPTR(int32_t)>(args.x_sum_va) + (row < args.m_tokens ? row : 0u) * nk;
 
-    float acc = 0.0f;
+    Ds41VerifySum<split4> acc;
     for (uint32_t start = 0; start < nk; start += blocks) {
         const uint32_t count = nk - start < blocks ? nk - start : blocks;
         if (start) __syncthreads();
@@ -92,19 +110,20 @@ __device__ __forceinline__ void ds41_verify_tile(const Hix2FitqGemvA8Args& args)
         #pragma unroll
         for (uint32_t i = 0; i < blocks; ++i) {
             if (i < count)
-                acc += fitq2_blk_contrib<CodeId>(dots[wave][i][lane], unit,
-                                                scales[start+i], sums[start+i]);
+                acc.add(i, fitq2_blk_contrib<CodeId>(dots[wave][i][lane], unit,
+                                                scales[start+i], sums[start+i]));
         }
     }
     if (row >= args.m_tokens) return;
     const float scale = reinterpret_cast<G_CPTR(float)>(d->eff_scale_va)[col];
     fitq_store_elem(args.out_va, static_cast<uint64_t>(row) * args.out_stride + col,
-                    args.out_f32, acc * scale);
+                    args.out_f32, acc.finish() * scale);
 }
 
 } // namespace hix2_kir
 
 namespace hix2_kir {
+template <bool split4 = false>
 __device__ __forceinline__ void ds41_verify_groups_lo(const Hix2FitqGemvA8GroupedArgs& args) {
     constexpr uint32_t id = kFitq2V4LoId;
     __shared__ int32_t dots[4][4][32];
@@ -138,9 +157,9 @@ __device__ __forceinline__ void ds41_verify_groups_lo(const Hix2FitqGemvA8Groupe
             const uint32_t op = hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(group->out_pid)[part]);
             const uint32_t xr = args.x_is_pid ? op : hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(group->xrow)[part]);
             const uint32_t first = ((xr >> (8u * wave)) & 255u) * nk;
-            float acc = 0.0f;
+            Ds41VerifySum<split4> acc;
             // Assign a wave per K block. Exchange integer dots, then accumulate
-            // each output row in the original, strictly increasing K-block order.
+            // each row in the selected order. Each group starts on a multiple of four.
             for (uint32_t start = 0; start < nk; start += 4u) {
                 const uint32_t begin = (start + wave) * 8u;
                 int32_t sum[4] = {};
@@ -194,7 +213,7 @@ __device__ __forceinline__ void ds41_verify_groups_lo(const Hix2FitqGemvA8Groupe
                         if (start + i < nk) {
                             const float scale = __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(sc), i));
                             const int32_t total = __builtin_amdgcn_readlane(xs, i);
-                            acc += fitq2_blk_contrib<id>(dots[wave][i][lane], unit, scale, total, dyn.kShiftC);
+                            acc.add(i, fitq2_blk_contrib<id>(dots[wave][i][lane], unit, scale, total, dyn.kShiftC));
                         }
                     }
                 }
@@ -202,7 +221,7 @@ __device__ __forceinline__ void ds41_verify_groups_lo(const Hix2FitqGemvA8Groupe
             if (wave < rows && col < n) {
                 const uint32_t row = (op >> (8u * wave)) & 255u;
                 const float scale = reinterpret_cast<G_CPTR(float)>(d->eff_scale_va)[col];
-                fitq_store_elem(args.out_va, static_cast<uint64_t>(row) * args.out_stride + col, args.out_f32, acc * scale);
+                fitq_store_elem(args.out_va, static_cast<uint64_t>(row) * args.out_stride + col, args.out_f32, acc.finish() * scale);
             }
         }
     }

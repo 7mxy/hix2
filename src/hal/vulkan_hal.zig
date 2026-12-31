@@ -3817,6 +3817,7 @@ pub fn runKirTier1BundleSmoke(
 ) !usize {
     const vk = try VulkanHal.create(allocator);
     defer vk.halHandle().deinit();
+    _ = try vk.halHandle().initDevices(&.{});
     var bundle = try vk.loadKirTier1Bundle(0, manifest_json, spv_bytes);
     defer bundle.deinit();
     if (!bundle.verifyHandles()) return error.InvalidKirSpirv;
@@ -4015,6 +4016,7 @@ pub fn runKirTier1DispatchParity(
     const vk = try VulkanHal.create(allocator);
     defer vk.halHandle().deinit();
     const h = vk.halHandle();
+    _ = try h.initDevices(&.{});
 
     var bundle = try vk.loadKirTier1Bundle(0, manifest_json, spv_bytes);
     defer bundle.deinit();
@@ -4506,9 +4508,9 @@ test "KirTier1Bundle manifest parsing, BDA PushConstant validation, and device l
         \\{"format":"hix2-kir-vulkan-bundle/1","wave_size":32,"kernel_count":1,"kernels":[{"name":"a","group":"g","block_threads":32,"lds_bytes":0,"num_params":2,"bda_pointer_params":1,"scalar_params":1,"push_const_bytes":4294967294,"push_const_range_bytes":4294967294}]}
     ));
 
-    // Smoke helper handles CPU-only hosts without a Vulkan ICD cleanly.
-    if (runKirTier1BundleSmoke(allocator, valid_json, &spv16)) |_| {
-        // Real ICD path validated by caller on Vulkan hardware.
+    // Smoke helper handles hosts without a Vulkan ICD/device (and invalid SPIR-V) cleanly.
+    if (runKirTier1BundleSmoke(allocator, valid_json, spv16[0..16])) |_| {
+        return error.TestUnexpectedResult;
     } else |err| {
         try std.testing.expect(err == error.VulkanUnavailable or err == error.InvalidKirSpirv);
     }
@@ -4586,14 +4588,16 @@ test "KirPushConstBuilder, computeKirGrid, CPU reference helpers, and parity fal
     cpuRefHi2V7Dot4GemvF16(&.{w_word}, &.{x_word}, &.{f32ToF16Bits(0.5)}, 0.5, &gout, 1, 1);
     try std.testing.expectApproxEqAbs(@as(f32, -3.0), f16BitsToF32(gout[0]), 1.0e-3);
 
-    // 4. Parity runner degrades cleanly without a Vulkan ICD.
+    // 4. Parity runner degrades cleanly without a Vulkan ICD/device (and rejects invalid SPIR-V).
     const valid_json =
         \\{"format":"hix2-kir-vulkan-bundle/1","wave_size":32,"kernel_count":1,"kernels":[{"name":"silu_mul_f16","group":"shared_ops","block_threads":256,"lds_bytes":0,"num_params":4,"bda_pointer_params":3,"scalar_params":1,"push_const_bytes":28,"push_const_range_bytes":28}]}
     ;
     var spv16: [20]u8 = @splat(0);
     std.mem.writeInt(u32, spv16[0..4], SPIRV_MAGIC, .little);
     std.mem.writeInt(u32, spv16[4..8], 0x0001_0600, .little);
-    if (runKirTier1DispatchParity(std.testing.allocator, valid_json, &spv16, 1.0e-2)) |_| {} else |err| {
+    if (runKirTier1DispatchParity(std.testing.allocator, valid_json, spv16[0..16], 1.0e-2)) |_| {
+        return error.TestUnexpectedResult;
+    } else |err| {
         try std.testing.expect(err == error.VulkanUnavailable or err == error.InvalidKirSpirv or err == error.KernelNotFound);
     }
 }

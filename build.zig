@@ -4584,4 +4584,46 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(modernbert_tests).step);
     test_step.dependOn(&b.addRunArtifact(exlr8_tests).step);
     test_step.dependOn(&b.addRunArtifact(kv_o1_tests).step);
+
+    // Surgical per-subsystem incremental test targets (§20).
+    // Reuse existing compiled test artifacts without altering default `test` or `main-test`.
+    const test_hal_step = b.step("test-hal", "Run HAL unit tests (elf_hsaco, aql_graph, hal, vulkan_hal, kernel_bundle, arch_policy, sdma)");
+    test_hal_step.dependOn(&b.addRunArtifact(elf_tests).step);
+    test_hal_step.dependOn(&b.addRunArtifact(aql_graph_tests).step);
+    test_hal_step.dependOn(&b.addRunArtifact(hal_tests).step);
+    test_hal_step.dependOn(&b.addRunArtifact(vulkan_hal_tests).step);
+    test_hal_step.dependOn(&b.addRunArtifact(kernel_bundle_tests).step);
+    test_hal_step.dependOn(&b.addRunArtifact(arch_policy_tests).step);
+    test_hal_step.dependOn(&b.addRunArtifact(sdma_tests).step);
+
+    const test_mem_step = b.step("test-mem", "Run memory/KV/Engram subsystem unit tests");
+    test_mem_step.dependOn(&b.addRunArtifact(engram_prefetch_tests).step);
+    test_mem_step.dependOn(&b.addRunArtifact(kv_o1_tests).step);
+
+    const test_sched_step = b.step("test-sched", "Run scheduler/topology subsystem unit tests");
+    test_sched_step.dependOn(&b.addRunArtifact(tp_policy_tests).step);
+    test_sched_step.dependOn(&b.addRunArtifact(pp_plan_tests).step);
+    test_sched_step.dependOn(&b.addRunArtifact(step_pipeline_tests).step);
+    test_sched_step.dependOn(&b.addRunArtifact(wait_queue_tests).step);
+    test_sched_step.dependOn(&b.addRunArtifact(lean_attn_sched_tests).step);
+
+    const test_spec_step = b.step("test-spec", "Run speculative decoding subsystem unit tests");
+    test_spec_step.dependOn(&b.addRunArtifact(spec_tests).step);
+    test_spec_step.dependOn(&b.addRunArtifact(spec_verify_core_tests).step);
+    test_spec_step.dependOn(&b.addRunArtifact(spec_rollback_core_tests).step);
+    test_spec_step.dependOn(&b.addRunArtifact(spec_depth_controller_tests).step);
+    test_spec_step.dependOn(&b.addRunArtifact(spec_dspine_tests).step);
+    test_spec_step.dependOn(&b.addRunArtifact(solospec_core_tests).step);
+    test_spec_step.dependOn(&b.addRunArtifact(mtp_core_tests).step);
+    test_spec_step.dependOn(&b.addRunArtifact(dflash2_core_tests).step);
+
+    const test_kir_step = b.step("test-kir", "Run HIX2-KIR compiler, graph verifier, and persistent host tests");
+    test_kir_step.dependOn(&kir_verify_graph.step);
+    test_kir_step.dependOn(&b.addRunArtifact(kir_tests).step);
+    test_kir_step.dependOn(&b.addRunArtifact(kir_persistent_host_test).step);
+
+    const test_pd_step = b.step("test-pd", "Run PD disaggregation protocol, registry, and router unit tests");
+    test_pd_step.dependOn(&b.addRunArtifact(pd_protocol_tests).step);
+    test_pd_step.dependOn(&b.addRunArtifact(pd_registry_tests).step);
+    test_pd_step.dependOn(&b.addRunArtifact(router_tests).step);
 }

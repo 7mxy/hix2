@@ -62,6 +62,7 @@ docker run --rm -p 8000:8000 --user "$(id -u):$(id -g)" \
 zig build -Doptimize=ReleaseFast                 # auto-detect arch, or -Dgpu-arch=both
 zig build isa-audit && zig build cpu-isa-audit
 zig build test --summary all
+zig build test-hal                               # or test-{mem,sched,spec,kir,pd} for fast subsystem loops
 ```
 
 ### Serve & Query

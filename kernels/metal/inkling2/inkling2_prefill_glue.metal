@@ -207,6 +207,7 @@ kernel void hix2_attn_res_prefill(
     const uint32_t M = args.m_tokens;
     const uint32_t n_blocks = args.n_blocks;
     const uint32_t n_states = n_blocks + 1u;
+    if (n_states > kMaxStates) return;
     const uint32_t num_queries = args.num_queries;
     const uint32_t h4_cnt = H >> 2;
     const float scaling = rsqrt(float(H));

@@ -613,7 +613,7 @@ pub fn runRealInkling2Suite(
     try eng.m.resetAllSeqsForKvMode(eng.kv_mode);
     try prefill.runPrefillSeqRange48VisitEx(&eng.m, &eng.p_ws, q, sig, p3_k, eng.kv_mode, 0, 0, prompt_tokens, true, null, null, .{}, null, null, &dummy_tok0);
     try eng.m.bindPersistentSeq(0);
-    try eng.m.startPersistentWorker(q, sig, bk.decode_megakernel);
+    try eng.m.startPersistentWorker(q, sig, bk.decode_megakernel orelse return error.MissingKernelModule);
     const mk_step1 = try eng.m.ringDecodeStep(0, @intCast(prompt_tokens.len), first_tok, eng.kv_mode, eng.dense_mode, false, decode.SOFTCAP);
     @memcpy(std.mem.sliceAsBytes(mk_lg1), eng.m.out_logits_host_buf.host_ptr.?[0 .. @as(usize, eng.m.vocab_size) * @sizeOf(f32)]);
     eng.m.stopPersistentWorker();
@@ -885,7 +885,7 @@ pub fn runTpSuite(
 
         ref_dec0_logits = try allocator.alloc(f32, m1.vocab_size);
 
-        try m1.startPersistentWorker(q0, &s0, k0.decode_megakernel);
+        try m1.startPersistentWorker(q0, &s0, k0.decode_megakernel orelse return error.MissingKernelModule);
         var cur_tok = ref_prefill_tok;
         var pos: u32 = @intCast(prompt_tokens.len);
         const dense_mode: u32 = if (pack_file_path != null) 0 else 1;
@@ -1088,7 +1088,7 @@ pub fn runTpSuite(
 
     // Start persistent megakernels on all W GPUs
     for (0..w) |r| {
-        try models[r].startPersistentWorker(queues[r], &sigs[r], kernels[r].decode_megakernel);
+        try models[r].startPersistentWorker(queues[r], &sigs[r], kernels[r].decode_megakernel orelse return error.MissingKernelModule);
     }
 
     const tp_dec0_logits = try allocator.alloc(f32, ref_dec0_logits.len);

@@ -5829,8 +5829,8 @@ pub const Inkling2ServeOpts = struct {
     moe_prefill_act: continuous_batch.MoePrefillAct = .int8,
     p3_k: prefill.Phase3Kernels,
     bk_s: batched_decode.BatchedDecodeKernels,
-    vk_s: vision.VisionKernels,
-    dk_s: dspark.DsparkKernels,
+    vk_s: ?vision.VisionKernels = null,
+    dk_s: ?dspark.DsparkKernels = null,
 };
 
 pub const Inkling2PackSizing = struct {
@@ -6475,9 +6475,9 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .moe_prefill_act = opts.moe_prefill_act,
         .speculator_mode = effective_spec_mode,
         .vcn_mode = .auto,
-        .enable_megakernel = (c.steer_file == null),
-        .enable_graphs = true,
-        .enforce_zero_eager_decode = true,
+        .enable_megakernel = (c.steer_file == null and c.topo.backend != .metal),
+        .enable_graphs = (c.topo.backend != .metal),
+        .enforce_zero_eager_decode = (c.topo.backend != .metal),
         .max_active_seqs = c.max_active_seqs,
         .max_snapshots = if (avail_budget <= 12 * @as(u64, 1024 * 1024 * 1024)) 4 else continuous_batch.DEFAULT_MAX_SNAPSHOTS,
         .prefill_chunk = ink_prefill_chunk,

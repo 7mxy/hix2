@@ -87,9 +87,9 @@ pub const Phase3Kernels = struct {
     dense_gemm_128x128: hal.KernelDesc,
     dense_gemm_64x128: hal.KernelDesc,
     moe_router_topk8_prefill: hal.KernelDesc,
-    moe_sort_tiles_prefill: hal.KernelDesc,
-    moe_fwht_i8_prefill: hal.KernelDesc,
-    moe_prefill_a8_v8: hal.KernelDesc,
+    moe_sort_tiles_prefill: ?hal.KernelDesc = null,
+    moe_fwht_i8_prefill: ?hal.KernelDesc = null,
+    moe_prefill_a8_v8: ?hal.KernelDesc = null,
     moe_prefill_a16: ?hal.KernelDesc = null,
     kv_prep_paged: hal.KernelDesc,
     kv_state_commit: hal.KernelDesc,
@@ -112,7 +112,7 @@ pub const Phase3Kernels = struct {
     softcap_argmax: hal.KernelDesc,
     dense_gemv: hal.KernelDesc,
     dense_gemv_m8: ?hal.KernelDesc = null,
-    decode_megakernel: hal.KernelDesc,
+    decode_megakernel: ?hal.KernelDesc = null,
     vis_inject: ?hal.KernelDesc = null,
     copy_bytes_u32: ?hal.KernelDesc = null,
     batch_copy_u32: ?hal.KernelDesc = null,
@@ -166,16 +166,23 @@ pub fn loadPhase3KernelsForDev(
     dev_idx: u32,
     load_vit_inject: bool,
 ) !Phase3Kernels {
+    const is_metal = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET);
     const common_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "common_ops.hsaco");
     const dgemm_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dense_gemm.hsaco");
-    const pa8_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_prefill_a8.hsaco");
-    const pa16_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_prefill_a16.hsaco");
+    const pa8_mod: ?hal.ModuleHandle = if (is_metal) null else try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_prefill_a8.hsaco");
+    const pa16_mod: ?hal.ModuleHandle = if (is_metal) null else try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_prefill_a16.hsaco");
     const pattn_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "inkling2_prefill_attn.hsaco");
     const pglue_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "inkling2_prefill_glue.hsaco");
-    const mega_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "inkling2_megakernel.hsaco");
+    const mega_mod: ?hal.ModuleHandle = if (is_metal) null else try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "inkling2_megakernel.hsaco");
     const bdec_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "inkling2_batched_decode.hsaco");
     const fitq2_k: fitq_loader_common.Fitq2Kernels = fitq_loader_common.Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) catch .{};
     const moe_ops_mod = device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "inkling2_moe_ops.hsaco") catch null;
+    const moe_router_k: hal.KernelDesc = if (pa8_mod) |pm|
+        try device.getKernel(pm, "hix2_moe_router_topk8_prefill")
+    else if (moe_ops_mod) |mm|
+        try device.getKernel(mm, "hix2_moe_router_topk8_f32")
+    else
+        return error.MissingKernelModule;
     const softcap_swiglu_k: ?hal.KernelDesc = if (moe_ops_mod) |mm| (device.getKernel(mm, "hix2_softcapped_swiglu_f16") catch null) else null;
     const build_moe_groups_k: ?hal.KernelDesc = if (moe_ops_mod) |mm| (device.getKernel(mm, "hix2_build_moe_unique_groups") catch null) else null;
     const rkv_mod = device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "inkling2_rkv_attn.hsaco") catch null;
@@ -220,15 +227,15 @@ pub fn loadPhase3KernelsForDev(
         .dense_gemm_128x128 = try device.getKernel(dgemm_mod, "hix2_dense_gemm_128x128"),
         .dense_gemm_64x128 = try device.getKernel(dgemm_mod, "hix2_dense_gemm_64x128"),
         .dense_gemm_k = try dense_gemm.Kernels.load(device, dgemm_mod),
-        .moe_router_topk8_prefill = try device.getKernel(pa8_mod, "hix2_moe_router_topk8_prefill"),
-        .moe_router_logits = device.getKernel(pa8_mod, "hix2_moe_router_logits_prefill") catch null,
-        .moe_router_logits_bm64 = device.getKernel(pa8_mod, "hix2_moe_router_logits_bm64_prefill") catch null,
-        .moe_router_select = device.getKernel(pa8_mod, "hix2_moe_router_select_prefill") catch null,
-        .moe_sort_tiles_prefill = try device.getKernel(pa8_mod, "hix2_moe_sort_tiles_prefill"),
-        .moe_fwht_i8_prefill = try device.getKernel(pa8_mod, "hix2_moe_fwht_i8_prefill"),
-        .moe_prefill_a8_v8 = try device.getKernel(pa8_mod, "hix2_moe_prefill_a8_v8"),
-        .moe_prefill_a8_bm16 = device.getKernel(pa8_mod, "hix2_moe_prefill_a8_bm16") catch null,
-        .moe_prefill_a16 = try device.getKernel(pa16_mod, "hix2_moe_prefill_a16"),
+        .moe_router_topk8_prefill = moe_router_k,
+        .moe_router_logits = if (pa8_mod) |pm| device.getKernel(pm, "hix2_moe_router_logits_prefill") catch null else null,
+        .moe_router_logits_bm64 = if (pa8_mod) |pm| device.getKernel(pm, "hix2_moe_router_logits_bm64_prefill") catch null else null,
+        .moe_router_select = if (pa8_mod) |pm| device.getKernel(pm, "hix2_moe_router_select_prefill") catch null else null,
+        .moe_sort_tiles_prefill = if (pa8_mod) |pm| try device.getKernel(pm, "hix2_moe_sort_tiles_prefill") else null,
+        .moe_fwht_i8_prefill = if (pa8_mod) |pm| try device.getKernel(pm, "hix2_moe_fwht_i8_prefill") else null,
+        .moe_prefill_a8_v8 = if (pa8_mod) |pm| try device.getKernel(pm, "hix2_moe_prefill_a8_v8") else null,
+        .moe_prefill_a8_bm16 = if (pa8_mod) |pm| device.getKernel(pm, "hix2_moe_prefill_a8_bm16") catch null else null,
+        .moe_prefill_a16 = if (pa16_mod) |pm| try device.getKernel(pm, "hix2_moe_prefill_a16") else null,
         .kv_prep_paged = try device.getKernel(pattn_mod, "hix2_prefill_kv_prep_paged"),
         .kv_state_commit = try device.getKernel(pattn_mod, "hix2_prefill_kv_state_commit"),
         .attn_tiled_fp16 = try device.getKernel(pattn_mod, "hix2_prefill_attn_tiled_fp16"),
@@ -252,7 +259,7 @@ pub fn loadPhase3KernelsForDev(
         .softcap_argmax = try device.getKernel(common_mod, "hix2_softcap_argmax_f32"),
         .dense_gemv = try device.getKernel(common_mod, "hix2_dense_gemv_f16"),
         .dense_gemv_m8 = device.getKernel(common_mod, "hix2_dense_gemv_f16_m8") catch null,
-        .decode_megakernel = try device.getKernel(mega_mod, "hix2_decode_megakernel"),
+        .decode_megakernel = if (mega_mod) |mm| try device.getKernel(mm, "hix2_decode_megakernel") else null,
         .vis_inject = vis_inject_k,
         .copy_bytes_u32 = try device.getKernel(common_mod, "hix2_copy_bytes_u32"),
         .batch_copy_u32 = try device.getKernel(common_mod, "hix2_batch_copy_u32"),
@@ -265,7 +272,7 @@ pub fn loadPhase3KernelsForDev(
         .softcap_argmax_final = try device.getKernel(common_mod, "hix2_softcap_argmax_final_f32"),
         .moe_group = try device.getKernel(bdec_mod, "hix2_batched_moe_group"),
         .moe_fwht_scale = try device.getKernel(bdec_mod, "hix2_batched_moe_fwht_scale"),
-        .hi2_moe = try device.getKernel(bdec_mod, "hix2_batched_hi2_moe"),
+        .hi2_moe = if (is_metal) null else try device.getKernel(bdec_mod, "hix2_batched_hi2_moe"),
         .batched_dense_multi = try device.getKernel(common_mod, "hix2_batched_dense_multi"),
         .batched_softcap_argmax = try device.getKernel(common_mod, "hix2_batched_softcap_argmax"),
         .fitq2 = fitq2_k,
@@ -923,7 +930,7 @@ pub fn submitFitq2MoePrefill(
         q,
         &k.fitq2,
         swiglu_k,
-        k.moe_sort_tiles_prefill,
+        k.moe_sort_tiles_prefill orelse return error.MissingKernelModule,
         emeta_all[layer_idx],
         lay.experts_w13_va,
         lay.experts_w3_va,
@@ -1688,7 +1695,7 @@ fn submitVisitMoEA8PrefillCoreAt(
                 .expert_mod = emod,
                 .tile_bm = 32,
             };
-            try m.device.submitKernelEx(q, k.moe_sort_tiles_prefill, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sort_a), null, first_opts);
+            try m.device.submitKernelEx(q, k.moe_sort_tiles_prefill orelse return error.MissingKernelModule, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sort_a), null, first_opts);
 
             const fw1 = abi.Hix2BatchedMoeFwhtArgs{
                 .x_va = ln2_off_va,
@@ -1857,7 +1864,9 @@ fn submitVisitMoEA8PrefillCoreAt(
 
     const use_bm16 = shouldUsePrefillBm16(pairs_u32, emod, k.moe_prefill_a8_bm16 != null);
     const tile_bm: u32 = if (use_bm16) 16 else 32;
-    const moe_k: hal.KernelDesc = if (use_bm16) k.moe_prefill_a8_bm16.? else k.moe_prefill_a8_v8;
+    const moe_k: hal.KernelDesc = if (use_bm16) k.moe_prefill_a8_bm16.? else (k.moe_prefill_a8_v8 orelse return error.MissingKernelModule);
+    const sort_k: hal.KernelDesc = k.moe_sort_tiles_prefill orelse return error.MissingKernelModule;
+    const fwht_k: hal.KernelDesc = k.moe_fwht_i8_prefill orelse return error.MissingKernelModule;
     const tiles_w13: u32 = ws.max_tiles_w13;
     const tiles_w2: u32 = ws.max_tiles_w2;
     const max_ctas: u32 = (pairs_u32 + tile_bm - 1) / tile_bm + emod;
@@ -1871,7 +1880,7 @@ fn submitVisitMoEA8PrefillCoreAt(
         .expert_mod = emod,
         .tile_bm = tile_bm,
     };
-    try m.device.submitKernelEx(q, k.moe_sort_tiles_prefill, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sort_a), null, first_opts);
+    try m.device.submitKernelEx(q, sort_k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sort_a), null, first_opts);
 
     const fw1 = abi.Hix2MoeFwhtI8Args{
         .x_va = ln2_off_va,
@@ -1890,7 +1899,7 @@ fn submitVisitMoEA8PrefillCoreAt(
         .col_off = 0,
         .act_off = 0,
     };
-    try m.device.submitKernelEx(q, k.moe_fwht_i8_prefill, .{ pairs_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw1), null, q_par);
+    try m.device.submitKernelEx(q, fwht_k, .{ pairs_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw1), null, q_par);
 
     const mm1 = abi.Hix2MoePrefillA8Args{
         .x_i8_va = ws.x_i8_s.va,
@@ -1929,7 +1938,7 @@ fn submitVisitMoEA8PrefillCoreAt(
         .col_off = m.tp_col_off,
         .act_off = m.tp_act_off,
     };
-    try m.device.submitKernelEx(q, k.moe_fwht_i8_prefill, .{ pairs_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null, q_pipe);
+    try m.device.submitKernelEx(q, fwht_k, .{ pairs_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null, q_pipe);
 
     const mm2 = abi.Hix2MoePrefillA8Args{
         .x_i8_va = ws.x_i8_s.va,

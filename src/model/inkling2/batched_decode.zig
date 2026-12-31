@@ -70,7 +70,7 @@ pub const BatchedDecodeKernels = struct {
     sconv_res: hal.KernelDesc,
     moe_group: hal.KernelDesc,
     moe_fwht_scale: hal.KernelDesc,
-    hi2_moe: hal.KernelDesc,
+    hi2_moe: ?hal.KernelDesc = null,
     moe_accum_sconv_res: hal.KernelDesc,
     softcap_argmax: hal.KernelDesc,
     embed_norm: hal.KernelDesc,
@@ -80,7 +80,7 @@ pub const BatchedDecodeKernels = struct {
     final_norm_tap: hal.KernelDesc,
     copy_f32: hal.KernelDesc,
     moe_router_topk8_prefill: hal.KernelDesc,
-    decode_megakernel: hal.KernelDesc,
+    decode_megakernel: ?hal.KernelDesc = null,
     sample_logits: ?hal.KernelDesc = null,
     sconv_res_attn_f32: ?hal.KernelDesc = null,
     sconv_res_f32: ?hal.KernelDesc = null,
@@ -117,7 +117,7 @@ pub fn loadBatchedDecodeKernelsForDev(
         .sconv_res = try device.getKernel(bat_mod, "hix2_batched_sconv_res"),
         .moe_group = try device.getKernel(bat_mod, "hix2_batched_moe_group"),
         .moe_fwht_scale = try device.getKernel(bat_mod, "hix2_batched_moe_fwht_scale"),
-        .hi2_moe = try device.getKernel(bat_mod, "hix2_batched_hi2_moe"),
+        .hi2_moe = p3_k.hi2_moe,
         .moe_accum_sconv_res = try device.getKernel(bat_mod, "hix2_batched_moe_accum_sconv_res"),
         .softcap_argmax = p3_k.batched_softcap_argmax.?,
         .embed_norm = p3_k.embed_norm,
@@ -499,7 +499,7 @@ pub fn asRaggedKernels(k: BatchedDecodeKernels) !prefill.RaggedDecodeKernels {
         .sconv_res_f32 = k.sconv_res_f32 orelse return error.KernelNotLoaded,
         .moe_group = k.moe_group,
         .moe_fwht_scale = k.moe_fwht_scale,
-        .hi2_moe = k.hi2_moe,
+        .hi2_moe = k.hi2_moe orelse return error.MissingKernelModule,
         .rkv_batched_kv_prep = k.rkv_batched_kv_prep,
         .rkv_batched_attn = k.rkv_batched_attn,
     };
@@ -1156,11 +1156,12 @@ fn submitBatchedMoeBody(
         .pad0 = 0,
         .pad1 = 0,
     };
-    try m.device.submitKernelEx(q, k.hi2_moe, .{ ws.max_tiles_w13, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm1), null, q_pipe);
+    const hi2_moe_k = k.hi2_moe orelse return error.MissingKernelModule;
+    try m.device.submitKernelEx(q, hi2_moe_k, .{ ws.max_tiles_w13, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm1), null, q_pipe);
     if (lay.experts_w3_va != 0) {
         var hm1_w3 = hm1;
         hm1_w3.experts_desc_va = lay.experts_w3_va;
-        try m.device.submitKernelEx(q, k.hi2_moe, .{ ws.max_tiles_w13, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm1_w3), null, q_par);
+        try m.device.submitKernelEx(q, hi2_moe_k, .{ ws.max_tiles_w13, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm1_w3), null, q_par);
     }
 
     const fw2 = abi.Hix2BatchedMoeFwhtArgs{
@@ -1194,7 +1195,7 @@ fn submitBatchedMoeBody(
         .pad0 = 0,
         .pad1 = 0,
     };
-    try m.device.submitKernelEx(q, k.hi2_moe, .{ ws.max_tiles_w2, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm2), null, q_pipe);
+    try m.device.submitKernelEx(q, hi2_moe_k, .{ ws.max_tiles_w2, emod, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&hm2), null, q_pipe);
 }
 
 fn submitVisitD2ToRouter(

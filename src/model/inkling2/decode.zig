@@ -2092,10 +2092,31 @@ pub const MegaModel = struct {
         }
 
         {
-            const mq_bytes = if (!is_v7)
+            const mq_bytes: []u8 = if (!is_v7)
                 try stream.readEntryAlloc(allocator, "msg_queries")
-            else
-                try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, "msg_queries", &.{ "model.llm.middle_cycle_cross_pass_queries", "model.language_model.message_input.query" });
+            else blk_mq: {
+                const n_loop = cfg.loop_end - cfg.loop_start;
+                const row_bytes = H * @sizeOf(f32);
+                const cp_q_opt = hi2_v7_pack.resolveStaticEntry(&stream, true, "msg_queries", &.{"model.llm.middle_cycle_cross_pass_queries"});
+                const cp_kv_opt = hi2_v7_pack.resolveStaticEntry(&stream, true, "middle_cycle_cross_pass_kv_queries", &.{"model.llm.middle_cycle_cross_pass_kv_queries"});
+                if (cp_q_opt != null and cp_kv_opt != null) {
+                    const cp_q = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, "middle_cycle_cross_pass_queries", &.{"model.llm.middle_cycle_cross_pass_queries"});
+                    defer allocator.free(cp_q);
+                    const cp_kv = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, "middle_cycle_cross_pass_kv_queries", &.{"model.llm.middle_cycle_cross_pass_kv_queries"});
+                    defer allocator.free(cp_kv);
+                    if (cp_q.len != n_loop * 2 * row_bytes or cp_kv.len != n_loop * 2 * row_bytes) return error.ShapeMismatch;
+                    const out_mq = try allocator.alloc(u8, n_loop * 4 * row_bytes);
+                    for (0..n_loop) |jo| {
+                        const dst = out_mq[jo * 4 * row_bytes ..];
+                        @memcpy(dst[0 * row_bytes ..][0..row_bytes], cp_q[(2 * jo + 0) * row_bytes ..][0..row_bytes]); // m_q
+                        @memcpy(dst[1 * row_bytes ..][0..row_bytes], cp_kv[(2 * jo + 0) * row_bytes ..][0..row_bytes]); // m_k
+                        @memcpy(dst[2 * row_bytes ..][0..row_bytes], cp_kv[(2 * jo + 1) * row_bytes ..][0..row_bytes]); // m_v
+                        @memcpy(dst[3 * row_bytes ..][0..row_bytes], cp_q[(2 * jo + 1) * row_bytes ..][0..row_bytes]); // m_m
+                    }
+                    break :blk_mq out_mq;
+                }
+                break :blk_mq try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, "msg_queries", &.{ "model.llm.middle_cycle_cross_pass_queries", "model.language_model.message_input.query" });
+            };
             defer allocator.free(mq_bytes);
             const per_mq = 4 * H * @sizeOf(f32);
             if (mq_bytes.len != (cfg.loop_end - cfg.loop_start) * per_mq) return error.ShapeMismatch;
@@ -2136,10 +2157,19 @@ pub const MegaModel = struct {
             else blk_aq: {
                 var a0: [128]u8 = undefined;
                 var a1: [128]u8 = undefined;
-                const alts = [_][]const u8{
-                    try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn_res.attn_query", .{l}),
-                    try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.attention_input.query", .{l}),
-                };
+                var a2: [128]u8 = undefined;
+                const alts = if (l > 0)
+                    [_][]const u8{
+                        try std.fmt.bufPrint(&a0, "model.llm.attn_res.attn_queries.{d}", .{l - 1}),
+                        try std.fmt.bufPrint(&a1, "model.llm.layers.{d}.attn_res.attn_query", .{l}),
+                        try std.fmt.bufPrint(&a2, "model.language_model.layers.{d}.attention_input.query", .{l}),
+                    }
+                else
+                    [_][]const u8{
+                        try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn_res.attn_query", .{l}),
+                        try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.attention_input.query", .{l}),
+                        "",
+                    };
                 if (l == 0 and hi2_v7_pack.resolveStaticEntry(&stream, true, "L0.attn_ar_q", &alts) == null) {
                     const z = try allocator.alloc(u8, H * @sizeOf(f32));
                     defer allocator.free(z);
@@ -2155,9 +2185,11 @@ pub const MegaModel = struct {
             else blk_mq: {
                 var a0: [128]u8 = undefined;
                 var a1: [128]u8 = undefined;
+                var a2: [128]u8 = undefined;
                 const alts = [_][]const u8{
-                    try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn_res.mlp_query", .{l}),
-                    try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.mlp_input.query", .{l}),
+                    try std.fmt.bufPrint(&a0, "model.llm.attn_res.mlp_queries.{d}", .{l}),
+                    try std.fmt.bufPrint(&a1, "model.llm.layers.{d}.attn_res.mlp_query", .{l}),
+                    try std.fmt.bufPrint(&a2, "model.language_model.layers.{d}.mlp_input.query", .{l}),
                 };
                 const b = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_ar_q", .{l}), &alts);
                 defer allocator.free(b);
@@ -2247,47 +2279,65 @@ pub const MegaModel = struct {
                     var a0: [128]u8 = undefined;
                     var a1: [128]u8 = undefined;
                     var a2: [128]u8 = undefined;
-                    const g_wd = [_][]const u8{
-                        try std.fmt.bufPrint(&a0, "model.language_model.layers.{d}.q_message_gate.down_proj.weight", .{l}),
-                        try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.k_message_gate.down_proj.weight", .{l}),
-                        try std.fmt.bufPrint(&a2, "model.language_model.layers.{d}.v_message_gate.down_proj.weight", .{l}),
+                    var a3: [128]u8 = undefined;
+                    var a4: [128]u8 = undefined;
+                    var a5: [128]u8 = undefined;
+                    const g_wd_llm = [_][]const u8{
+                        try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.controllers.attn.down_weight", .{l}),
+                        try std.fmt.bufPrint(&a1, "model.llm.layers.{d}.controllers.k.down_weight", .{l}),
+                        try std.fmt.bufPrint(&a2, "model.llm.layers.{d}.controllers.v.down_weight", .{l}),
                     };
-                    const b1 = try hi2_v7_pack.readStaticStackedAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wd", .{l}), &.{&g_wd}, cfg.loop_gate_rank, 2 * H);
+                    const g_wd_hf = [_][]const u8{
+                        try std.fmt.bufPrint(&a3, "model.language_model.layers.{d}.q_message_gate.down_proj.weight", .{l}),
+                        try std.fmt.bufPrint(&a4, "model.language_model.layers.{d}.k_message_gate.down_proj.weight", .{l}),
+                        try std.fmt.bufPrint(&a5, "model.language_model.layers.{d}.v_message_gate.down_proj.weight", .{l}),
+                    };
+                    const b1 = try hi2_v7_pack.readStaticStackedAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wd", .{l}), &.{ &g_wd_llm, &g_wd_hf }, cfg.loop_gate_rank, 2 * H);
                     defer allocator.free(b1);
                     const r1 = try self.uploadDenseSymI8F16Bytes(b1, 3 * cfg.loop_gate_rank, 2 * H);
                     qkv_wd_va = r1.fp16_va;
                     qkv_wd_i8 = r1.i8s;
-                    const g_wf = [_][]const u8{
-                        try std.fmt.bufPrint(&a0, "model.language_model.layers.{d}.q_message_gate.forget_gate_proj.weight", .{l}),
-                        try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.k_message_gate.forget_gate_proj.weight", .{l}),
-                        try std.fmt.bufPrint(&a2, "model.language_model.layers.{d}.v_message_gate.forget_gate_proj.weight", .{l}),
+                    const g_wf_llm = [_][]const u8{
+                        try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.controllers.attn.forget_weight", .{l}),
+                        try std.fmt.bufPrint(&a1, "model.llm.layers.{d}.controllers.k.forget_weight", .{l}),
+                        try std.fmt.bufPrint(&a2, "model.llm.layers.{d}.controllers.v.forget_weight", .{l}),
                     };
-                    const b2 = try hi2_v7_pack.readStaticStackedAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wf", .{l}), &.{&g_wf});
+                    const g_wf_hf = [_][]const u8{
+                        try std.fmt.bufPrint(&a3, "model.language_model.layers.{d}.q_message_gate.forget_gate_proj.weight", .{l}),
+                        try std.fmt.bufPrint(&a4, "model.language_model.layers.{d}.k_message_gate.forget_gate_proj.weight", .{l}),
+                        try std.fmt.bufPrint(&a5, "model.language_model.layers.{d}.v_message_gate.forget_gate_proj.weight", .{l}),
+                    };
+                    const b2 = try hi2_v7_pack.readStaticStackedAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wf", .{l}), &.{ &g_wf_llm, &g_wf_hf });
                     defer allocator.free(b2);
                     const r2 = try self.uploadDenseSymI8F32Bytes(b2, 3 * H, cfg.loop_gate_rank);
                     qkv_wf_va = r2.f32_va;
                     qkv_wf_i8 = r2.i8s;
-                    const g_wg = [_][]const u8{
-                        try std.fmt.bufPrint(&a0, "model.language_model.layers.{d}.q_message_gate.message_gate_proj.weight", .{l}),
-                        try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.k_message_gate.message_gate_proj.weight", .{l}),
-                        try std.fmt.bufPrint(&a2, "model.language_model.layers.{d}.v_message_gate.message_gate_proj.weight", .{l}),
+                    const g_wg_llm = [_][]const u8{
+                        try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.controllers.attn.gain_weight", .{l}),
+                        try std.fmt.bufPrint(&a1, "model.llm.layers.{d}.controllers.k.gain_weight", .{l}),
+                        try std.fmt.bufPrint(&a2, "model.llm.layers.{d}.controllers.v.gain_weight", .{l}),
                     };
-                    const b3 = try hi2_v7_pack.readStaticStackedAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wg", .{l}), &.{&g_wg});
+                    const g_wg_hf = [_][]const u8{
+                        try std.fmt.bufPrint(&a3, "model.language_model.layers.{d}.q_message_gate.message_gate_proj.weight", .{l}),
+                        try std.fmt.bufPrint(&a4, "model.language_model.layers.{d}.k_message_gate.message_gate_proj.weight", .{l}),
+                        try std.fmt.bufPrint(&a5, "model.language_model.layers.{d}.v_message_gate.message_gate_proj.weight", .{l}),
+                    };
+                    const b3 = try hi2_v7_pack.readStaticStackedAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wg", .{l}), &.{ &g_wg_llm, &g_wg_hf });
                     defer allocator.free(b3);
                     const r3 = try self.uploadDenseSymI8F32Bytes(b3, 3 * H, cfg.loop_gate_rank);
                     qkv_wg_va = r3.f32_va;
                     qkv_wg_i8 = r3.i8s;
-                    const b4 = try hi2_v7_pack.readStaticAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wd", .{l}), &.{try std.fmt.bufPrint(&a0, "model.language_model.layers.{d}.mlp_message_gate.down_proj.weight", .{l})}, &.{}, cfg.loop_gate_rank, 2 * H);
+                    const b4 = try hi2_v7_pack.readStaticAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wd", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.controllers.mlp.down_weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.mlp_message_gate.down_proj.weight", .{l}) }, &.{}, cfg.loop_gate_rank, 2 * H);
                     defer allocator.free(b4);
                     const r4 = try self.uploadDenseSymI8F16Bytes(b4, cfg.loop_gate_rank, 2 * H);
                     mlp_wd_va = r4.fp16_va;
                     mlp_wd_i8 = r4.i8s;
-                    const b5 = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wf", .{l}), &.{try std.fmt.bufPrint(&a0, "model.language_model.layers.{d}.mlp_message_gate.forget_gate_proj.weight", .{l})});
+                    const b5 = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wf", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.controllers.mlp.forget_weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.mlp_message_gate.forget_gate_proj.weight", .{l}) });
                     defer allocator.free(b5);
                     const r5 = try self.uploadDenseSymI8F32Bytes(b5, H, cfg.loop_gate_rank);
                     mlp_wf_va = r5.f32_va;
                     mlp_wf_i8 = r5.i8s;
-                    const b6 = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wg", .{l}), &.{try std.fmt.bufPrint(&a0, "model.language_model.layers.{d}.mlp_message_gate.message_gate_proj.weight", .{l})});
+                    const b6 = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wg", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.controllers.mlp.gain_weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.mlp_message_gate.message_gate_proj.weight", .{l}) });
                     defer allocator.free(b6);
                     const r6 = try self.uploadDenseSymI8F32Bytes(b6, H, cfg.loop_gate_rank);
                     mlp_wg_va = r6.f32_va;

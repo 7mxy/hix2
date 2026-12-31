@@ -963,11 +963,12 @@ pub fn main(init: std.process.Init) !void {
     const need_inkling2_p3 = cli.run_test_prefill or cli.test_spec or cli.run_concurrency or
         cli.run_bench_decode_l3 or cli.run_bench_sched or cli.run_test_graphs or
         cli.run_bench_16k1k or cli.run_test_kv_offload or need_inkling2_serve or cli.run_test_real_inkling2;
-    const need_p1b_or_later = cli.run_test_layer0 or cli.run_test_decode or cli.run_contract or need_inkling2_p3;
+    const need_p1b_only = cli.run_test_layer0 or cli.run_test_decode or cli.run_contract;
+    const need_p1b_or_later = need_p1b_only or need_inkling2_p3;
 
     if (run_smoke or need_p1b_or_later) {
         const is_metal = cli.backend_kind == .metal;
-        if (!is_metal or need_p1b_or_later) {
+        if (!is_metal or need_p1b_only) {
             const fwht_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "fwht128_dpp.hsaco");
             const fwht_k = try device.getKernel(fwht_mod, "hix2_fwht128_f16");
             const fwht_scale_k = try device.getKernel(fwht_mod, "hix2_fwht128_scale_f16");
@@ -1115,7 +1116,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    if (need_p1b_or_later) {
+    if (need_p1b_only or (cli.backend_kind != .metal and need_p1b_or_later)) {
         const common_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "common_ops.hsaco");
         const glue_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "inkling2_glue.hsaco");
         const attn_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "inkling2_attn.hsaco");
@@ -1174,8 +1175,9 @@ pub fn main(init: std.process.Init) !void {
                 try decode_test.runContractSuite(allocator, io, device, q, &sig, p2_k, mem_kind, out);
             }
         }
+    }
 
-        if (need_inkling2_p3) {
+    if (need_inkling2_p3) {
             var p3_k = try prefill.loadPhase3KernelsForDev(allocator, io, device, hsaco_dir, 0, false);
 
             if (cli.run_test_prefill) {
@@ -1218,37 +1220,43 @@ pub fn main(init: std.process.Init) !void {
                 const need_vis_and_engine = cli.run_bench_sched or cli.run_test_graphs or cli.run_bench_16k1k or
                     cli.run_test_kv_offload or need_inkling2_serve or cli.run_test_real_inkling2;
                 if (need_vis_and_engine) {
-                    const vk_s = try vision.loadVisionKernelsForDev(allocator, io, device, hsaco_dir, 0);
-                    p3_k.vis_inject = vk_s.inject_embeds;
-                    const dk_s = try cli_suites.loadDsparkKernels(io, allocator, device, hsaco_dir);
+                    const is_metal = (device.gfxTarget(0) == hal.METAL_GFX_TARGET);
+                    const vk_s: ?vision.VisionKernels = if (is_metal) null else try vision.loadVisionKernelsForDev(allocator, io, device, hsaco_dir, 0);
+                    if (vk_s) |vk| p3_k.vis_inject = vk.inject_embeds;
+                    const dk_s: ?dspark.DsparkKernels = if (is_metal) null else try cli_suites.loadDsparkKernels(io, allocator, device, hsaco_dir);
 
                     if (cli.run_test_kv_offload) {
                         try kv_offload_test.runTestKvOffload(allocator, io, device, q, &sig, hsaco_dir, p3_k, bk_s, mem_kind, out);
                     }
                     if (cli.run_bench_sched) {
+                        const vk_req = vk_s orelse return error.MissingKernelModule;
                         if (cli.tp_world > 1) {
-                            try continuous_batch_bench.runSchedulerBenchSuiteTp(allocator, io, device, q, hsaco_dir, topo, gpu_list, p3_k, bk_s, vk_s, mem_kind, out);
+                            try continuous_batch_bench.runSchedulerBenchSuiteTp(allocator, io, device, q, hsaco_dir, topo, gpu_list, p3_k, bk_s, vk_req, mem_kind, out);
                         } else {
-                            try continuous_batch_bench.runSchedulerBenchSuite(allocator, device, q, p3_k, bk_s, vk_s, mem_kind, out);
+                            try continuous_batch_bench.runSchedulerBenchSuite(allocator, device, q, p3_k, bk_s, vk_req, mem_kind, out);
                         }
                     }
                     if (cli.run_test_graphs) {
-                        try cli_graphs_bench.runGraphsTestSuite(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, gpu_list, p3_k, bk_s, vk_s, out);
+                        const vk_req = vk_s orelse return error.MissingKernelModule;
+                        try cli_graphs_bench.runGraphsTestSuite(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, gpu_list, p3_k, bk_s, vk_req, out);
                     }
                     if (cli.run_bench_16k1k) {
-                        try cli_graphs_bench.runBench16k1kSuite(allocator, io, device, q, &sig, hsaco_dir, mem_kind, p3_k, bk_s, vk_s, out);
+                        const vk_req = vk_s orelse return error.MissingKernelModule;
+                        try cli_graphs_bench.runBench16k1kSuite(allocator, io, device, q, &sig, hsaco_dir, mem_kind, p3_k, bk_s, vk_req, out);
                     }
                     if (cli.run_test_real_inkling2) {
                         const pfp = pack_file_path orelse {
                             try out.print("Error: 'hix2 test real-inkling2' requires --model <dir|repo|pack>\n", .{});
                             return error.InvalidArgs;
                         };
-                        try cli_suites.runRealInkling2Suite(allocator, io, device, q, &sig, mem_kind, pfp, cli.ref_path, null, tokenizer_path, p3_k, bk_s, vk_s, dk_s, out);
+                        const vk_req = vk_s orelse return error.MissingKernelModule;
+                        const dk_req = dk_s orelse return error.MissingKernelModule;
+                        try cli_suites.runRealInkling2Suite(allocator, io, device, q, &sig, mem_kind, pfp, cli.ref_path, null, tokenizer_path, p3_k, bk_s, vk_req, dk_req, out);
                     }
                     if (need_inkling2_serve) {
                         try cli_serve.runInkling2ServeOrLoopback(.{
                             .common = makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
-                            .kv_cache_mode = cli.kv_cache_mode_opt orelse .int8_per32,
+                            .kv_cache_mode = cli.kv_cache_mode_opt orelse if (is_metal) .fp16 else .int8_per32,
                             .moe_prefill_act = cli.moe_prefill_act orelse .int8,
                             .p3_k = p3_k,
                             .bk_s = bk_s,
@@ -1259,8 +1267,6 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
         }
-    }
-
     if (cli.run_test_real_qwen4) {
         const pfp = pack_file_path orelse {
             try out.print("Error: 'hix2 test real-qwen4' requires --model <dir|repo|pack>\n", .{});

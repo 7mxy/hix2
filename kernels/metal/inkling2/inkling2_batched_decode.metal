@@ -568,6 +568,7 @@ kernel void hix2_batched_moe_group(
     if (tid != 0u) return;
     const uint32_t pairs = args.m_batch * args.top_k;
     const uint32_t emod = args.expert_mod;
+    if (emod == 0u || emod > 128u) return;
     device const uint32_t* rids = reinterpret_cast<device const uint32_t*>(args.router_ids_va);
     device uint32_t* act_exps = reinterpret_cast<device uint32_t*>(args.active_experts_va);
     device uint32_t* offsets = reinterpret_cast<device uint32_t*>(args.expert_offsets_va);

@@ -4150,7 +4150,7 @@ pub const ContinuousBatchEngine = struct {
                 for (0..n_dec) |di| {
                     try self.runDsparkForSlot(&h, dec_slots[di], k_spec_cfg);
                 }
-            } else if (self.steer == null and self.tp != null and n_dec == 1 and self.enable_megakernel and self.m.source_format != .fitq2_dir and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
+            } else if (self.steer == null and self.tp != null and n_dec == 1 and self.enable_megakernel and h.kernels[0].decode_megakernel != null and self.m.source_format != .fitq2_dir and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
                 if (self.b_ws.enforce_zero_eager_decode) {
                     const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
                     _ = try mega_sink.resolveServeDecodePath(0, 1);
@@ -4160,7 +4160,7 @@ pub const ContinuousBatchEngine = struct {
                 const solo_sl = &self.slots[solo_si];
                 for (0..h.w) |r| {
                     try h.m_ptrs[r].bindPersistentSeq(solo_si);
-                    try h.m_ptrs[r].startPersistentWorker(h.queues[r], &h.sigs[r], h.kernels[r].decode_megakernel);
+                    try h.m_ptrs[r].startPersistentWorker(h.queues[r], &h.sigs[r], h.kernels[r].decode_megakernel orelse return error.MissingKernelModule);
                 }
                 const need_w_logits = (solo_sl.sampling.temperature > 0.0);
                 var doorbells: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -4192,7 +4192,7 @@ pub const ContinuousBatchEngine = struct {
                     solo_sl.last_tok = final_tok;
                     try self.recordCompletedRequest(solo_si, final_tok);
                 }
-            } else if (self.steer == null and self.tp == null and n_dec == 1 and self.enable_megakernel and self.m.source_format != .fitq2_dir and self.m.expert_format != .hi2blob7_v7 and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
+            } else if (self.steer == null and self.tp == null and n_dec == 1 and self.enable_megakernel and self.bk.decode_megakernel != null and self.m.source_format != .fitq2_dir and self.m.expert_format != .hi2blob7_v7 and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
                 if (self.b_ws.enforce_zero_eager_decode) {
                     const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
                     _ = try mega_sink.resolveServeDecodePath(0, 1);
@@ -4200,7 +4200,7 @@ pub const ContinuousBatchEngine = struct {
                 const solo_si = dec_slots[0];
                 const solo_sl = &self.slots[solo_si];
                 try self.m.bindPersistentSeq(solo_si);
-                try self.m.startPersistentWorker(self.q, &self.sig, self.bk.decode_megakernel);
+                try self.m.startPersistentWorker(self.q, &self.sig, self.bk.decode_megakernel.?);
                 const sp = solo_sl.sampling;
                 const do_gpu_sample = (sp.temperature > 0.0 and sp.top_k != 1);
                 const rand_u01: f32 = if (do_gpu_sample) @floatCast(util.sampling.nextPrngU01(&self.prng_state, sp.seed)) else 0.0;

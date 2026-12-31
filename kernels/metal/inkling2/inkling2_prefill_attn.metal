@@ -554,6 +554,7 @@ kernel void hix2_prefill_attn_l3_combine(
     if (tg >= args.m_tokens || hq >= args.num_heads || lane >= 32u) return;
 
     const uint32_t ns = args.num_splits;
+    if (ns > 32u) return;
     device const float* split_m = reinterpret_cast<device const float*>(args.split_m_va);
     device const float* split_l = reinterpret_cast<device const float*>(args.split_l_va);
     device const float* split_o = reinterpret_cast<device const float*>(args.split_o_va);

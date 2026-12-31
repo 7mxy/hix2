@@ -209,7 +209,7 @@ fn testHi2PrefillA8(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.
         .expert_mod = 1,
         .tile_bm = 32,
     };
-    try device.submitKernel(q, k.moe_sort_tiles_prefill, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sort_args), null);
+    try device.submitKernel(q, k.moe_sort_tiles_prefill orelse return error.MissingKernelModule, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sort_args), null);
 
     const fw_args = abi.Hix2MoeFwhtI8Args{
         .x_va = x_s.va,
@@ -226,7 +226,7 @@ fn testHi2PrefillA8(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.
         .gate_cap = 0.0,
         .up_cap = 0.0,
     };
-    try device.submitKernel(q, k.moe_fwht_i8_prefill, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw_args), null);
+    try device.submitKernel(q, k.moe_fwht_i8_prefill orelse return error.MissingKernelModule, .{ M, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw_args), null);
 
     const nt = (desc.c3 + 511) / 512 + (desc.c4 + 511) / 512 + (desc.c2 + 511) / 512;
     const mm_args = abi.Hix2MoePrefillA8Args{
@@ -242,7 +242,7 @@ fn testHi2PrefillA8(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.
         .out_stride = R,
         .expert_mod = 1,
     };
-    try device.submitKernel(q, k.moe_prefill_a8_v8, .{ (M + 31) / 32 + 1, nt, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm_args), sig);
+    try device.submitKernel(q, k.moe_prefill_a8_v8 orelse return error.MissingKernelModule, .{ (M + 31) / 32 + 1, nt, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm_args), sig);
     try device.waitSignal(q, sig, 5_000_000_000);
 
     const got = try allocator.alloc(u16, M * R);
@@ -358,12 +358,12 @@ fn testHi2PrefillA8(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.
         const out2_s = try arena.alloc(Mw * Rw * @sizeOf(u16), 64);
 
         const sa2 = abi.Hix2MoeSortTilesArgs{ .router_ids_va = rids2_s.va, .sorted_ids_va = srt2_s.va, .cta_info_va = cta2_s.va, .num_ctas_va = ncta2_s.va, .m_tokens = Mw, .top_k = 1, .expert_mod = 1, .tile_bm = 32 };
-        try device.submitKernel(q, k.moe_sort_tiles_prefill, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa2), null);
+        try device.submitKernel(q, k.moe_sort_tiles_prefill orelse return error.MissingKernelModule, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa2), null);
         const fw2_a = abi.Hix2MoeFwhtI8Args{ .x_va = gu_s.va, .experts_desc_va = d2_s.va, .router_ids_va = rids2_s.va, .out_i8_va = xi8_2_s.va, .out_sc_va = xsc_2_s.va, .pairs = Mw, .x_src_div = 1, .expert_mod = 1, .k_len = Kw, .k_pad = Kw, .use_swiglu = 1, .gate_cap = cfg.mlp_gate_softcap, .up_cap = cfg.mlp_up_softcap };
-        try device.submitKernel(q, k.moe_fwht_i8_prefill, .{ Mw, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2_a), null);
+        try device.submitKernel(q, k.moe_fwht_i8_prefill orelse return error.MissingKernelModule, .{ Mw, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2_a), null);
         const nt2 = (d2.c3 + 511) / 512 + (d2.c4 + 511) / 512 + (d2.c2 + 511) / 512;
         const mm2_a = abi.Hix2MoePrefillA8Args{ .x_i8_va = xi8_2_s.va, .x_sc_va = xsc_2_s.va, .sorted_ids_va = srt2_s.va, .cta_info_va = cta2_s.va, .num_ctas_va = ncta2_s.va, .experts_desc_va = d2_s.va, .out_f16_va = out2_s.va, .pairs = Mw, .x_src_div = 1, .out_stride = Rw, .expert_mod = 1 };
-        try device.submitKernel(q, k.moe_prefill_a8_v8, .{ 2, nt2, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm2_a), sig);
+        try device.submitKernel(q, k.moe_prefill_a8_v8 orelse return error.MissingKernelModule, .{ 2, nt2, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm2_a), sig);
         try device.waitSignal(q, sig, 5_000_000_000);
 
         const got2 = try allocator.alloc(u16, Mw * Rw);
@@ -477,16 +477,16 @@ fn testHi2PrefillA8(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal.
         const outr_s = try arena.alloc(Pr * Rr * @sizeOf(u16), 64);
 
         const sar = abi.Hix2MoeSortTilesArgs{ .router_ids_va = ridsr_s.va, .sorted_ids_va = srtr_s.va, .cta_info_va = ctar_s.va, .num_ctas_va = nctar_s.va, .m_tokens = Mr, .top_k = Tk, .expert_mod = Em, .tile_bm = 32 };
-        try device.submitKernel(q, k.moe_sort_tiles_prefill, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sar), null);
+        try device.submitKernel(q, k.moe_sort_tiles_prefill orelse return error.MissingKernelModule, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sar), null);
         const fwr = abi.Hix2MoeFwhtI8Args{ .x_va = xr_s.va, .experts_desc_va = descs_s.va, .router_ids_va = ridsr_s.va, .out_i8_va = xi8r_s.va, .out_sc_va = xscr_s.va, .pairs = Pr, .x_src_div = Tk, .expert_mod = Em, .k_len = Kr, .k_pad = Kr, .use_swiglu = 0, .gate_cap = 0.0, .up_cap = 0.0 };
-        try device.submitKernel(q, k.moe_fwht_i8_prefill, .{ Pr, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fwr), null);
+        try device.submitKernel(q, k.moe_fwht_i8_prefill orelse return error.MissingKernelModule, .{ Pr, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fwr), null);
         var max_nt: u32 = 0;
         for (exp_descs) |ed| {
             const nt_e = (ed.c3 + 511) / 512 + (ed.c4 + 511) / 512 + (ed.c2 + 511) / 512;
             if (nt_e > max_nt) max_nt = nt_e;
         }
         const mmr = abi.Hix2MoePrefillA8Args{ .x_i8_va = xi8r_s.va, .x_sc_va = xscr_s.va, .sorted_ids_va = srtr_s.va, .cta_info_va = ctar_s.va, .num_ctas_va = nctar_s.va, .experts_desc_va = descs_s.va, .out_f16_va = outr_s.va, .pairs = Pr, .x_src_div = Tk, .out_stride = Rr, .expert_mod = Em };
-        try device.submitKernel(q, k.moe_prefill_a8_v8, .{ max_ctas_r, max_nt, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mmr), sig);
+        try device.submitKernel(q, k.moe_prefill_a8_v8 orelse return error.MissingKernelModule, .{ max_ctas_r, max_nt, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mmr), sig);
         try device.waitSignal(q, sig, 5_000_000_000);
 
         const gotr = try allocator.alloc(u16, Pr * Rr);
@@ -679,7 +679,7 @@ fn testHi2PrefillA16(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal
             .expert_mod = 1,
             .tile_bm = 32,
         };
-        try device.submitKernel(q, k.moe_sort_tiles_prefill, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sort_args), null);
+        try device.submitKernel(q, k.moe_sort_tiles_prefill orelse return error.MissingKernelModule, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sort_args), null);
 
         const fw_args = abi.Hix2BatchedMoeFwhtArgs{
             .x_va = x_s.va,
@@ -829,7 +829,7 @@ fn testHi2PrefillA16(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal
         const out2_s = try arena.alloc(Mw * Rw * @sizeOf(u16), 64);
 
         const sa2 = abi.Hix2MoeSortTilesArgs{ .router_ids_va = rids2_s.va, .sorted_ids_va = srt2_s.va, .cta_info_va = cta2_s.va, .num_ctas_va = ncta2_s.va, .m_tokens = Mw, .top_k = 1, .expert_mod = 1, .tile_bm = 32 };
-        try device.submitKernel(q, k.moe_sort_tiles_prefill, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa2), null);
+        try device.submitKernel(q, k.moe_sort_tiles_prefill orelse return error.MissingKernelModule, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa2), null);
         const fw2_a = abi.Hix2BatchedMoeFwhtArgs{ .x_va = gu_s.va, .experts_desc_va = d2_s.va, .router_ids_va = rids2_s.va, .y_rot_va = xrot2_s.va, .pairs = Mw, .x_src_div = 1, .expert_mod = 1, .k_len = Kw, .k_pad = Kw, .use_swiglu = 1, .gate_cap = cfg.mlp_gate_softcap, .up_cap = cfg.mlp_up_softcap, .col_off = 0, .act_off = 0 };
         try device.submitKernel(q, fwht_a16, .{ Mw, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2_a), null);
         const nt2 = ((d2.c3 + 255) / 256) + ((d2.c4 + 255) / 256) + ((d2.c2 + 255) / 256);
@@ -953,7 +953,7 @@ fn testHi2PrefillA16(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal
         const num_act_s = try arena.alloc(@sizeOf(u32), 64);
 
         const sar = abi.Hix2MoeSortTilesArgs{ .router_ids_va = ridsr_s.va, .sorted_ids_va = srtr_s.va, .cta_info_va = ctar_s.va, .num_ctas_va = nctar_s.va, .m_tokens = Mr, .top_k = Tk, .expert_mod = Em, .tile_bm = 32 };
-        try device.submitKernel(q, k.moe_sort_tiles_prefill, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sar), null);
+        try device.submitKernel(q, k.moe_sort_tiles_prefill orelse return error.MissingKernelModule, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sar), null);
         const fwr = abi.Hix2BatchedMoeFwhtArgs{ .x_va = xr_s.va, .experts_desc_va = descs_s.va, .router_ids_va = ridsr_s.va, .y_rot_va = xrotr_s.va, .pairs = Pr, .x_src_div = Tk, .expert_mod = Em, .k_len = Kr, .k_pad = Kr, .use_swiglu = 0, .gate_cap = 0.0, .up_cap = 0.0, .col_off = 0, .act_off = 0 };
         try device.submitKernel(q, fwht_a16, .{ Pr, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fwr), null);
 
@@ -1146,10 +1146,10 @@ fn testHi2PrefillA16(allocator: std.mem.Allocator, device: hal.DeviceHAL, q: hal
                 .moe_grp = moe_grp,
                 .fwht_a16 = fwht_a16,
                 .hi2_moe = hi2_moe,
-                .sort_k = k.moe_sort_tiles_prefill,
+                .sort_k = k.moe_sort_tiles_prefill orelse return error.MissingKernelModule,
                 .a16_k = a16_k,
-                .fwht_a8 = k.moe_fwht_i8_prefill,
-                .a8_k = k.moe_prefill_a8_v8,
+                .fwht_a8 = k.moe_fwht_i8_prefill orelse return error.MissingKernelModule,
+                .a8_k = k.moe_prefill_a8_v8 orelse return error.MissingKernelModule,
                 .Pb = Pb,
                 .ctas_b = ctas_b,
                 .nt_dec = nt_dec,
@@ -1269,7 +1269,7 @@ fn testPrefillParityAndHandoff(
     const pkt: *volatile abi.Hix2StepPacket = @ptrCast(@alignCast(m.pkt_buf.host_ptr.?));
     @memset(m.pkt_buf.host_ptr.?[0..@sizeOf(abi.Hix2StepPacket)], 0);
     var active = true;
-    try m.submitMegakernel(q, sig, k.decode_megakernel);
+    try m.submitMegakernel(q, sig, k.decode_megakernel orelse return error.MissingKernelModule);
     defer if (active) decode.shutdownAndWaitMegakernel(m.device, q, sig, pkt, 1);
 
     pkt.seq_pos = 64;

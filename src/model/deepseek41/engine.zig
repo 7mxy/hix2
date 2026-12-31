@@ -1922,7 +1922,7 @@ pub const DeepSeek41Engine = struct {
             const root = util.env.getSlice("HIX2_DS41_FITQ2_D7_DIR") orelse return error.InvalidD7;
             var qs: [4]hal.QueueHandle = undefined;
             for (eng.rn.ranks, 0..) |*rk, i| qs[i] = rk.q;
-            eng.rn.d7_native = try @import("dspine_native.zig").Native.create(io, device, hsaco_dir, root, qs);
+            eng.rn.d7_native = try @import("dspine_native.zig").Native.create(io, device, hsaco_dir, root, qs, eng.rn.ranks[0].w.fitq2_copy_queue orelse return error.InvalidD7);
             std.debug.print("[d7-native] KFD standalone ready\n", .{});
         }
         return eng;

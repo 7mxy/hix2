@@ -113,7 +113,7 @@ pub const Native = struct {
     filled: [captured]u16,
     prompt: usize,
 
-    pub fn create(io: std.Io, dev: hal.DeviceHAL, dir: []const u8, root: []const u8, qs: [4]hal.QueueHandle) !*Native {
+    pub fn create(io: std.Io, dev: hal.DeviceHAL, dir: []const u8, root: []const u8, qs: [4]hal.QueueHandle, q: hal.QueueHandle) !*Native {
         const self = try a.create(Native);
         errdefer a.destroy(self);
         self.dev = dev;
@@ -121,9 +121,9 @@ pub const Native = struct {
         self.last = 0;
         self.timing = @splat(0);
         self.filled = @splat(0);
-        const q = try dev.createQueue(0, .high);
+        // The target owns this queue. After syncAll the expert copy queue is
+        // idle until draft completion, so rank zero needs no extra queue.
         self.q = q;
-        errdefer dev.destroyQueue(q);
         self.sig = try dev.allocSignal(0);
         errdefer dev.freeSignal(0, self.sig);
         const mod = try dev.loadHsacoFile(a, io, 3, dir, "dspine_tail.hsaco");
@@ -278,7 +278,6 @@ pub const Native = struct {
         self.bus.deinit(dev);
         self.mem.deinit(dev);
         dev.freeSignal(0, self.sig);
-        dev.destroyQueue(self.q);
         a.destroy(self);
     }
     pub fn capture(self: *Native, q: hal.QueueHandle, name: []const u8, layer: usize, first: usize, src: u64, n: usize, stride: usize) !void {

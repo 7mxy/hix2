@@ -1371,6 +1371,79 @@ extern "C" __global__ __launch_bounds__(256) void hix2_qwen4_hi2v7_moe_fwht_i8(
                            ((args.x_va & 7ull) == 0ull) && ((x_stride & 3u) == 0u));
 
     float local_am = 0.0f;
+    if (rot_in <= 128u && tiles <= 16u) {
+        const bool ics_vec = (ics == nullptr) || ((reinterpret_cast<uint64_t>(ics) & 7ull) == 0ull);
+        const bool fast_sw = (args.swiglu_mode != 0u && ics_vec &&
+                              ((args.x_va & 7ull) == 0ull) && ((x_stride & 3u) == 0u) && ((k_cols & 3u) == 0u));
+        const bool fast_p_ics = (args.swiglu_mode == 0u && ics != nullptr && ics_vec &&
+                                 ((args.x_va & 7ull) == 0ull) && ((x_stride & 3u) == 0u));
+        auto load_tile = [&](uint32_t t, float (&f)[4]) __attribute__((always_inline)) {
+            const uint32_t col0 = t * 128u + lane * 4u;
+            const size_t base = static_cast<size_t>(xrow) * x_stride + col0;
+            if (fast_vec) {
+                const uint2 x_pk = *reinterpret_cast<G_CPTR(uint2)>(x_ptr + base);
+                hix2_unpack_h2_word(x_pk.x, f[0], f[1]);
+                hix2_unpack_h2_word(x_pk.y, f[2], f[3]);
+            } else if (fast_p_ics) {
+                const uint2 x_pk = *reinterpret_cast<G_CPTR(uint2)>(x_ptr + base);
+                const uint2 i_pk = *reinterpret_cast<G_CPTR(uint2)>(ics + col0);
+                float iv[4];
+                hix2_unpack_h2_word(x_pk.x, f[0], f[1]);
+                hix2_unpack_h2_word(x_pk.y, f[2], f[3]);
+                hix2_unpack_h2_word(i_pk.x, iv[0], iv[1]);
+                hix2_unpack_h2_word(i_pk.y, iv[2], iv[3]);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) f[i] *= iv[i];
+            } else if (fast_sw) {
+                const uint2 g_pk = *reinterpret_cast<G_CPTR(uint2)>(x_ptr + base);
+                const uint2 u_pk = *reinterpret_cast<G_CPTR(uint2)>(x_ptr + base + k_cols);
+                float g[4], u[4];
+                hix2_unpack_h2_word(g_pk.x, g[0], g[1]);
+                hix2_unpack_h2_word(g_pk.y, g[2], g[3]);
+                hix2_unpack_h2_word(u_pk.x, u[0], u[1]);
+                hix2_unpack_h2_word(u_pk.y, u[2], u[3]);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    f[i] = hix2_round_f16_f(hix2_kir::silu_f32(g[i]) * u[i]);
+                }
+                if (ics != nullptr) {
+                    const uint2 i_pk = *reinterpret_cast<G_CPTR(uint2)>(ics + col0);
+                    float iv[4];
+                    hix2_unpack_h2_word(i_pk.x, iv[0], iv[1]);
+                    hix2_unpack_h2_word(i_pk.y, iv[2], iv[3]);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) f[i] *= iv[i];
+                }
+            } else {
+                f[0] = v7_load_moe_act_elem(x_ptr, xrow, x_stride, col0 + 0u, k_cols, args.swiglu_mode, ics);
+                f[1] = v7_load_moe_act_elem(x_ptr, xrow, x_stride, col0 + 1u, k_cols, args.swiglu_mode, ics);
+                f[2] = v7_load_moe_act_elem(x_ptr, xrow, x_stride, col0 + 2u, k_cols, args.swiglu_mode, ics);
+                f[3] = v7_load_moe_act_elem(x_ptr, xrow, x_stride, col0 + 3u, k_cols, args.swiglu_mode, ics);
+            }
+            f[0] *= hix2_rademacher_sign(seed, col0 + 0u);
+            f[1] *= hix2_rademacher_sign(seed, col0 + 1u);
+            f[2] *= hix2_rademacher_sign(seed, col0 + 2u);
+            f[3] *= hix2_rademacher_sign(seed, col0 + 3u);
+            hix2_fwht128_wave32_regs(f, lane);
+            local_am = fmaxf(local_am, fmaxf(fmaxf(fabsf(f[0]), fabsf(f[1])), fmaxf(fabsf(f[2]), fabsf(f[3]))));
+        };
+        float f_buf[2][4];
+        if (wave < tiles) load_tile(wave, f_buf[0]);
+        if (wave + 8u < tiles) load_tile(wave + 8u, f_buf[1]);
+        const float tok_am = hix2_kir::block_max_f32<256>(local_am, tid, s_red);
+        const float inv = (tok_am > 0.0f) ? (127.0f / tok_am) : 0.0f;
+        if (tid == 0u) out_sc[pid] = tok_am * (1.0f / 127.0f);
+        if (wave < tiles) {
+            const uint32_t col0 = wave * 128u + lane * 4u;
+            *reinterpret_cast<G_PTR(uint32_t)>(out_i8 + col0) = hix2_pack_i8x4_from_f(f_buf[0][0], f_buf[0][1], f_buf[0][2], f_buf[0][3], inv);
+        }
+        if (wave + 8u < tiles) {
+            const uint32_t col0 = (wave + 8u) * 128u + lane * 4u;
+            *reinterpret_cast<G_PTR(uint32_t)>(out_i8 + col0) = hix2_pack_i8x4_from_f(f_buf[1][0], f_buf[1][1], f_buf[1][2], f_buf[1][3], inv);
+        }
+        return;
+    }
+
     if (rot_in <= 128u) {
         for (uint32_t t = wave; t < tiles; t += 8u) {
             const uint32_t col0 = t * 128u + lane * 4u;

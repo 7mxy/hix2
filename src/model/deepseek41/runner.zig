@@ -1342,6 +1342,7 @@ pub const Ds41Kernels = struct {
         is_metal: bool,
         qmode: weights_mod.QuantMode,
         grouped_prefill: bool,
+        greedy_order: bool,
     ) !Ds41Kernels {
         const mhc_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_mhc.hsaco");
         const mla_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_sparse_mla.hsaco");
@@ -1360,6 +1361,7 @@ pub const Ds41Kernels = struct {
             .mhc_combine = "hix2_ds41_mhc_combine",
             .mhc_collapse = "hix2_ds41_mhc_collapse",
         });
+        if (greedy_order) out.rmsnorm = try device.getKernel(mhc_mod, "hix2_ds41_rmsnorm_ordered");
         try kernel_bundle.loadRequiredInto(&out, device, mla_mod, .{
             .rope_partial = "hix2_ds41_rope_partial",
             .kv_window_store = "hix2_ds41_kv_window_store",
@@ -2360,6 +2362,8 @@ pub const Runner = struct {
     fitq2_joint16: bool = false,
     fitq2_solo9: bool = false,
     fitq2_reference_split: bool = false,
+    fitq2_greedy_order: bool = false,
+    fitq2_ordered_verify: bool = false,
     fitq_trace: ?*FitqTrace = null,
     fitq2_joint_profile: bool = false,
     fitq2_joint_shardq: bool = false,
@@ -2889,6 +2893,9 @@ pub const Runner = struct {
             break :gfx true;
         };
         const grouped_prefill = fitq2_experts.groupedPrefillEnabled(dev_indices.len, all_gfx1030);
+        const greedy_order = dev_indices.len == 4 and all_gfx1030 and w_ranks[0].quant_mode == .fitq2 and
+            rcfg.kv_mode == .fp16 and !rcfg.kv_i8 and rcfg.kv_resident_tokens == 0 and
+            util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_greedy_order) orelse "0");
         const mc = &w_ranks[0].mc;
         const m: usize = rcfg.max_chunk;
         const h: usize = mc.hidden_size;
@@ -2935,7 +2942,7 @@ pub const Runner = struct {
             if (owns_sig) sig_val = try device.allocSignal(dev_i);
             errdefer if (owns_sig) device.freeSignal(dev_i, sig_val);
 
-            const k = try Ds41Kernels.load(allocator, io, device, dev_i, hsaco_dir, is_metal, w_r.quant_mode, grouped_prefill);
+            const k = try Ds41Kernels.load(allocator, io, device, dev_i, hsaco_dir, is_metal, w_r.quant_mode, grouped_prefill, greedy_order);
             var rk_mk_opt: ?mtp_mod.MtpKernels = null;
             var rk_remap_i32_k: ?hal.KernelDesc = null;
             var rk_engram_dequant_k: ?hal.KernelDesc = null;
@@ -3514,6 +3521,7 @@ pub const Runner = struct {
             .device = device,
             .is_metal = is_metal,
             .rcfg = rcfg,
+            .fitq2_greedy_order = greedy_order,
             .fitq2_prefill = fitq2_projection.Prefill.select(util.env.getSlice(util.env.Names.ds41_fitq2_prefill_tile) orelse "", ranks.len, all_gfx1030),
             .fitq2_prefill_tile = fitq2_projection.PrefillTile.select(util.env.getSlice(util.env.Names.ds41_fitq2_prefill_tile) orelse "", ranks.len, all_gfx1030),
             .prof_phases = prof_phases,
@@ -4933,6 +4941,7 @@ pub const Runner = struct {
         proj.prefill_tile = self.fitq2_prefill_tile;
         const is_tp4_rdna2 = (self.ranks.len == 4 and rk.w.quant_mode == .fitq2 and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030"));
         proj.multi_row_gemv = is_tp4_rdna2;
+        proj.greedy_order = self.fitq2_ordered_verify;
         if (is_tp4_rdna2) proj.row_select_world = 4;
         if (rk.dense_fitq2) |st| {
             proj.twopass_va = st.twopass_va;
@@ -6258,6 +6267,7 @@ pub const Runner = struct {
                             break :blk stage.group24_kernel orelse break :mode .routed;
                         } else rk.k.qwen4_moe_group_small_m orelse break :mode .routed;
                         const groups: fitq2_experts.VerifyGroups = .{
+                            .split4 = self.fitq2_ordered_verify,
                             .compact = self.fitq2_compact_groups and (m_tokens <= 4 or self.ranks.len == 4),
                             .grid_y = fitq2_experts.VerifyGroups.gridHeight(
                                 self.fitq2_expert48 and self.fitq2_compact_groups,
@@ -8221,7 +8231,10 @@ pub const Runner = struct {
             } else {
                 if (li == 0) rk.mat_kv_valid = false;
                 const split_k: u32 = selectMlaSplitK(rk.live_cus, n_heads_loc, slot_m, idx_topk, rk.mla_max_split_k);
-                const eff_split_k = soloMlaSplit(self.fitq2_reference_split and !rkv.main_kv_is_i8, rk.live_cus, n_heads_loc, slot_m, idx_topk, rk.mla_max_split_k, if (slot_m <= 8) split_k else 1);
+                const eff_split_k = if (self.fitq2_ordered_verify and !rkv.main_kv_is_i8)
+                    selectMlaSplitK(rk.live_cus, n_heads_loc, 1, idx_topk, rk.mla_max_split_k)
+                else
+                    soloMlaSplit(self.fitq2_reference_split and !rkv.main_kv_is_i8, rk.live_cus, n_heads_loc, slot_m, idx_topk, rk.mla_max_split_k, if (slot_m <= 8) split_k else 1);
                 const use_i8_mla = rkv.main_kv_is_i8 and rk.k.sparse_mla_mqa8_splitk_i8 != null;
                 var mat_consumers: usize = 0;
                 if (kv_owner_opt) |ko| {
@@ -14050,6 +14063,21 @@ pub const Runner = struct {
         return selectMlaSplitK(cus, heads, 6, keys, max_split);
     }
 
+    fn orderedSolo(enabled: bool, rows: usize, joint: bool, ring: bool, fp16: bool) bool {
+        return enabled and rows >= 2 and rows <= 8 and !joint and !ring and fp16;
+    }
+
+    test "FITQ2 ordered solo verification excludes joint, ring and non-FP16 calls" {
+        const expect = std.testing.expect;
+        for (0..25) |rows| {
+            try expect(orderedSolo(true, rows, false, false, true) == (rows >= 2 and rows <= 8));
+            try expect(!orderedSolo(false, rows, false, false, true));
+            try expect(!orderedSolo(true, rows, true, false, true));
+            try expect(!orderedSolo(true, rows, false, true, true));
+            try expect(!orderedSolo(true, rows, false, false, false));
+        }
+    }
+
     fn allowSoloNine(requested: bool, tp: usize, rows: usize, cap: usize, active: bool) bool {
         return requested and tp == 4 and rows == 9 and cap == 24 and active;
     }
@@ -14088,6 +14116,14 @@ pub const Runner = struct {
                 self.device.gfxTarget(rk0.dev_idx) == hal.parseGfxTarget("gfx1030"),
         );
         if (self.fitq2_solo9) self.fitq2_joint16 = true;
+        // Keep the reduction order local to this verification call.
+        // Restore both options even if a dispatch fails part-way through.
+        const prior_order = self.fitq2_ordered_verify;
+        const prior_gate = self.fitq2_gate_norm;
+        defer self.fitq2_ordered_verify = prior_order;
+        defer self.fitq2_gate_norm = prior_gate;
+        self.fitq2_ordered_verify = orderedSolo(self.fitq2_greedy_order, tokens.len, prev_wide, kv.kv_ring_active, kv.kv_mode == .fp16);
+        if (self.fitq2_ordered_verify) self.fitq2_gate_norm = false;
         const previous_split = self.fitq2_reference_split;
         defer self.fitq2_reference_split = previous_split;
         self.fitq2_reference_split = tokens.len >= 7 and tokens.len <= 9 and !prev_wide and

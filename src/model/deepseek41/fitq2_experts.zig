@@ -1711,6 +1711,7 @@ test "deepseek41 FITQ2 expert grid is opt-in for gfx1030 TP4 only" {
 }
 
 pub const VerifyGroups = struct {
+    split4: bool = false,
     compact: bool = false,
     grid_y: u32 = 8,
     groups_va: u64,
@@ -2009,13 +2010,15 @@ pub const Forward = struct {
             // The kernel walks group indices in steps of gridDim.y. Each
             // output pair has one owner for either grid height.
             if (groups.compact and groups.tokens <= 24 and args.out_stride % 32 == 0) {
-                if (kernels.compact_groups) |compact| {
+                const compact_kernel = if (groups.split4) kernels.compact_sk4 else kernels.compact_groups;
+                if (compact_kernel) |compact| {
                     try device.submitKernelEx(q, compact, .{ args.out_stride / 32, groups.grid_y, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gemv), null, opts);
                     return;
                 }
             }
-            const kernel = kernels.selectGroupedKernel(true, false, groups.tokens);
-            try device.submitKernelEx(q, kernel, .{ (args.out_stride + 63) / 64, args.m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gemv), null, opts);
+            const kernel = kernels.selectGroupedKernel(true, groups.split4, groups.tokens);
+            const threads: u32 = if (groups.split4) 256 else 64;
+            try device.submitKernelEx(q, kernel, .{ (args.out_stride + 63) / 64, args.m_tokens, 1 }, .{ threads, 1, 1 }, 0, std.mem.asBytes(&gemv), null, opts);
         } else if (dispatch == .grouped_prefill) {
             const tiles = dispatch.grouped_prefill;
             const gemm: abi.Hix2FitqGemmA8Args = .{

@@ -122,6 +122,7 @@ pub const Names = struct {
     pub const ds41_fitq2_hot_loan: [:0]const u8 = "HIX2_DS41_FITQ2_HOT_LOAN";
     pub const ds41_fitq2_solo9: [:0]const u8 = "HIX2_DS41_FITQ2_SOLO9";
     pub const ds41_fitq2_reference_split: [:0]const u8 = "HIX2_DS41_FITQ2_REFERENCE_SPLIT";
+    pub const ds41_fitq2_greedy_order: [:0]const u8 = "HIX2_DS41_FITQ2_GREEDY_ORDER";
     pub const ds41_fitq2_fuse_oneshot: [:0]const u8 = "HIX2_DS41_FITQ2_FUSE_ONESHOT";
     pub const ds41_fitq2_fuse_wide: [:0]const u8 = "HIX2_DS41_FITQ2_FUSE_WIDE";
     pub const ds41_fitq2_kv_pages_0: [:0]const u8 = "HIX2_DS41_FITQ2_KV_PAGES_0";
@@ -216,6 +217,7 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.ds41_fitq2_hot_loan, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "1", .description = "Retain routed cold FITQ2 experts per layer in borrowed prefill VRAM between decode steps" },
     .{ .name = Names.ds41_fitq2_solo9, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Allow grouped single-sequence nine-row verification with the six-row FP16 MLA split on V620 TP4" },
     .{ .name = Names.ds41_fitq2_reference_split, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Use the six-row MLA split for eligible seven to nine row FP16 solo verification" },
+    .{ .name = Names.ds41_fitq2_greedy_order, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Experimental scalar-order RMSNorm and single-token reduction order for short solo FITQ2 verification on gfx1030 TP4 FP16" },
     .{ .name = Names.ds41_fitq2_fuse_oneshot, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Fuse TP4 FP16 one-shot all-reduce and mHC for eligible FITQ2 batches" },
     .{ .name = Names.ds41_fitq2_fuse_wide, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Extend FITQ2 one-shot mHC fusion to eligible two-piece mailbox reductions" },
     .{ .name = Names.ds41_fitq2_kv_pages_0, .subsystem = .model_deepseek41, .values = "40 digits 0..4", .default_value = "auto", .description = "Rank zero per-layer page counts for borrowed KV contexts" },

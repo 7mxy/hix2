@@ -13,6 +13,67 @@
 
 namespace hix2_kir {
 
+// Preserve the original lane assignment, FMA order and Wave32 reduction.
+// The same row must normalize identically regardless of alignment or stride.
+__device__ __forceinline__ void ds41_rmsnorm(const Hix2Ds41RmsNormArgs& a) {
+    const uint32_t m = hix2_readfirst_u32(blockIdx.x);
+    if (m >= a.m_tokens) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t h_len = a.hidden;
+    const uint32_t in_stride = (a.in_stride > 0u) ? a.in_stride : h_len;
+    const uint32_t out_stride = (a.out_stride > 0u) ? a.out_stride : h_len;
+    __shared__ float s_red[9];
+
+    G_CPTR(uint16_t) x16 = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va) + static_cast<uint64_t>(m) * in_stride;
+    G_CPTR(float) x32 = reinterpret_cast<G_CPTR(float)>(a.x_va) + static_cast<uint64_t>(m) * in_stride;
+    G_CPTR(uint16_t) w = reinterpret_cast<G_CPTR(uint16_t)>(a.w_va);
+    G_PTR(uint16_t) o16 = reinterpret_cast<G_PTR(uint16_t)>(a.out_va) + static_cast<uint64_t>(m) * out_stride;
+    G_PTR(float) o32 = reinterpret_cast<G_PTR(float)>(a.out_va) + static_cast<uint64_t>(m) * out_stride;
+
+    // Cache the small KV and query rows through the reduction. Each wave
+    // reads consecutive elements. In-place output starts after block_sum.
+    if (h_len <= 2048u && (h_len & 255u) == 0u) {
+        float values[8];
+        float sq = 0.0f;
+        #pragma unroll
+        for (uint32_t k = 0; k < 8; ++k) {
+            const uint32_t h = tid + 256u * k;
+            if (h < h_len) {
+                const float v = a.in_is_f32 ? x32[h] : hix2_h_bits2f(x16[h]);
+                values[k] = v;
+                sq = fmaf(v, v, sq);
+            }
+        }
+        const float inv = rsqrtf(block_sum_f32<256>(sq, tid, s_red) / static_cast<float>(h_len) + a.eps);
+        #pragma unroll
+        for (uint32_t k = 0; k < 8; ++k) {
+            const uint32_t h = tid + 256u * k;
+            if (h < h_len) {
+                const float scale = a.w_is_bf16 ? hix2_bf16_bits2f(w[h]) : hix2_h_bits2f(w[h]);
+                const float y = values[k] * inv * scale;
+                if (a.out_is_f32) o32[h] = y;
+                else o16[h] = hix2_f2h_bits(y);
+            }
+        }
+        return;
+    }
+
+    float sq = 0.0f;
+    for (uint32_t h = tid; h < h_len; h += 256u) {
+        const float v = (a.in_is_f32 != 0u) ? x32[h] : hix2_h_bits2f(x16[h]);
+        sq = fmaf(v, v, sq);
+    }
+    const float inv = rsqrtf(block_sum_f32<256>(sq, tid, s_red) / static_cast<float>(h_len) + a.eps);
+
+    for (uint32_t h = tid; h < h_len; h += 256u) {
+        const float xv = (a.in_is_f32 != 0u) ? x32[h] : hix2_h_bits2f(x16[h]);
+        const float wv = (a.w_is_bf16 != 0u) ? hix2_bf16_bits2f(w[h]) : hix2_h_bits2f(w[h]);
+        const float y = xv * inv * wv;
+        if (a.out_is_f32 != 0u) o32[h] = y;
+        else o16[h] = hix2_f2h_bits(y);
+    }
+}
+
 struct Ds41GateNorm {
     Hix2Ds41MhcGatesSplitArgs gates;
     Hix2Ds41RmsNormArgs norm;

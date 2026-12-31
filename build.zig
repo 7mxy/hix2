@@ -1271,15 +1271,15 @@ fn buildAllHipModulesForArch(
         },
         .{
             .name = "hix2_v7_gemm_plain8_sdot4_bm64_bn64",
-            .max_vgprs = "64",
+            .max_vgprs = "72",
             .max_sgprs = "96",
             .require_insns = &.{ "ds_read_b128|ds_load_b128", DOT4_I8 },
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
         .{
             .name = "hix2_v7_gemm_plain8_sdot4_bm64_bn128",
-            .max_vgprs = "64",
-            .max_sgprs = "64",
+            .max_vgprs = if (is_rdna3) "176" else "120",
+            .max_sgprs = "72",
             .require_insns = &.{ "ds_read_b128|ds_load_b128", DOT4_I8 },
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },

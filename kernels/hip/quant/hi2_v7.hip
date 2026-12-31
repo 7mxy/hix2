@@ -2883,8 +2883,8 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm64_rl_run(Hix2Hi2V7Matmul
     G_CPTR(uint4) x_u4 = reinterpret_cast<G_CPTR(uint4)>(args.x_i8_va);
     const size_t tile_stride_u4 = static_cast<size_t>(n_rt) * 16u;
 
-    __shared__ hix2_kir::KirRowMajorU32Tile<64u, 16u, 4u> sA;
-    __shared__ hix2_kir::KirTransposedU32Tile<16u, BN> sB;
+    __shared__ hix2_kir::KirRowMajorU32Tile<64u, 16u, 4u> sA[2];
+    __shared__ hix2_kir::KirTransposedU32Tile<16u, BN> sB[2];
 
     int32_t acc[8][TN];
     #pragma unroll
@@ -2906,73 +2906,122 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm64_rl_run(Hix2Hi2V7Matmul
     const uint32_t tx = lane << TX_SHIFT;
     const uint32_t a_m_lane = ty + (lane & 7u);
 
-    for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
+    const bool slc_on = (use_slc != 0u);
+    auto issue_full_tile = [&](uint32_t kt0, uint4& xv, uint4& w0v, uint4& w1v) __attribute__((always_inline)) {
+        const uint32_t kt = kt0 + load_kt;
+        xv = x_u4[static_cast<size_t>(load_m) * x_row_u4 + kt];
+        G_CPTR(hix2_kir::kir_u32x4) p0 = codes_u4 + static_cast<size_t>(kt) * tile_stride_u4 + static_cast<size_t>(load_rt) * 16u + load_rin;
+        const hix2_kir::kir_u32x4 w0 = slc_on ? hix2_kir::kir_load_u4_nt_view(p0, view, 1u) : *p0;
+        w0v = make_uint4(w0[0], w0[1], w0[2], w0[3]);
+        if constexpr (BN == 128u) {
+            G_CPTR(hix2_kir::kir_u32x4) p1 = p0 + 4u * 16u;
+            const hix2_kir::kir_u32x4 w1 = slc_on ? hix2_kir::kir_load_u4_nt_view(p1, view, 1u) : *p1;
+            w1v = make_uint4(w1[0], w1[1], w1[2], w1[3]);
+        }
+    };
+    auto store_tile_smem = [&](uint32_t st, uint4 xv, uint4 w0v, uint4 w1v) __attribute__((always_inline)) {
+        sA[st].store_row_u4(load_r, kk_base, xv);
+        sB[st].store_col_u4(kk_base, load_r, w0v);
+        if constexpr (BN == 128u) {
+            sB[st].store_col_u4(kk_base, load_r + 64u, w1v);
+        }
+    };
+    auto load_tail_tile_to_smem = [&](uint32_t st, uint32_t kt0) __attribute__((always_inline)) {
         const uint32_t kt = kt0 + load_kt;
         const bool k_ok = (kt < n_kt);
         uint4 xv = make_uint4(0u, 0u, 0u, 0u);
         if (k_ok && load_m < args.m_tokens) {
             xv = x_u4[static_cast<size_t>(load_m) * x_row_u4 + kt];
         }
-        sA.store_row_u4(load_r, kk_base, xv);
-
-        if constexpr (BN == 64u) {
-            hix2_kir::kir_u32x4 wv = { 0u, 0u, 0u, 0u };
-            if (k_ok && load_rt < n_rt) {
-                G_CPTR(hix2_kir::kir_u32x4) wp = codes_u4 + static_cast<size_t>(kt) * tile_stride_u4 + static_cast<size_t>(load_rt) * 16u + load_rin;
-                wv = (use_slc != 0u) ? hix2_kir::kir_load_u4_nt_view(wp, view, 1u) : *wp;
+        uint4 w0v = make_uint4(0u, 0u, 0u, 0u);
+        uint4 w1v = make_uint4(0u, 0u, 0u, 0u);
+        if (k_ok) {
+            G_CPTR(hix2_kir::kir_u32x4) p0 = codes_u4 + static_cast<size_t>(kt) * tile_stride_u4 + static_cast<size_t>(load_rt) * 16u + load_rin;
+            if (load_rt < n_rt) {
+                const hix2_kir::kir_u32x4 w0 = slc_on ? hix2_kir::kir_load_u4_nt_view(p0, view, 1u) : *p0;
+                w0v = make_uint4(w0[0], w0[1], w0[2], w0[3]);
             }
-            sB.store_col_u4(kk_base, load_r, make_uint4(wv[0], wv[1], wv[2], wv[3]));
-        } else {
-            hix2_kir::kir_u32x4 w0 = { 0u, 0u, 0u, 0u };
-            hix2_kir::kir_u32x4 w1 = { 0u, 0u, 0u, 0u };
-            if (k_ok) {
-                G_CPTR(hix2_kir::kir_u32x4) p0 = codes_u4 + static_cast<size_t>(kt) * tile_stride_u4 + static_cast<size_t>(load_rt) * 16u + load_rin;
-                if (load_rt < n_rt) {
-                    w0 = (use_slc != 0u) ? hix2_kir::kir_load_u4_nt_view(p0, view, 1u) : *p0;
-                }
+            if constexpr (BN == 128u) {
                 if (load_rt + 4u < n_rt) {
                     G_CPTR(hix2_kir::kir_u32x4) p1 = p0 + 4u * 16u;
-                    w1 = (use_slc != 0u) ? hix2_kir::kir_load_u4_nt_view(p1, view, 1u) : *p1;
+                    const hix2_kir::kir_u32x4 w1 = slc_on ? hix2_kir::kir_load_u4_nt_view(p1, view, 1u) : *p1;
+                    w1v = make_uint4(w1[0], w1[1], w1[2], w1[3]);
                 }
             }
-            sB.store_col_u4(kk_base, load_r, make_uint4(w0[0], w0[1], w0[2], w0[3]));
-            sB.store_col_u4(kk_base, load_r + 64u, make_uint4(w1[0], w1[1], w1[2], w1[3]));
         }
+        store_tile_smem(st, xv, w0v, w1v);
+    };
 
-        __syncthreads();
-
+    auto compute_tile = [&](uint32_t st) __attribute__((always_inline)) {
         #pragma unroll 1
         for (uint32_t k4 = 0u; k4 < 4u; ++k4) {
             const uint32_t kw0 = k4 << 2;
-            const uint4 av4 = sA.load_row_u4(a_m_lane, kw0);
+            const uint4 av4 = sA[st].load_row_u4(a_m_lane, kw0);
             const uint32_t aw[4] = {av4.x, av4.y, av4.z, av4.w};
-            #pragma unroll
-            for (uint32_t k = 0u; k < 4u; ++k) {
-                const uint32_t a_w = aw[k];
-                if constexpr (BN == 64u) {
-                    const uint2 bv = sB.load_vec2(kw0 + k, tx);
+            if constexpr (BN == 64u) {
+                uint2 b_cur = sB[st].load_vec2(kw0, tx);
+                #pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    uint2 b_nxt = b_cur;
+                    if (k + 1u < 4u) b_nxt = sB[st].load_vec2(kw0 + k + 1u, tx);
+                    const uint32_t a_w = aw[k];
                     #pragma unroll
                     for (int mi = 0; mi < 8; ++mi) {
                         const uint32_t av_r = hix2_kir::kir_readlane_u32(a_w, mi);
-                        acc[mi][0] = hix2_kir::kir_dot4_i8(bv.x, av_r, acc[mi][0]);
-                        acc[mi][1] = hix2_kir::kir_dot4_i8(bv.y, av_r, acc[mi][1]);
+                        acc[mi][0] = hix2_kir::kir_dot4_i8(b_cur.x, av_r, acc[mi][0]);
+                        acc[mi][1] = hix2_kir::kir_dot4_i8(b_cur.y, av_r, acc[mi][1]);
                     }
-                } else {
-                    const uint4 bv = sB.load_vec4(kw0 + k, tx);
-                    #pragma unroll
-                    for (int mi = 0; mi < 8; ++mi) {
-                        const uint32_t av_r = hix2_kir::kir_readlane_u32(a_w, mi);
-                        acc[mi][0] = hix2_kir::kir_dot4_i8(bv.x, av_r, acc[mi][0]);
-                        acc[mi][1] = hix2_kir::kir_dot4_i8(bv.y, av_r, acc[mi][1]);
-                        acc[mi][2] = hix2_kir::kir_dot4_i8(bv.z, av_r, acc[mi][2]);
-                        acc[mi][3] = hix2_kir::kir_dot4_i8(bv.w, av_r, acc[mi][3]);
-                    }
+                    b_cur = b_nxt;
                 }
-                hix2_kir::kir_sched_barrier<0>();
+            } else {
+                uint4 b_cur = sB[st].load_vec4(kw0, tx);
+                #pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    uint4 b_nxt = b_cur;
+                    if (k + 1u < 4u) b_nxt = sB[st].load_vec4(kw0 + k + 1u, tx);
+                    const uint32_t a_w = aw[k];
+                    #pragma unroll
+                    for (int mi = 0; mi < 8; ++mi) {
+                        const uint32_t av_r = hix2_kir::kir_readlane_u32(a_w, mi);
+                        acc[mi][0] = hix2_kir::kir_dot4_i8(b_cur.x, av_r, acc[mi][0]);
+                        acc[mi][1] = hix2_kir::kir_dot4_i8(b_cur.y, av_r, acc[mi][1]);
+                        acc[mi][2] = hix2_kir::kir_dot4_i8(b_cur.z, av_r, acc[mi][2]);
+                        acc[mi][3] = hix2_kir::kir_dot4_i8(b_cur.w, av_r, acc[mi][3]);
+                    }
+                    b_cur = b_nxt;
+                }
             }
         }
+    };
 
+    const bool full_tile = (n_kt != 0u) && ((n_kt & 3u) == 0u) && (m0 + 64u <= args.m_tokens) && (n0 + BN <= r_total);
+    if (full_tile) {
+        uint4 xv_p = make_uint4(0u, 0u, 0u, 0u);
+        uint4 w0_p = make_uint4(0u, 0u, 0u, 0u);
+        uint4 w1_p = make_uint4(0u, 0u, 0u, 0u);
+        issue_full_tile(0u, xv_p, w0_p, w1_p);
+        store_tile_smem(0u, xv_p, w0_p, w1_p);
         __syncthreads();
+        uint32_t st = 0u;
+        for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
+            const bool has_next = (kt0 + 4u < n_kt);
+            if (has_next) {
+                issue_full_tile(kt0 + 4u, xv_p, w0_p, w1_p);
+            }
+            compute_tile(st);
+            if (has_next) {
+                st ^= 1u;
+                store_tile_smem(st, xv_p, w0_p, w1_p);
+                __syncthreads();
+            }
+        }
+    } else {
+        for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
+            load_tail_tile_to_smem(0u, kt0);
+            __syncthreads();
+            compute_tile(0u);
+            __syncthreads();
+        }
     }
 
     G_CPTR(float) row_sc = reinterpret_cast<G_CPTR(float)>(desc->row_scale_va);
@@ -3051,12 +3100,12 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm64_rl_run(Hix2Hi2V7Matmul
 
 } // namespace
 
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(16, 16))) void hix2_v7_gemm_plain8_sdot4_bm64_bn64(
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 16))) void hix2_v7_gemm_plain8_sdot4_bm64_bn64(
     Hix2Hi2V7MatmulArgs args) {
     v7_gemm_plain8_sdot4_bm64_rl_run<64u>(args);
 }
 
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(16, 16))) void hix2_v7_gemm_plain8_sdot4_bm64_bn128(
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 16))) void hix2_v7_gemm_plain8_sdot4_bm64_bn128(
     Hix2Hi2V7MatmulArgs args) {
     v7_gemm_plain8_sdot4_bm64_rl_run<128u>(args);
 }

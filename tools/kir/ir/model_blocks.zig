@@ -1082,3 +1082,424 @@ pub fn buildAllDsv41Mistral5Tier1Blocks(allocator: std.mem.Allocator) ![6]ast.Ke
     errdefer k5.deinit(allocator);
     return .{ k0, k1, k2, k3, k4, k5 };
 }
+
+// ============================================================================
+// Wave K4c — Tier 1 `LFM3`, `Glimmer`, `Inkling-2`, & `Hy4.1` model blocks
+// ============================================================================
+
+/// LFM3 gated short-conv1d (kernel_size=3) step (matches `lfm3_block.hip` conv/gate path):
+///   y = b_gate * x_t; out[t, c] = c_gate * (w0*h0 + w1*h1 + w2*y); shift (h0, h1)
+/// Grid: (max(ceil(channels / 256), 1), 1, 1), Block: (256, 1, 1).
+pub fn buildLfm3GatedConvStepF16(allocator: std.mem.Allocator) !ast.Kernel {
+    const block_threads: u32 = 256;
+
+    var b = ast.Builder.init(allocator, "lfm3_gated_conv_step_f16", block_threads);
+    errdefer b.deinit();
+
+    const p_x = try b.addParam("x", .ptr_const, .f16);
+    const p_b_gate = try b.addParam("b_gate", .ptr_const, .f16);
+    const p_c_gate = try b.addParam("c_gate", .ptr_const, .f16);
+    const p_cw = try b.addParam("conv_w", .ptr_const, .f16);
+    const p_st = try b.addParam("conv_state_io", .ptr_mut, .f16);
+    const p_out = try b.addParam("out", .ptr_mut, .f16);
+    const p_m_tokens = try b.addParam("m_tokens", .scalar, .u32);
+    const p_channels = try b.addParam("channels", .scalar, .u32);
+    const p_update = try b.addParam("update_state", .scalar, .u32);
+
+    const c_d = try b.declVar(
+        "c",
+        .u32,
+        false,
+        try b.bin(.add, try b.bin(.mul, try b.blockId(.x), try b.constU32(block_threads)), try b.tid(.x)),
+    );
+    const cw_base_d = try b.declVar("cw_base", .u32, false, try b.bin(.mul, try b.varRef(c_d.var_id), try b.constU32(3)));
+    const st_base_d = try b.declVar("st_base", .u32, false, try b.bin(.shl, try b.varRef(c_d.var_id), try b.constU32(1)));
+
+    const w0_d = try b.declVar("w0", .f32, false, try b.loadGlobal(p_cw, try b.varRef(cw_base_d.var_id), .cached));
+    const w1_d = try b.declVar("w1", .f32, false, try b.loadGlobal(p_cw, try b.bin(.add, try b.varRef(cw_base_d.var_id), try b.constU32(1)), .cached));
+    const w2_d = try b.declVar("w2", .f32, false, try b.loadGlobal(p_cw, try b.bin(.add, try b.varRef(cw_base_d.var_id), try b.constU32(2)), .cached));
+
+    const h0_d = try b.declVar("h0", .f32, true, try b.loadGlobal(p_st, try b.varRef(st_base_d.var_id), .cached));
+    const h1_d = try b.declVar("h1", .f32, true, try b.loadGlobal(p_st, try b.bin(.add, try b.varRef(st_base_d.var_id), try b.constU32(1)), .cached));
+
+    const it = try b.addLoopIterVar("t", .u32);
+    const idx = try b.bin(.add, try b.bin(.mul, try b.varRef(it), try b.param(p_channels)), try b.varRef(c_d.var_id));
+    const bx_d = try b.declVar("bx", .f32, false, try b.bin(.mul, try b.loadGlobal(p_b_gate, idx, .cached), try b.loadGlobal(p_x, idx, .cached)));
+    const cv = try b.fma(
+        try b.varRef(w2_d.var_id),
+        try b.varRef(bx_d.var_id),
+        try b.fma(try b.varRef(w1_d.var_id), try b.varRef(h1_d.var_id), try b.bin(.mul, try b.varRef(w0_d.var_id), try b.varRef(h0_d.var_id))),
+    );
+    const out_v = try b.bin(.mul, try b.loadGlobal(p_c_gate, idx, .cached), cv);
+    const st_out = try b.storeGlobal(p_out, idx, out_v, .nontemporal);
+    const sh0 = try b.assign(h0_d.var_id, try b.varRef(h1_d.var_id));
+    const sh1 = try b.assign(h1_d.var_id, try b.varRef(bx_d.var_id));
+    const loop_t = try b.loop(it, try b.constU32(0), try b.param(p_m_tokens), try b.constU32(1), &.{ bx_d.stmt_id, st_out, sh0, sh1 });
+
+    const if_upd = try b.ifStmt(
+        try b.bin(.ne, try b.param(p_update), try b.constU32(0)),
+        &.{
+            try b.storeGlobal(p_st, try b.varRef(st_base_d.var_id), try b.varRef(h0_d.var_id), .cached),
+            try b.storeGlobal(p_st, try b.bin(.add, try b.varRef(st_base_d.var_id), try b.constU32(1)), try b.varRef(h1_d.var_id), .cached),
+        },
+        &.{},
+    );
+
+    const guard = try b.ifStmt(
+        try b.bin(.lt, try b.varRef(c_d.var_id), try b.param(p_channels)),
+        &.{ cw_base_d.stmt_id, st_base_d.stmt_id, w0_d.stmt_id, w1_d.stmt_id, w2_d.stmt_id, h0_d.stmt_id, h1_d.stmt_id, loop_t, if_upd },
+        &.{},
+    );
+
+    return try b.finish(&.{ c_d.stmt_id, guard });
+}
+
+/// Muse-Glimmer-1.5 SWA per-head weighted/scaled QK RMSNorm + optional NeoX RoPE
+/// (matches `glimmer_ops.hip` QK RMSNorm + `q_scale` + `glimmer_apply_neox_rope_*`).
+/// Supports `head_dim <= 256` and even `rotary_dim <= head_dim` (`0` = NoPE).
+/// Grid: (num_heads, 1, 1), Block: (256, 1, 1).
+pub fn buildGlimmerSwaQkNormF16(allocator: std.mem.Allocator) !ast.Kernel {
+    const block_threads: u32 = 256;
+    const num_waves: u32 = block_threads / ast.wave_size;
+
+    var b = ast.Builder.init(allocator, "glimmer_swa_qk_norm_f16", block_threads);
+    errdefer b.deinit();
+
+    const p_x = try b.addParam("x", .ptr_const, .f16);
+    const p_w = try b.addParam("norm_w", .ptr_const, .f16);
+    const p_out = try b.addParam("out", .ptr_mut, .f16);
+    const p_num_heads = try b.addParam("num_heads", .scalar, .u32);
+    const p_head_dim = try b.addParam("head_dim", .scalar, .u32);
+    const p_rotary_dim = try b.addParam("rotary_dim", .scalar, .u32);
+    const p_pos = try b.addParam("pos", .scalar, .u32);
+    const p_log_theta = try b.addParam("log_theta", .scalar, .f32);
+    const p_eps = try b.addParam("eps", .scalar, .f32);
+    const p_qk_scale = try b.addParam("qk_scale", .scalar, .f32);
+
+    const s_red = try b.addLds("s_red", .f32, num_waves);
+    const s_norm = try b.addLds("s_norm", .f32, block_threads);
+
+    const h_d = try b.declVar("h", .u32, false, try b.blockId(.x));
+    const tid_d = try b.declVar("tid", .u32, false, try b.tid(.x));
+    const lane_d = try b.declVar("lane", .u32, false, try b.laneId());
+    const wave_d = try b.declVar("wave", .u32, false, try b.waveId());
+    const base_d = try b.declVar("base", .u32, false, try b.bin(.mul, try b.varRef(h_d.var_id), try b.param(p_head_dim)));
+    const half_d = try b.declVar("half_rot", .u32, false, try b.bin(.shr, try b.param(p_rotary_dim), try b.constU32(1)));
+
+    const xv_d = try b.declVar("xv", .f32, true, try b.constF32(0.0));
+    const if_ldx = try b.ifStmt(
+        try b.bin(.lt, try b.varRef(tid_d.var_id), try b.param(p_head_dim)),
+        &.{try b.assign(xv_d.var_id, try b.loadGlobal(p_x, try b.bin(.add, try b.varRef(base_d.var_id), try b.varRef(tid_d.var_id)), .cached))},
+        &.{},
+    );
+
+    const wsq_d = try b.declVar("wsq", .f32, false, try b.waveSum(try b.bin(.mul, try b.varRef(xv_d.var_id), try b.varRef(xv_d.var_id))));
+    const if_l0 = try b.ifStmt(try b.bin(.eq, try b.varRef(lane_d.var_id), try b.constU32(0)), &.{try b.storeLds(s_red, try b.varRef(wave_d.var_id), try b.varRef(wsq_d.var_id))}, &.{});
+    const bar0 = try b.barrier();
+    const psq_d = try b.declVar("psq", .f32, true, try b.constF32(0.0));
+    const if_vw = try b.ifStmt(try b.bin(.lt, try b.varRef(lane_d.var_id), try b.constU32(num_waves)), &.{try b.assign(psq_d.var_id, try b.loadLds(s_red, try b.varRef(lane_d.var_id)))}, &.{});
+    const hsq_d = try b.declVar("hsq", .f32, false, try b.waveSum(try b.varRef(psq_d.var_id)));
+    const inv_rms_d = try b.declVar(
+        "inv_rms",
+        .f32,
+        false,
+        try b.bin(.mul, try b.rsqrt(try b.fma(try b.varRef(hsq_d.var_id), try b.bin(.div, try b.constF32(1.0), try b.cast(.f32, try b.param(p_head_dim))), try b.param(p_eps))), try b.param(p_qk_scale)),
+    );
+
+    const nv_d = try b.declVar("nv", .f32, true, try b.constF32(0.0));
+    const if_nv = try b.ifStmt(
+        try b.bin(.lt, try b.varRef(tid_d.var_id), try b.param(p_head_dim)),
+        &.{try b.assign(nv_d.var_id, try b.bin(.mul, try b.bin(.mul, try b.varRef(xv_d.var_id), try b.varRef(inv_rms_d.var_id)), try b.loadGlobal(p_w, try b.varRef(tid_d.var_id), .cached)))},
+        &.{},
+    );
+    const st_sn = try b.storeLds(s_norm, try b.varRef(tid_d.var_id), try b.varRef(nv_d.var_id));
+    const bar1 = try b.barrier();
+
+    const frac = try b.bin(.div, try b.cast(.f32, try b.bin(.shl, try b.varRef(tid_d.var_id), try b.constU32(1))), try b.cast(.f32, try b.param(p_rotary_dim)));
+    const ang_d = try b.declVar("angle", .f32, false, try b.bin(.mul, try b.cast(.f32, try b.param(p_pos)), try b.exp(try b.neg(try b.bin(.mul, try b.param(p_log_theta), frac)))));
+    const cs_d = try b.declVar("cs", .f32, false, try b.cos(try b.varRef(ang_d.var_id)));
+    const sn_d = try b.declVar("sn", .f32, false, try b.sin(try b.varRef(ang_d.var_id)));
+    const x0_d = try b.declVar("x0", .f32, false, try b.loadLds(s_norm, try b.varRef(tid_d.var_id)));
+    const x1_d = try b.declVar("x1", .f32, false, try b.loadLds(s_norm, try b.bin(.add, try b.varRef(tid_d.var_id), try b.varRef(half_d.var_id))));
+    const y0 = try b.fma(try b.varRef(x0_d.var_id), try b.varRef(cs_d.var_id), try b.neg(try b.bin(.mul, try b.varRef(x1_d.var_id), try b.varRef(sn_d.var_id))));
+    const y1 = try b.fma(try b.varRef(x0_d.var_id), try b.varRef(sn_d.var_id), try b.bin(.mul, try b.varRef(x1_d.var_id), try b.varRef(cs_d.var_id)));
+    const if_rot = try b.ifStmt(
+        try b.bin(.lt, try b.varRef(tid_d.var_id), try b.varRef(half_d.var_id)),
+        &.{
+            ang_d.stmt_id,
+            cs_d.stmt_id,
+            sn_d.stmt_id,
+            x0_d.stmt_id,
+            x1_d.stmt_id,
+            try b.storeGlobal(p_out, try b.bin(.add, try b.varRef(base_d.var_id), try b.varRef(tid_d.var_id)), y0, .nontemporal),
+            try b.storeGlobal(p_out, try b.bin(.add, try b.bin(.add, try b.varRef(base_d.var_id), try b.varRef(tid_d.var_id)), try b.varRef(half_d.var_id)), y1, .nontemporal),
+        },
+        &.{},
+    );
+    const rot_even = try b.bin(.shl, try b.varRef(half_d.var_id), try b.constU32(1));
+    const if_tail = try b.ifStmt(
+        try b.bin(.logical_and, try b.bin(.ge, try b.varRef(tid_d.var_id), rot_even), try b.bin(.lt, try b.varRef(tid_d.var_id), try b.param(p_head_dim))),
+        &.{try b.storeGlobal(p_out, try b.bin(.add, try b.varRef(base_d.var_id), try b.varRef(tid_d.var_id)), try b.varRef(nv_d.var_id), .nontemporal)},
+        &.{},
+    );
+
+    const even_rot = try b.bin(.eq, try b.bin(.bit_and, try b.param(p_rotary_dim), try b.constU32(1)), try b.constU32(0));
+    const valid = try b.bin(
+        .logical_and,
+        try b.bin(.lt, try b.varRef(h_d.var_id), try b.param(p_num_heads)),
+        try b.bin(
+            .logical_and,
+            try b.bin(.gt, try b.param(p_head_dim), try b.constU32(0)),
+            try b.bin(
+                .logical_and,
+                try b.bin(.le, try b.param(p_head_dim), try b.constU32(block_threads)),
+                try b.bin(.logical_and, try b.bin(.le, try b.param(p_rotary_dim), try b.param(p_head_dim)), even_rot),
+            ),
+        ),
+    );
+    const guard = try b.ifStmt(
+        valid,
+        &.{ base_d.stmt_id, half_d.stmt_id, xv_d.stmt_id, if_ldx, wsq_d.stmt_id, if_l0, bar0, psq_d.stmt_id, if_vw, hsq_d.stmt_id, inv_rms_d.stmt_id, nv_d.stmt_id, if_nv, st_sn, bar1, if_rot, if_tail },
+        &.{},
+    );
+
+    return try b.finish(&.{ h_d.stmt_id, tid_d.stmt_id, lane_d.stmt_id, wave_d.stmt_id, guard });
+}
+
+/// Inkling-2 per-head RMSNorm + full half-split NeoX RoPE (even `head_dim <= 256`).
+/// Grid: (num_rows, 1, 1), Block: (256, 1, 1).
+pub fn buildInkling2NormRopeF16(allocator: std.mem.Allocator) !ast.Kernel {
+    const block_threads: u32 = 256;
+    const num_waves: u32 = block_threads / ast.wave_size;
+
+    var b = ast.Builder.init(allocator, "inkling2_norm_rope_f16", block_threads);
+    errdefer b.deinit();
+
+    const p_x = try b.addParam("x", .ptr_const, .f16);
+    const p_w = try b.addParam("norm_w", .ptr_const, .f16);
+    const p_positions = try b.addParam("positions", .ptr_const, .u32);
+    const p_out = try b.addParam("out", .ptr_mut, .f16);
+    const p_num_rows = try b.addParam("num_rows", .scalar, .u32);
+    const p_num_heads = try b.addParam("num_heads", .scalar, .u32);
+    const p_head_dim = try b.addParam("head_dim", .scalar, .u32);
+    const p_log_theta = try b.addParam("log_theta", .scalar, .f32);
+    const p_eps = try b.addParam("eps", .scalar, .f32);
+
+    const s_red = try b.addLds("s_red", .f32, num_waves);
+    const s_norm = try b.addLds("s_norm", .f32, block_threads);
+
+    const row_d = try b.declVar("row", .u32, false, try b.blockId(.x));
+    const tid_d = try b.declVar("tid", .u32, false, try b.tid(.x));
+    const lane_d = try b.declVar("lane", .u32, false, try b.laneId());
+    const wave_d = try b.declVar("wave", .u32, false, try b.waveId());
+    const base_d = try b.declVar("base", .u32, false, try b.bin(.mul, try b.varRef(row_d.var_id), try b.param(p_head_dim)));
+    const half_d = try b.declVar("half_d", .u32, false, try b.bin(.shr, try b.param(p_head_dim), try b.constU32(1)));
+    const tok_d = try b.declVar("tok", .u32, false, try b.bin(.div, try b.varRef(row_d.var_id), try b.param(p_num_heads)));
+
+    const xv_d = try b.declVar("xv", .f32, true, try b.constF32(0.0));
+    const if_ldx = try b.ifStmt(
+        try b.bin(.lt, try b.varRef(tid_d.var_id), try b.param(p_head_dim)),
+        &.{try b.assign(xv_d.var_id, try b.loadGlobal(p_x, try b.bin(.add, try b.varRef(base_d.var_id), try b.varRef(tid_d.var_id)), .cached))},
+        &.{},
+    );
+
+    const wsq_d = try b.declVar("wsq", .f32, false, try b.waveSum(try b.bin(.mul, try b.varRef(xv_d.var_id), try b.varRef(xv_d.var_id))));
+    const if_l0 = try b.ifStmt(try b.bin(.eq, try b.varRef(lane_d.var_id), try b.constU32(0)), &.{try b.storeLds(s_red, try b.varRef(wave_d.var_id), try b.varRef(wsq_d.var_id))}, &.{});
+    const bar0 = try b.barrier();
+    const psq_d = try b.declVar("psq", .f32, true, try b.constF32(0.0));
+    const if_vw = try b.ifStmt(try b.bin(.lt, try b.varRef(lane_d.var_id), try b.constU32(num_waves)), &.{try b.assign(psq_d.var_id, try b.loadLds(s_red, try b.varRef(lane_d.var_id)))}, &.{});
+    const hsq_d = try b.declVar("hsq", .f32, false, try b.waveSum(try b.varRef(psq_d.var_id)));
+    const inv_rms_d = try b.declVar(
+        "inv_rms",
+        .f32,
+        false,
+        try b.rsqrt(try b.fma(try b.varRef(hsq_d.var_id), try b.bin(.div, try b.constF32(1.0), try b.cast(.f32, try b.param(p_head_dim))), try b.param(p_eps))),
+    );
+
+    const nv_d = try b.declVar("nv", .f32, true, try b.constF32(0.0));
+    const if_nv = try b.ifStmt(
+        try b.bin(.lt, try b.varRef(tid_d.var_id), try b.param(p_head_dim)),
+        &.{try b.assign(nv_d.var_id, try b.bin(.mul, try b.bin(.mul, try b.varRef(xv_d.var_id), try b.varRef(inv_rms_d.var_id)), try b.loadGlobal(p_w, try b.varRef(tid_d.var_id), .cached)))},
+        &.{},
+    );
+    const st_sn = try b.storeLds(s_norm, try b.varRef(tid_d.var_id), try b.varRef(nv_d.var_id));
+    const bar1 = try b.barrier();
+
+    const pos_d = try b.declVar("pos", .f32, false, try b.cast(.f32, try b.loadGlobal(p_positions, try b.varRef(tok_d.var_id), .cached)));
+    const frac = try b.bin(.div, try b.cast(.f32, try b.bin(.shl, try b.varRef(tid_d.var_id), try b.constU32(1))), try b.cast(.f32, try b.param(p_head_dim)));
+    const ang_d = try b.declVar("angle", .f32, false, try b.bin(.mul, try b.varRef(pos_d.var_id), try b.exp(try b.neg(try b.bin(.mul, try b.param(p_log_theta), frac)))));
+    const cs_d = try b.declVar("cs", .f32, false, try b.cos(try b.varRef(ang_d.var_id)));
+    const sn_d = try b.declVar("sn", .f32, false, try b.sin(try b.varRef(ang_d.var_id)));
+    const x0_d = try b.declVar("x0", .f32, false, try b.loadLds(s_norm, try b.varRef(tid_d.var_id)));
+    const x1_d = try b.declVar("x1", .f32, false, try b.loadLds(s_norm, try b.bin(.add, try b.varRef(tid_d.var_id), try b.varRef(half_d.var_id))));
+    const y0 = try b.fma(try b.varRef(x0_d.var_id), try b.varRef(cs_d.var_id), try b.neg(try b.bin(.mul, try b.varRef(x1_d.var_id), try b.varRef(sn_d.var_id))));
+    const y1 = try b.fma(try b.varRef(x0_d.var_id), try b.varRef(sn_d.var_id), try b.bin(.mul, try b.varRef(x1_d.var_id), try b.varRef(cs_d.var_id)));
+    const if_rot = try b.ifStmt(
+        try b.bin(.lt, try b.varRef(tid_d.var_id), try b.varRef(half_d.var_id)),
+        &.{
+            ang_d.stmt_id,
+            cs_d.stmt_id,
+            sn_d.stmt_id,
+            x0_d.stmt_id,
+            x1_d.stmt_id,
+            try b.storeGlobal(p_out, try b.bin(.add, try b.varRef(base_d.var_id), try b.varRef(tid_d.var_id)), y0, .nontemporal),
+            try b.storeGlobal(p_out, try b.bin(.add, try b.bin(.add, try b.varRef(base_d.var_id), try b.varRef(tid_d.var_id)), try b.varRef(half_d.var_id)), y1, .nontemporal),
+        },
+        &.{},
+    );
+
+    const even_hd = try b.bin(.eq, try b.bin(.bit_and, try b.param(p_head_dim), try b.constU32(1)), try b.constU32(0));
+    const valid = try b.bin(
+        .logical_and,
+        try b.bin(.lt, try b.varRef(row_d.var_id), try b.param(p_num_rows)),
+        try b.bin(
+            .logical_and,
+            try b.bin(.gt, try b.param(p_num_heads), try b.constU32(0)),
+            try b.bin(
+                .logical_and,
+                try b.bin(.gt, try b.param(p_head_dim), try b.constU32(0)),
+                try b.bin(.logical_and, try b.bin(.le, try b.param(p_head_dim), try b.constU32(block_threads)), even_hd),
+            ),
+        ),
+    );
+    const guard = try b.ifStmt(
+        valid,
+        &.{ base_d.stmt_id, half_d.stmt_id, tok_d.stmt_id, xv_d.stmt_id, if_ldx, wsq_d.stmt_id, if_l0, bar0, psq_d.stmt_id, if_vw, hsq_d.stmt_id, inv_rms_d.stmt_id, nv_d.stmt_id, if_nv, st_sn, bar1, pos_d.stmt_id, if_rot },
+        &.{},
+    );
+
+    return try b.finish(&.{ row_d.stmt_id, tid_d.stmt_id, lane_d.stmt_id, wave_d.stmt_id, guard });
+}
+
+/// Hy4.1-Flash scaled head RMSNorm + interleaved adjacent-pair trailing RoPE
+/// (matches `hix2_hy41_mrope_interleaved_tail64`, `hy41_mla.hip:36-41`).
+/// Normalizes `[0..head_dim)` (`<= 256`) and rotates adjacent pairs `(2p, 2p+1)`
+/// in the trailing `[head_dim - rope_dim .. head_dim)` slice.
+/// Grid: (num_rows, 1, 1), Block: (256, 1, 1).
+pub fn buildHy41MlaScaleNormF16(allocator: std.mem.Allocator) !ast.Kernel {
+    const block_threads: u32 = 256;
+    const num_waves: u32 = block_threads / ast.wave_size;
+
+    var b = ast.Builder.init(allocator, "hy41_mla_scale_norm_f16", block_threads);
+    errdefer b.deinit();
+
+    const p_x = try b.addParam("x", .ptr_const, .f16);
+    const p_w = try b.addParam("norm_w", .ptr_const, .f16);
+    const p_out = try b.addParam("out", .ptr_mut, .f16);
+    const p_num_rows = try b.addParam("num_rows", .scalar, .u32);
+    const p_head_dim = try b.addParam("head_dim", .scalar, .u32);
+    const p_rope_dim = try b.addParam("rope_dim", .scalar, .u32);
+    const p_pos = try b.addParam("pos", .scalar, .u32);
+    const p_log_theta = try b.addParam("log_theta", .scalar, .f32);
+    const p_eps = try b.addParam("eps", .scalar, .f32);
+    const p_scale = try b.addParam("scale", .scalar, .f32);
+
+    const s_red = try b.addLds("s_red", .f32, num_waves);
+    const s_norm = try b.addLds("s_norm", .f32, block_threads);
+
+    const row_d = try b.declVar("row", .u32, false, try b.blockId(.x));
+    const tid_d = try b.declVar("tid", .u32, false, try b.tid(.x));
+    const lane_d = try b.declVar("lane", .u32, false, try b.laneId());
+    const wave_d = try b.declVar("wave", .u32, false, try b.waveId());
+    const base_d = try b.declVar("base", .u32, false, try b.bin(.mul, try b.varRef(row_d.var_id), try b.param(p_head_dim)));
+    const nope_d = try b.declVar("nope_dim", .u32, false, try b.bin(.sub, try b.param(p_head_dim), try b.param(p_rope_dim)));
+    const half_r_d = try b.declVar("half_r", .u32, false, try b.bin(.shr, try b.param(p_rope_dim), try b.constU32(1)));
+
+    const xv_d = try b.declVar("xv", .f32, true, try b.constF32(0.0));
+    const if_ldx = try b.ifStmt(
+        try b.bin(.lt, try b.varRef(tid_d.var_id), try b.param(p_head_dim)),
+        &.{try b.assign(xv_d.var_id, try b.loadGlobal(p_x, try b.bin(.add, try b.varRef(base_d.var_id), try b.varRef(tid_d.var_id)), .cached))},
+        &.{},
+    );
+
+    const wsq_d = try b.declVar("wsq", .f32, false, try b.waveSum(try b.bin(.mul, try b.varRef(xv_d.var_id), try b.varRef(xv_d.var_id))));
+    const if_l0 = try b.ifStmt(try b.bin(.eq, try b.varRef(lane_d.var_id), try b.constU32(0)), &.{try b.storeLds(s_red, try b.varRef(wave_d.var_id), try b.varRef(wsq_d.var_id))}, &.{});
+    const bar0 = try b.barrier();
+    const psq_d = try b.declVar("psq", .f32, true, try b.constF32(0.0));
+    const if_vw = try b.ifStmt(try b.bin(.lt, try b.varRef(lane_d.var_id), try b.constU32(num_waves)), &.{try b.assign(psq_d.var_id, try b.loadLds(s_red, try b.varRef(lane_d.var_id)))}, &.{});
+    const hsq_d = try b.declVar("hsq", .f32, false, try b.waveSum(try b.varRef(psq_d.var_id)));
+    const inv_rms_d = try b.declVar(
+        "inv_rms",
+        .f32,
+        false,
+        try b.bin(.mul, try b.rsqrt(try b.fma(try b.varRef(hsq_d.var_id), try b.bin(.div, try b.constF32(1.0), try b.cast(.f32, try b.param(p_head_dim))), try b.param(p_eps))), try b.param(p_scale)),
+    );
+
+    const nv_d = try b.declVar("nv", .f32, true, try b.constF32(0.0));
+    const if_nv = try b.ifStmt(
+        try b.bin(.lt, try b.varRef(tid_d.var_id), try b.param(p_head_dim)),
+        &.{try b.assign(nv_d.var_id, try b.bin(.mul, try b.bin(.mul, try b.varRef(xv_d.var_id), try b.varRef(inv_rms_d.var_id)), try b.loadGlobal(p_w, try b.varRef(tid_d.var_id), .cached)))},
+        &.{},
+    );
+    const st_sn = try b.storeLds(s_norm, try b.varRef(tid_d.var_id), try b.varRef(nv_d.var_id));
+    const bar1 = try b.barrier();
+
+    // NoPE prefix [0..nope_dim).
+    const if_nope = try b.ifStmt(
+        try b.bin(.lt, try b.varRef(tid_d.var_id), try b.varRef(nope_d.var_id)),
+        &.{try b.storeGlobal(p_out, try b.bin(.add, try b.varRef(base_d.var_id), try b.varRef(tid_d.var_id)), try b.varRef(nv_d.var_id), .nontemporal)},
+        &.{},
+    );
+
+    // Interleaved adjacent-pair RoPE on trailing [nope_dim..head_dim).
+    const p2 = try b.bin(.shl, try b.varRef(tid_d.var_id), try b.constU32(1));
+    const frac = try b.bin(.div, try b.cast(.f32, p2), try b.cast(.f32, try b.param(p_rope_dim)));
+    const ang_d = try b.declVar("angle", .f32, false, try b.bin(.mul, try b.cast(.f32, try b.param(p_pos)), try b.exp(try b.neg(try b.bin(.mul, try b.param(p_log_theta), frac)))));
+    const cs_d = try b.declVar("cs", .f32, false, try b.cos(try b.varRef(ang_d.var_id)));
+    const sn_d = try b.declVar("sn", .f32, false, try b.sin(try b.varRef(ang_d.var_id)));
+    const idx0_d = try b.declVar("idx0", .u32, false, try b.bin(.add, try b.varRef(nope_d.var_id), p2));
+    const idx1_d = try b.declVar("idx1", .u32, false, try b.bin(.add, try b.varRef(idx0_d.var_id), try b.constU32(1)));
+    const x0_d = try b.declVar("x0", .f32, false, try b.loadLds(s_norm, try b.varRef(idx0_d.var_id)));
+    const x1_d = try b.declVar("x1", .f32, false, try b.loadLds(s_norm, try b.varRef(idx1_d.var_id)));
+    const y0 = try b.fma(try b.varRef(x0_d.var_id), try b.varRef(cs_d.var_id), try b.neg(try b.bin(.mul, try b.varRef(x1_d.var_id), try b.varRef(sn_d.var_id))));
+    const y1 = try b.fma(try b.varRef(x1_d.var_id), try b.varRef(cs_d.var_id), try b.bin(.mul, try b.varRef(x0_d.var_id), try b.varRef(sn_d.var_id)));
+    const if_rot = try b.ifStmt(
+        try b.bin(.lt, try b.varRef(tid_d.var_id), try b.varRef(half_r_d.var_id)),
+        &.{
+            ang_d.stmt_id,
+            cs_d.stmt_id,
+            sn_d.stmt_id,
+            idx0_d.stmt_id,
+            idx1_d.stmt_id,
+            x0_d.stmt_id,
+            x1_d.stmt_id,
+            try b.storeGlobal(p_out, try b.bin(.add, try b.varRef(base_d.var_id), try b.varRef(idx0_d.var_id)), y0, .nontemporal),
+            try b.storeGlobal(p_out, try b.bin(.add, try b.varRef(base_d.var_id), try b.varRef(idx1_d.var_id)), y1, .nontemporal),
+        },
+        &.{},
+    );
+
+    const even_r = try b.bin(.eq, try b.bin(.bit_and, try b.param(p_rope_dim), try b.constU32(1)), try b.constU32(0));
+    const valid = try b.bin(
+        .logical_and,
+        try b.bin(.lt, try b.varRef(row_d.var_id), try b.param(p_num_rows)),
+        try b.bin(
+            .logical_and,
+            try b.bin(.gt, try b.param(p_head_dim), try b.constU32(0)),
+            try b.bin(
+                .logical_and,
+                try b.bin(.le, try b.param(p_head_dim), try b.constU32(block_threads)),
+                try b.bin(.logical_and, try b.bin(.le, try b.param(p_rope_dim), try b.param(p_head_dim)), even_r),
+            ),
+        ),
+    );
+    const guard = try b.ifStmt(
+        valid,
+        &.{ base_d.stmt_id, nope_d.stmt_id, half_r_d.stmt_id, xv_d.stmt_id, if_ldx, wsq_d.stmt_id, if_l0, bar0, psq_d.stmt_id, if_vw, hsq_d.stmt_id, inv_rms_d.stmt_id, nv_d.stmt_id, if_nv, st_sn, bar1, if_nope, if_rot },
+        &.{},
+    );
+
+    return try b.finish(&.{ row_d.stmt_id, tid_d.stmt_id, lane_d.stmt_id, wave_d.stmt_id, guard });
+}
+
+pub fn buildAllRemainingTier1Blocks(allocator: std.mem.Allocator) ![4]ast.Kernel {
+    var k0 = try buildLfm3GatedConvStepF16(allocator);
+    errdefer k0.deinit(allocator);
+    var k1 = try buildGlimmerSwaQkNormF16(allocator);
+    errdefer k1.deinit(allocator);
+    var k2 = try buildInkling2NormRopeF16(allocator);
+    errdefer k2.deinit(allocator);
+    var k3 = try buildHy41MlaScaleNormF16(allocator);
+    errdefer k3.deinit(allocator);
+    return .{ k0, k1, k2, k3 };
+}

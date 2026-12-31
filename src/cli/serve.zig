@@ -60,6 +60,7 @@ const pp_coord = @import("../sched/pp_coord.zig");
 const telemetry = @import("../gpu/telemetry.zig");
 const arch_spec = @import("../gpu/arch_spec.zig");
 const live_autotune = @import("../gpu/live_autotune.zig");
+const tp_policy = @import("../sched/tp_policy.zig");
 
 comptime {
     if (telemetry.MAX_GPUS != abi.HIX2_TP_MAX_WORLD) {
@@ -769,12 +770,14 @@ pub const CommonServeOpts = struct {
     gpu_mem_util: f64,
     max_seq_len_opt: ?usize,
     prefill_chunk_opt: ?usize = null,
+    prefill_chunk_explicit: bool = false,
     prefill_span_opt: ?usize = null,
     approx_prefill: bool = false,
     sdma_explicit: bool = false,
     max_active_seqs: usize,
     ram_budget_mb: usize = 0,
     moe_offload_pct: ?u8 = null,
+    moe_offload_pct_explicit: bool = false,
     kv_resident_tokens: u32 = 0,
     kv_host_tokens: usize = 0,
     host_embed_opt: ?bool = null,
@@ -2532,6 +2535,13 @@ fn fitq2StagedPoolMb(fp: anytype, initial_mb: usize, available: u64, floor: u64)
     return null;
 }
 
+fn defaultSymmetricPresetOffloadPct(kv_mode: kv_conv_pager.KvCacheMode) u8 {
+    return switch (kv_mode) {
+        .hi4_kv, .hi2_5b, .hi2_8b => 74,
+        else => 76,
+    };
+}
+
 /// Auto-select the preferred layer-batched prefill span sub-chunk count (4 -> 2)
 /// that fits cleanly alongside the FITQ2 expert pool, both staging banks, KV cache,
 /// and chunk scratch on homogeneous RDNA2/offloaded DeepSeek V4.1 serves.
@@ -2936,7 +2946,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     else
         2048;
     const explicit_chunk: ?u32 = if (c.prefill_chunk_opt) |pc| @intCast(pc) else null;
-    const dsv41_chunk: u32 = explicit_chunk orelse default_chunk;
+    var dsv41_chunk: u32 = explicit_chunk orelse default_chunk;
     const dsv41_kv_ring: u32 = if (c.topo.backend != .metal) c.kv_resident_tokens else 0;
     const req_kv_mode: kv_conv_pager.KvCacheMode = opts.kv_cache_mode_opt orelse .fp16;
     const dsv41_kv_rkv: bool = (dsv41_kv_ring == 0) and (c.topo.backend != .metal) and ds41_runner.isMlaRkvMode(req_kv_mode);
@@ -3022,12 +3032,37 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     if (c.approx_prefill) {
         try out.print("[hix2-serve] WARNING: --approx-prefill is LOSSY — skips upper layers on early prompt prefix; may alter outputs even at temperature=0; disables host prefix checkpoints.\n", .{});
     }
+    // Auto-select symmetric 1152/1152 TP2 MoE pairs on symmetric 4-GPU PCIe switches
+    // (preserving ASYM_PAIRS=1 on asymmetric hosts where inner ranks share uplink bandwidth).
+    var eff_moe_offload_pct: ?u8 = c.moe_offload_pct;
+    if (util_mod.env.fitq2_preset.active != .off and is_fitq2 and c.tp_world == 4 and
+        c.topo.backend == .kfd_aql and c.topo.num_gpus >= 4 and
+        std.c.getenv("HIX2_DS41_FITQ2_ASYM_PAIRS") == null)
+    {
+        var sw_ids: [4]u64 = @splat(0);
+        var rp_ids: [4]u64 = @splat(0);
+        for (0..4) |ri| {
+            const info = tp_policy.probeSysfsGpuInfo(c.allocator, c.io, c.topo.gpus[ri].drm_render_minor);
+            sw_ids[ri] = info.pcie_switch_id;
+            rp_ids[ri] = info.pcie_root_port_id;
+        }
+        if (tp_policy.samePcieSwitch(&sw_ids, &rp_ids)) {
+            util_mod.env.fitq2_preset.symmetric_pcie = true;
+            if (!c.prefill_chunk_explicit and dsv41_chunk == 4096) dsv41_chunk = 2048;
+            if (!c.moe_offload_pct_explicit) {
+                eff_moe_offload_pct = defaultSymmetricPresetOffloadPct(dsv41_kv_mode);
+                try out.print("[hix2-serve] symmetric 4-GPU PCIe switch detected: auto-selected ASYM_PAIRS=0 (1152/1152) moe_offload_pct={d} chunk={d}\n", .{ eff_moe_offload_pct.?, dsv41_chunk });
+            } else {
+                try out.print("[hix2-serve] symmetric 4-GPU PCIe switch detected: auto-selected ASYM_PAIRS=0 (1152/1152) chunk={d}\n", .{dsv41_chunk});
+            }
+        }
+    }
     var ecfg = ds41_engine.EngineConfig{
         .max_seq_len = max_seq,
         .max_chunk = dsv41_chunk,
         .max_active_seqs = std.math.clamp(c.max_active_seqs, 1, ds41_engine.max_batch_slots),
         .allow_no_engram = c.allow_no_engram,
-        .moe_offload_pct = c.moe_offload_pct,
+        .moe_offload_pct = eff_moe_offload_pct,
         .tokenizer_path = c.tokenizer_path,
         .speculator_mode = if (is_fitq2 and c.speculator_mode == .auto and !fitq2_has_bundled_dspark) .none else c.speculator_mode,
         .mtp_model_path = fitq2_dspark_path,
@@ -3111,7 +3146,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             @as(u64, 512 * 1024 * 1024),
             @as(u64, fp.layer_geoms.len) * min_slots_per_layer * max_pb,
         );
-        const explicit_moe_mb: ?usize = if (c.moe_offload_pct) |pct|
+        const explicit_moe_mb: ?usize = if (eff_moe_offload_pct) |pct|
             computeQwen4MoeOffloadBudget(&c.active_model_cfg, base_full_weights, base_off_weights, pct, min_pool)
         else
             null;

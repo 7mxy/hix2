@@ -5935,7 +5935,7 @@ test "V620 preset sets request defaults without changing user sampling" {
     try std.testing.expect(params.temperature == 0.75 and params.seed == 17);
     var one = SamplingParams{};
     preset.requestDefaults(.c1, &one);
-    try std.testing.expect(!one.hix2_fitq2_joint and one.hix2_fitq2_narrow_index);
+    try std.testing.expect(one.hix2_fitq2_joint and one.hix2_fitq2_narrow_index);
     var two = SamplingParams{};
     preset.requestDefaults(.c2, &two);
     try std.testing.expect(two.hix2_fitq2_joint and two.hix2_fitq2_align_group);
@@ -5959,7 +5959,7 @@ test "V620 preset normal requests, concurrency selection, opt-out and overrides"
     try std.testing.expect(group.sampling.hix2_fitq2_joint and group.sampling.hix2_fitq2_score_floor == 25);
     var single = try api(alloc, "POST", url, body, "mistral5", .mistral5);
     defer single.deinit();
-    try std.testing.expect(single.sampling.hix2_fitq2_narrow_index and !single.sampling.hix2_fitq2_joint);
+    try std.testing.expect(single.sampling.hix2_fitq2_narrow_index and single.sampling.hix2_fitq2_joint);
     var custom = try api(alloc, "POST", url, "{\"hix2_fitq2_joint\":false,\"temperature\":0.75,\"max_tokens\":13," ++ msg, "mistral5", .mistral5);
     defer custom.deinit();
     try std.testing.expect(!custom.sampling.hix2_fitq2_joint and custom.sampling.temperature == 0.75 and custom.sampling.max_tokens == 13);

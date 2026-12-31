@@ -145,6 +145,7 @@ pub const CliConfig = struct {
     gpu_mem_util: f64 = 0.94,
     ram_budget_mb: usize = 0,
     moe_offload_pct: ?u8 = null,
+    moe_offload_pct_explicit: bool = false,
     kv_resident_tokens: u32 = 0,
     kv_host_tokens: usize = 0,
     kv_o1_mode: kv_o1.KvO1Mode = .off,
@@ -258,6 +259,7 @@ pub const CliConfig = struct {
     ref_path: ?[]const u8 = null,
     prefill_len: usize = 16384,
     prefill_chunk_opt: ?usize = null,
+    prefill_chunk_explicit: bool = false,
     prefill_span_opt: ?usize = null,
     approx_prefill: bool = false,
     golden_dir: ?[]const u8 = null,
@@ -818,6 +820,7 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.max_seq_len_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 128, std.math.maxInt(usize));
     } else if (std.mem.eql(u8, sp.flag, "--prefill-chunk")) {
         c.prefill_chunk_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 32, 4096);
+        c.prefill_chunk_explicit = true;
     } else if (std.mem.eql(u8, sp.flag, "--prefill-span")) {
         c.prefill_span_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 0, 16);
     } else if (std.mem.eql(u8, sp.flag, "--approx-prefill")) {
@@ -866,6 +869,7 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.ram_budget_mb = std.fmt.parseInt(usize, raw_ram, 10) catch return error.InvalidArgs;
     } else if (std.mem.eql(u8, sp.flag, "--moe-offload-pct")) {
         c.moe_offload_pct = try parseIntRange(u8, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 0, 100);
+        c.moe_offload_pct_explicit = true;
     } else if (std.mem.eql(u8, sp.flag, "--spill-dir")) {
         c.spill_dir = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--moe-ssd-cache")) {

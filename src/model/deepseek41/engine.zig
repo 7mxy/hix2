@@ -3487,14 +3487,14 @@ pub const DeepSeek41Engine = struct {
                                 defer self.rn.fitq2_narrow_index = prior_narrow;
                                 self.rn.fitq2_narrow_index = self.cfg.fitq2_request_depth and active_dec == 1 and
                                     self.w.quant_mode == .fitq2 and self.rn.ranks.len == 4 and
-                                    sl.sampling.hix2_fitq2_narrow_index and !sl.sampling.hix2_fitq2_joint_shardq;
+                                    sl.sampling.hix2_fitq2_narrow_index;
                                 const prior_solo = self.rn.fitq2_solo_index;
                                 const prior_check = self.rn.fitq2_check_index;
                                 defer self.rn.fitq2_solo_index = prior_solo;
                                 defer self.rn.fitq2_check_index = prior_check;
                                 self.rn.fitq2_solo_index = self.cfg.fitq2_request_depth and active_dec == 1 and
                                     self.w.quant_mode == .fitq2 and self.rn.fitq2_group_index_supported and
-                                    sl.sampling.hix2_fitq2_joint_shardq and
+                                    sl.sampling.hix2_fitq2_joint_shardq and !sl.sampling.hix2_fitq2_narrow_index and
                                     util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_SOLO_INDEX") orelse "0");
                                 self.rn.fitq2_check_index = (self.rn.fitq2_solo_index or self.rn.fitq2_narrow_index) and
                                     sl.sampling.hix2_fitq2_check_index and sl.generated_count == 1;

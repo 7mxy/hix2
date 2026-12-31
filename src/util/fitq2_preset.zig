@@ -5,6 +5,8 @@ pub const name = "ds41-fitq2-v620-tp4";
 pub const Mode = enum { off, c1, c2, c4 };
 // Set once in main, before workers start. CLI parsing alone has no global side effects.
 pub var active: Mode = .off;
+// Set once in serveDeepSeek41 when all 4 GPUs share one upstream PCIe switch and root port.
+pub var symmetric_pcie: bool = false;
 
 pub fn parse(value: []const u8) ?Mode {
     if (std.mem.eql(u8, value, name)) return .c4;
@@ -59,7 +61,9 @@ const defaults = std.StaticStringMap([]const u8).initComptime(.{
 
 pub fn fallback(mode: Mode, key: [*:0]const u8) ?[]const u8 {
     if (mode == .off) return null;
-    return defaults.get(std.mem.span(key));
+    const k = std.mem.span(key);
+    if (symmetric_pcie and std.mem.eql(u8, k, "HIX2_DS41_FITQ2_ASYM_PAIRS")) return "0";
+    return defaults.get(k);
 }
 
 pub const Overrides = struct {
@@ -121,7 +125,25 @@ pub fn requestDefaults(mode: Mode, s: anytype) void {
     switch (mode) {
         .off => unreachable,
         .c1 => {
-            s.hix2_fitq2_joint_shardq = false;
+            // Enable joint 2..4-slot DSpark verification when >=2 decode slots are active,
+            // while keeping active_dec == 1 on the narrow_index path.
+            s.hix2_fitq2_draft_batch = true;
+            s.hix2_fitq2_joint_mla = true;
+            s.hix2_fitq2_row_select = false;
+            s.hix2_fitq2_shared_tail = true;
+            s.hix2_fitq2_head24 = true;
+            s.hix2_fitq2_score_floor = 25;
+            s.hix2_fitq2_group_index = true;
+            s.hix2_fitq2_joint24 = true;
+            s.hix2_fitq2_vary_depth = true;
+            s.hix2_fitq2_joint_shardq = true;
+            s.hix2_fitq2_joint16 = true;
+            s.hix2_fitq2_joint = true;
+            s.hix2_fitq2_mixed_budget = false;
+            s.hix2_fitq2_mixed_floor = false;
+            s.hix2_fitq2_yield_tail = false;
+            s.hix2_fitq2_preserve_hot = false;
+            s.hix2_fitq2_round_hint = true;
             s.hix2_fitq2_check_index = false;
             s.hix2_fitq2_byte_cache = false;
             s.hix2_fitq2_sixth = false;
@@ -154,4 +176,64 @@ pub fn requestDefaults(mode: Mode, s: anytype) void {
             s.hix2_fitq2_drain = mode == .c2;
         },
     }
+}
+
+test "fitq2_preset symmetric_pcie overrides ASYM_PAIRS and c1 enables joint verify with narrow_index" {
+    const prev = symmetric_pcie;
+    defer symmetric_pcie = prev;
+    symmetric_pcie = false;
+    try std.testing.expectEqualStrings("1", fallback(.c1, "HIX2_DS41_FITQ2_ASYM_PAIRS").?);
+    symmetric_pcie = true;
+    try std.testing.expectEqualStrings("0", fallback(.c1, "HIX2_DS41_FITQ2_ASYM_PAIRS").?);
+    try std.testing.expect(fallback(.off, "HIX2_DS41_FITQ2_ASYM_PAIRS") == null);
+    var opts: struct {
+        hix2_draft_depth: u32 = 0,
+        hix2_fitq2_adaptive_loan: bool = false,
+        hix2_fitq2_host_reduce: bool = false,
+        hix2_fitq2_stage_min_uses: u32 = 0,
+        hix2_fitq2_tile_verify: bool = false,
+        hix2_fitq2_compact_groups: bool = false,
+        hix2_fitq2_plain8: bool = false,
+        hix2_fitq2_gate_first: bool = false,
+        hix2_fitq2_reuse8: bool = true,
+        hix2_fitq2_grid24: bool = false,
+        hix2_fitq2_pair_issue: bool = false,
+        hix2_fitq2_wide_prefill: bool = false,
+        hix2_fitq2_align_tail: bool = false,
+        hix2_fitq2_tail_cone: bool = true,
+        hix2_fitq2_taper: bool = true,
+        hix2_fitq2_frequency: bool = true,
+        hix2_fitq2_copy_blocks: u32 = 0,
+        hix2_fitq2_draft_batch: bool = false,
+        hix2_fitq2_joint_mla: bool = false,
+        hix2_fitq2_row_select: bool = true,
+        hix2_fitq2_shared_tail: bool = false,
+        hix2_fitq2_head24: bool = false,
+        hix2_fitq2_score_floor: u32 = 0,
+        hix2_fitq2_group_index: bool = false,
+        hix2_fitq2_joint24: bool = false,
+        hix2_fitq2_vary_depth: bool = false,
+        hix2_fitq2_joint_shardq: bool = false,
+        hix2_fitq2_joint16: bool = false,
+        hix2_fitq2_joint: bool = false,
+        hix2_fitq2_mixed_budget: bool = true,
+        hix2_fitq2_mixed_floor: bool = true,
+        hix2_fitq2_yield_tail: bool = true,
+        hix2_fitq2_preserve_hot: bool = true,
+        hix2_fitq2_round_hint: bool = false,
+        hix2_fitq2_check_index: bool = true,
+        hix2_fitq2_byte_cache: bool = true,
+        hix2_fitq2_sixth: bool = true,
+        hix2_fitq2_resident_first: bool = true,
+        hix2_fitq2_narrow_index: bool = false,
+        hix2_fitq2_gate_norm: bool = true,
+        hix2_fitq2_limit_gate: bool = true,
+        hix2_fitq2_pf_fences: bool = true,
+        hix2_fitq2_rope_batch: bool = false,
+        hix2_fitq2_align_group: bool = false,
+        hix2_fitq2_drain: bool = false,
+    } = .{};
+    requestDefaults(.c1, &opts);
+    try std.testing.expect(opts.hix2_fitq2_joint and opts.hix2_fitq2_joint24 and opts.hix2_fitq2_narrow_index);
+    try std.testing.expect(!opts.hix2_fitq2_rope_batch and !opts.hix2_fitq2_drain);
 }

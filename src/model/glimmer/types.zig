@@ -476,6 +476,8 @@ pub fn loadKernelsFull(
     out.attn_split_masked_i8 = null;
     out.rkv_qk_prep = null;
     out.rkv_attn_split = .{ null, null, null, null, null };
+    out.rkv_attn_prefill = .{ null, null, null, null, null };
+    out.rkv_attn_prefill_split = .{ null, null, null, null, null };
 
     try kernel_bundle.loadRequiredInto(&out, device, gl_mod, .{
         .rmsnorm = "hix2_glimmer_rmsnorm_f16",
@@ -552,31 +554,33 @@ pub fn loadKernelsFull(
     out.dflash2 = if (load_dflash2) try DFlash2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{};
     out.solospec = if (load_solospec) try SoloSpecKernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{};
     out.glp = if (load_glp) try glp_runtime.GlpKernels.load(device, allocator, io, dev_idx, hsaco_dir) else null;
-    if (!is_metal) {
-        if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "glimmer_rkv_attn.hsaco") catch null) |rm| {
-            out.rkv_qk_prep = device.getKernel(rm, "hix2_glimmer_qk_prep_rkv") catch null;
-            out.rkv_attn_split = .{
-                device.getKernel(rm, "hix2_glimmer_attn_split_rkv_8b") catch null,
-                device.getKernel(rm, "hix2_glimmer_attn_split_rkv_6b") catch null,
-                device.getKernel(rm, "hix2_glimmer_attn_split_rkv_5b") catch null,
-                device.getKernel(rm, "hix2_glimmer_attn_split_rkv_4b") catch null,
-                device.getKernel(rm, "hix2_glimmer_attn_split_rkv_hi4") catch null,
-            };
-            out.rkv_attn_prefill = .{
-                device.getKernel(rm, "hix2_glimmer_attn_prefill_rkv_8b") catch null,
-                device.getKernel(rm, "hix2_glimmer_attn_prefill_rkv_6b") catch null,
-                device.getKernel(rm, "hix2_glimmer_attn_prefill_rkv_5b") catch null,
-                device.getKernel(rm, "hix2_glimmer_attn_prefill_rkv_4b") catch null,
-                device.getKernel(rm, "hix2_glimmer_attn_prefill_rkv_hi4") catch null,
-            };
-            out.rkv_attn_prefill_split = .{
-                device.getKernel(rm, "hix2_glimmer_attn_prefill_split_rkv_8b") catch null,
-                device.getKernel(rm, "hix2_glimmer_attn_prefill_split_rkv_6b") catch null,
-                device.getKernel(rm, "hix2_glimmer_attn_prefill_split_rkv_5b") catch null,
-                device.getKernel(rm, "hix2_glimmer_attn_prefill_split_rkv_4b") catch null,
-                device.getKernel(rm, "hix2_glimmer_attn_prefill_split_rkv_hi4") catch null,
-            };
-        }
+    const rkv_mod_opt: ?hal.ModuleHandle = if (is_metal)
+        gl_mod
+    else
+        (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "glimmer_rkv_attn.hsaco") catch null);
+    if (rkv_mod_opt) |rm| {
+        out.rkv_qk_prep = device.getKernel(rm, "hix2_glimmer_qk_prep_rkv") catch null;
+        out.rkv_attn_split = .{
+            device.getKernel(rm, "hix2_glimmer_attn_split_rkv_8b") catch null,
+            device.getKernel(rm, "hix2_glimmer_attn_split_rkv_6b") catch null,
+            device.getKernel(rm, "hix2_glimmer_attn_split_rkv_5b") catch null,
+            device.getKernel(rm, "hix2_glimmer_attn_split_rkv_4b") catch null,
+            device.getKernel(rm, "hix2_glimmer_attn_split_rkv_hi4") catch null,
+        };
+        out.rkv_attn_prefill = .{
+            device.getKernel(rm, "hix2_glimmer_attn_prefill_rkv_8b") catch null,
+            device.getKernel(rm, "hix2_glimmer_attn_prefill_rkv_6b") catch null,
+            device.getKernel(rm, "hix2_glimmer_attn_prefill_rkv_5b") catch null,
+            device.getKernel(rm, "hix2_glimmer_attn_prefill_rkv_4b") catch null,
+            device.getKernel(rm, "hix2_glimmer_attn_prefill_rkv_hi4") catch null,
+        };
+        out.rkv_attn_prefill_split = .{
+            device.getKernel(rm, "hix2_glimmer_attn_prefill_split_rkv_8b") catch null,
+            device.getKernel(rm, "hix2_glimmer_attn_prefill_split_rkv_6b") catch null,
+            device.getKernel(rm, "hix2_glimmer_attn_prefill_split_rkv_5b") catch null,
+            device.getKernel(rm, "hix2_glimmer_attn_prefill_split_rkv_4b") catch null,
+            device.getKernel(rm, "hix2_glimmer_attn_prefill_split_rkv_hi4") catch null,
+        };
     }
     return out;
 }

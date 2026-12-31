@@ -8888,7 +8888,7 @@ pub fn submitLayerQsa(
     early_q_quant_done: bool,
 ) !void {
     if (rk.k.is_metal) {
-        if (self.cfg.kv_mode != .fp16) return error.UnsupportedMetalQwen4KvMode;
+        if (self.cfg.kv_mode != .fp16 and !KvPagerMod.isHi2Kv(self.cfg.kv_mode)) return error.UnsupportedMetalQwen4KvMode;
         if (self.w.mc.head_dim != 256) return error.UnsupportedMetalQwen4HeadDim;
         if (self.w.mc.indexer_head_dim != 128) return error.UnsupportedMetalQwen4IndexerDim;
         if (self.spotlight != null) return error.SpotlightNotSupported;
@@ -9631,7 +9631,7 @@ pub fn submitLayerQsa(
                 if (bi < split_cnts.len) split_cnts[bi] = 0;
                 continue;
             }
-            if (!rk.k.is_metal and KvPagerMod.isHi2Kv(self.cfg.kv_mode) and attn_res_va == 0 and len_i > 8 and graph_cap == null and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
+            if (KvPagerMod.isHi2Kv(self.cfg.kv_mode) and attn_res_va == 0 and len_i > 8 and graph_cap == null and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
                 if (qsaRkvPrefillKernelPair(rk.k, self.cfg.kv_mode)) |rkv_pf_pair| {
                     const gqa_i: u32 = h_q / h_kv;
                     const tile_q_i: u32 = if (gqa_i <= 4) 8 else (32 / gqa_i);
@@ -13379,7 +13379,7 @@ fn checkMetalBatchGuards(
     if (self.tp_world != 1) return error.UnsupportedMetalQwen4Tp;
     _ = is_verify;
     if (is_async) return error.UnsupportedMetalQwen4Forward;
-    if (self.cfg.kv_mode != .fp16) return error.UnsupportedMetalQwen4KvMode;
+    if (self.cfg.kv_mode != .fp16 and !KvPagerMod.isHi2Kv(self.cfg.kv_mode)) return error.UnsupportedMetalQwen4KvMode;
     if (self.w.expert_pager != null) return error.UnsupportedMetalQwen4ExpertPager;
     if (self.cpu_tail != null) return error.UnsupportedMetalQwen4CpuTail;
     if (self.spotlight != null) return error.SpotlightNotSupported;
@@ -15326,6 +15326,8 @@ test "Metal Qwen4 forward fail-closed guards reject unsupported TP, async, verif
 
     s.cfg.kv_mode = .int8_per32;
     try std.testing.expectError(error.UnsupportedMetalQwen4KvMode, checkMetalBatchGuards(&s, &items, false, false));
+    s.cfg.kv_mode = .hi2_8b;
+    try checkMetalBatchGuards(&s, &items, false, false);
     s.cfg.kv_mode = .fp16;
 
     s.cpu_tail = 1;

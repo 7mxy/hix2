@@ -286,7 +286,7 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
     k.rkv_attn_split = .{ null, null, null, null, null };
     k.rkv_attn_prefill = .{ null, null, null, null, null };
     k.rkv_attn_prefill_split = .{ null, null, null, null, null };
-    if (loadOptionalModule(allocator, io, device, hsaco_dir, "lfm3_rkv_attn")) |rm| {
+    if (loadOptionalModule(allocator, io, device, hsaco_dir, "lfm3_rkv_attn") orelse (if (tgt == hal.METAL_GFX_TARGET) blk else null)) |rm| {
         k.rkv_qk_prep = device.getKernel(rm, "hix2_lfm3_qk_prep_rkv") catch null;
         k.rkv_attn_split = .{
             device.getKernel(rm, "hix2_lfm3_attn_split_rkv_8b") catch null,

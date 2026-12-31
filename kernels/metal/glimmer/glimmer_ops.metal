@@ -13,6 +13,7 @@
 #include "hix2_metal_epilogue.h"
 #include "hix2_metal_nax.h"
 #include "hix2_metal_reduce.h"
+#include "hix2_metal_rkv_gqa.h"
 #include "hix2_metal_tiles.h"
 
 #ifndef HIX2_KV_MODE_FP16
@@ -99,6 +100,25 @@ struct Hix2GlimmerAttnMaskedArgs {
     Hix2GlimmerAttnArgs base;
     uint64_t intra_mask_va;
     uint64_t rope_pos_va;
+};
+
+struct Hix2GlimmerQkPrepRkvArgs {
+    Hix2GlimmerQkPrepArgs base;
+    uint64_t side_slot_va;
+    uint64_t batch_side_va;
+    uint32_t side_sink_rows;
+    uint32_t side_win_cap;
+    uint64_t rope_pos_va;
+};
+
+struct Hix2GlimmerAttnRkvArgs {
+    Hix2GlimmerAttnArgs base;
+    uint64_t side_slot_va;
+    uint64_t batch_side_va;
+    uint32_t side_sink_rows;
+    uint32_t side_win_cap;
+    uint32_t gqa_per_kv;
+    uint32_t q_ctas_per_kv;
 };
 
 struct Hix2GlimmerSwigluArgs {
@@ -1572,3 +1592,451 @@ kernel void hix2_glimmer_pack_aux_f16(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 14. HI2-KV / HI4-KV Rotated KV-Cache QK-Prep, Split-KV Decode & Tiled Prefill
+//     Reuses hix2_metal_rkv_gqa.h (zero duplication across models).
+// ---------------------------------------------------------------------------
+
+constant constexpr float kGlimmerRkvAttnScaleL2 = 0.08838834764831845f * HIX2_LOG2E;
+constant constexpr uint32_t kGlimmerRkvTileK = 8u;
+constant constexpr uint32_t kGlimmerRkvQPerCta = 8u;
+
+kernel void hix2_glimmer_qk_prep_rkv(
+    constant Hix2GlimmerQkPrepRkvArgs& wa [[buffer(0)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    constant Hix2GlimmerQkPrepArgs& a = wa.base;
+    const uint32_t t = tg_id.x;
+    const uint32_t by = tg_id.y;
+    if (t >= a.m_tokens || by >= (a.num_q_heads + a.num_kv_heads) || a.head_dim != 128u) return;
+    if (!hix2_metal::rkv_gqa_valid_mode(a.kv_mode)) return;
+
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t idx0 = tid;
+    const uint32_t idx1 = tid + 64u;
+    const uint32_t pos = (a.batch_pos_va != 0ull)
+        ? reinterpret_cast<device const uint32_t*>(a.batch_pos_va)[t]
+        : (a.pos_start + t);
+    const uint32_t rope_pos = (wa.rope_pos_va != 0ull)
+        ? reinterpret_cast<device const uint32_t*>(wa.rope_pos_va)[t]
+        : pos;
+    threadgroup float s_red[2];
+
+    if (by < a.num_q_heads) {
+        const uint32_t h = by;
+        const uint64_t q_off = (uint64_t(t) * a.num_q_heads + h) * 128u;
+        device const uint16_t* q_in = reinterpret_cast<device const uint16_t*>(a.q_va) + q_off;
+        device uint16_t* q_out = reinterpret_cast<device uint16_t*>(a.q_out_va) + q_off;
+        device const float* q_nw = reinterpret_cast<device const float*>(a.q_norm_w_va);
+        const float x0 = hix2_h_bits2f(q_in[idx0]);
+        const float x1 = hix2_h_bits2f(q_in[idx1]);
+        const float inv_rms = rsqrt(hix2_metal::kir_metal_block_sum_f32<64>(x0 * x0 + x1 * x1, tid, s_red) / 128.0f + a.eps);
+        const float w0 = (q_nw != nullptr) ? q_nw[idx0] : 1.0f;
+        const float w1 = (q_nw != nullptr) ? q_nw[idx1] : 1.0f;
+        float r0 = (x0 * inv_rms) * w0 * a.q_scale;
+        float r1 = (x1 * inv_rms) * w1 * a.q_scale;
+        glimmer_apply_neox_rope_128(tid, rope_pos, a.rope_theta, r0, r1);
+        q_out[idx0] = hix2_f2h_bits(r0);
+        q_out[idx1] = hix2_f2h_bits(r1);
+        return;
+    }
+
+    const uint32_t kh = by - a.num_q_heads;
+    const uint64_t kv_off = (uint64_t(t) * a.num_kv_heads + kh) * 128u;
+    device const uint16_t* k_in = reinterpret_cast<device const uint16_t*>(a.k_va) + kv_off;
+    device const uint16_t* v_in = reinterpret_cast<device const uint16_t*>(a.v_va) + kv_off;
+    device const float* k_nw = reinterpret_cast<device const float*>(a.k_norm_w_va);
+    device const uint32_t* bt = (a.batch_bt_va != 0ull)
+        ? reinterpret_cast<device const uint32_t*>(reinterpret_cast<device const uint64_t*>(a.batch_bt_va)[t])
+        : reinterpret_cast<device const uint32_t*>(a.block_table_va);
+
+    const float x0 = hix2_h_bits2f(k_in[idx0]);
+    const float x1 = hix2_h_bits2f(k_in[idx1]);
+    const float inv_rms = rsqrt(hix2_metal::kir_metal_block_sum_f32<64>(x0 * x0 + x1 * x1, tid, s_red) / 128.0f + a.eps);
+    const float w0 = (k_nw != nullptr) ? k_nw[idx0] : 1.0f;
+    const float w1 = (k_nw != nullptr) ? k_nw[idx1] : 1.0f;
+    float r0 = (x0 * inv_rms) * w0;
+    float r1 = (x1 * inv_rms) * w1;
+    glimmer_apply_neox_rope_128(tid, rope_pos, a.rope_theta, r0, r1);
+    const float v0 = hix2_h_bits2f(v_in[idx0]);
+    const float v1 = hix2_h_bits2f(v_in[idx1]);
+
+    const uint64_t seq_side_va = (wa.batch_side_va != 0ull)
+        ? reinterpret_cast<device const uint64_t*>(wa.batch_side_va)[t]
+        : wa.side_slot_va;
+    const uint32_t end_pos = (a.batch_pos_va != 0ull) ? (pos + 1u) : (a.pos_start + a.m_tokens);
+    const uint32_t win_keep_lo = (wa.side_win_cap > 0u && end_pos > wa.side_win_cap) ? (end_pos - wa.side_win_cap) : 0u;
+    const bool keep_side = (seq_side_va != 0ull) &&
+        ((pos < wa.side_sink_rows) || (wa.side_win_cap > 0u && pos >= win_keep_lo));
+    if (keep_side) {
+        const uint32_t pslot = (pos < wa.side_sink_rows) ? pos : (wa.side_sink_rows + (pos % wa.side_win_cap));
+        const uint64_t n_slots = uint64_t(wa.side_sink_rows + wa.side_win_cap);
+        const uint64_t kh_va = seq_side_va + uint64_t(kh) * hix2_metal::rkv_gqa_side_kh_stride<128u>(wa.side_sink_rows, wa.side_win_cap);
+        device uint16_t* sk = reinterpret_cast<device uint16_t*>(kh_va + pslot * 128u * 2u);
+        device uint16_t* sv = reinterpret_cast<device uint16_t*>(kh_va + (n_slots + pslot) * 128u * 2u);
+        sk[idx0] = hix2_f2h_bits(r0);
+        sk[idx1] = hix2_f2h_bits(r1);
+        sv[idx0] = v_in[idx0];
+        sv[idx1] = v_in[idx1];
+        threadgroup_barrier(mem_flags::mem_device);
+        if (tid == 0u) {
+            reinterpret_cast<device uint32_t*>(kh_va + n_slots * 2u * 128u * 2u)[pslot] = pos + 1u;
+        }
+    }
+
+    const uint32_t k_mode = hix2_metal::rkv_gqa_k_mode(a.kv_mode);
+    const uint32_t v_mode = hix2_metal::rkv_gqa_v_mode(a.kv_mode);
+    const uint32_t rec_k = hix2_metal::rkv_record_bytes(k_mode, 128u);
+    const uint32_t rec_v = hix2_metal::rkv_record_bytes(v_mode, 128u);
+    const uint32_t ring = (a.kv_ring_slots != 0u) ? a.kv_ring_slots : a.window_size;
+    const uint32_t eff_pos = (a.window_size != 0u) ? (pos % ring) : pos;
+    const uint32_t blk = bt[eff_pos / a.block_size];
+    const uint32_t slot = eff_pos % a.block_size;
+    const uint64_t pool_recs = uint64_t(a.num_kv_heads) * a.block_size;
+    const uint64_t intra_rec = uint64_t(kh) * a.block_size + slot;
+    const uint64_t blk_bytes = pool_recs * uint64_t(rec_k + rec_v);
+    device uint8_t* k_base = reinterpret_cast<device uint8_t*>(a.kv_pool_va) + uint64_t(blk) * blk_bytes;
+    device uint8_t* v_base = k_base + pool_recs * rec_k;
+    device uint8_t* k_rec = k_base + intra_rec * rec_k;
+    device uint8_t* v_rec = v_base + intra_rec * rec_v;
+
+    hix2_metal::rkv_encode_group32(hix2_metal::rkv_fwht32_fwd(r0, lane, wave), lane, wave, 128u, k_mode, k_rec);
+    hix2_metal::rkv_encode_group32(hix2_metal::rkv_fwht32_fwd(r1, lane, wave + 2u), lane, wave + 2u, 128u, k_mode, k_rec);
+    hix2_metal::rkv_encode_group32(hix2_metal::rkv_fwht32_fwd(v0, lane, wave), lane, wave, 128u, v_mode, v_rec);
+    hix2_metal::rkv_encode_group32(hix2_metal::rkv_fwht32_fwd(v1, lane, wave + 2u), lane, wave + 2u, 128u, v_mode, v_rec);
+}
+
+template <uint32_t KBits, uint32_t VBits, bool UseHi4>
+static inline void glimmer_rkv_attn_split_impl(
+    constant Hix2GlimmerAttnRkvArgs& wa,
+    uint3 tg_id,
+    uint tid,
+    threadgroup hix2_metal::RkvGqaD128Lds<KBits, VBits, UseHi4, kGlimmerRkvQPerCta, kGlimmerRkvTileK>& lds) {
+    constant Hix2GlimmerAttnArgs& a = wa.base;
+    const uint32_t s_idx = tg_id.x;
+    const uint32_t by = tg_id.y;
+    const uint32_t t = tg_id.z;
+    if (t >= a.m_tokens || s_idx >= a.n_splits || a.head_dim != 128u) return;
+
+    const uint32_t q_ctas = wa.q_ctas_per_kv;
+    const uint32_t gqa = wa.gqa_per_kv;
+    const uint32_t kv_h = by / q_ctas;
+    const uint32_t q_cta = by - kv_h * q_ctas;
+    if (kv_h >= a.n_kv) return;
+
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 3;
+    const uint32_t tl = lane & 7u;
+    const uint32_t q_local = q_cta * kGlimmerRkvQPerCta + wave;
+    const uint32_t q_h = kv_h * gqa + q_local;
+    const bool active = (q_local < gqa) && (q_h < a.n_q);
+
+    const uint32_t pos = (a.batch_pos_va != 0ull)
+        ? reinterpret_cast<device const uint32_t*>(a.batch_pos_va)[t]
+        : (a.start_pos + t);
+    const uint32_t hi = pos + 1u;
+    const uint32_t lo = (a.window != 0u && pos >= a.window) ? (hi - a.window) : 0u;
+    const uint32_t span = hi - lo;
+    const uint32_t per = (span + a.n_splits - 1u) / a.n_splits;
+    const uint32_t p_lo = lo + s_idx * per;
+    const uint32_t p_hi = min(p_lo + per, hi);
+
+    if (p_lo >= p_hi) {
+        if (active) {
+            device float* ps = reinterpret_cast<device float*>(a.partial_va) +
+                ((uint64_t(t) * a.n_q + q_h) * a.n_splits + s_idx) * 130u;
+            if (lane == 0u) {
+                ps[0] = -INFINITY;
+                ps[1] = 0.0f;
+            }
+            ps[2u + lane * 4u + 0u] = 0.0f;
+            ps[2u + lane * 4u + 1u] = 0.0f;
+            ps[2u + lane * 4u + 2u] = 0.0f;
+            ps[2u + lane * 4u + 3u] = 0.0f;
+        }
+        return;
+    }
+
+    constexpr uint32_t kKBytes = hix2_metal::rkv_gqa_rec_bytes<KBits, 128u>();
+    constexpr uint32_t kVBytes = hix2_metal::rkv_gqa_rec_bytes<VBits, 128u>();
+    constexpr uint32_t kKRowU2 = kKBytes >> 3;
+    constexpr uint32_t kVRowU2 = kVBytes >> 3;
+
+    const uint64_t pool_recs = uint64_t(a.n_kv) * a.page_size;
+    const uint64_t blk_bytes = pool_recs * uint64_t(kKBytes + kVBytes);
+    const uint64_t kh_rec_off = uint64_t(kv_h) * a.page_size;
+    const uint32_t ring = (a.kv_ring_slots != 0u) ? a.kv_ring_slots : a.window;
+    device const uint8_t* kv_pool = reinterpret_cast<device const uint8_t*>(a.kv_pool_va);
+    device const uint32_t* bt = (a.batch_bt_va != 0ull)
+        ? reinterpret_cast<device const uint32_t*>(reinterpret_cast<device const uint64_t*>(a.batch_bt_va)[t])
+        : reinterpret_cast<device const uint32_t*>(a.block_table_va);
+
+    const uint64_t seq_side_va = (wa.batch_side_va != 0ull)
+        ? reinterpret_cast<device const uint64_t*>(wa.batch_side_va)[t]
+        : wa.side_slot_va;
+    const bool has_side = (seq_side_va != 0ull) && (wa.side_sink_rows > 0u || wa.side_win_cap > 0u);
+    const uint64_t n_slots = uint64_t(wa.side_sink_rows + wa.side_win_cap);
+    const uint64_t side_kh_va = has_side
+        ? (seq_side_va + uint64_t(kv_h) * hix2_metal::rkv_gqa_side_kh_stride<128u>(wa.side_sink_rows, wa.side_win_cap))
+        : 0ull;
+    device const uint16_t* side_k = has_side ? reinterpret_cast<device const uint16_t*>(side_kh_va) : nullptr;
+    device const uint16_t* side_v = has_side ? reinterpret_cast<device const uint16_t*>(side_kh_va + n_slots * 128u * 2u) : nullptr;
+    device const uint32_t* side_tags = has_side ? reinterpret_cast<device const uint32_t*>(side_kh_va + n_slots * 2u * 128u * 2u) : nullptr;
+
+    uint32_t sink_hi = p_lo;
+    uint32_t win_lo = p_hi;
+    if (has_side) {
+        sink_hi = max(p_lo, min(p_hi, wa.side_sink_rows));
+        const uint32_t w_raw = (wa.side_win_cap > 0u) ? ((hi > wa.side_win_cap) ? (hi - wa.side_win_cap) : 0u) : p_hi;
+        win_lo = max(sink_hi, min(p_hi, w_raw));
+    }
+    const uint32_t mid_lo = sink_hi;
+    const uint32_t mid_hi = has_side ? win_lo : p_hi;
+
+    float qf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (active) {
+        const uint64_t q_off = (uint64_t(t) * a.n_q + q_h) * 128u + lane * 4u;
+        const float4 qv = hix2_metal::rkv_unpack_u2_f4(
+            *reinterpret_cast<device const uint2*>(reinterpret_cast<device const uint16_t*>(a.q_va) + q_off));
+        qf[0] = qv.x; qf[1] = qv.y; qf[2] = qv.z; qf[3] = qv.w;
+    }
+
+    float m_l2 = -1.0e30f;
+    float l_sum = 0.0f;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float zp_acc = 0.0f;
+
+    if (active && has_side && (p_lo < sink_hi || win_lo < p_hi)) {
+        const uint32_t qp_u0 = hix2_metal::rkv_gqa_pack_h2(qf[0], qf[1]);
+        const uint32_t qp_u1 = hix2_metal::rkv_gqa_pack_h2(qf[2], qf[3]);
+        for (uint32_t ph = 0u; ph < 2u; ++ph) {
+            const uint32_t r0 = (ph == 0u) ? p_lo : win_lo;
+            const uint32_t r1 = (ph == 0u) ? sink_hi : p_hi;
+            for (uint32_t kp = r0; kp < r1; ++kp) {
+                uint32_t pslot = 0u;
+                const bool hit = hix2_metal::rkv_prot_slot(kp, side_tags, wa.side_sink_rows, wa.side_win_cap, pslot);
+                device const uint8_t* k_fb = nullptr;
+                device const uint8_t* v_fb = nullptr;
+                if (!hit) {
+                    const uint32_t eff_p = (a.window != 0u) ? (kp % ring) : kp;
+                    const uint32_t pb = bt[eff_p / a.page_size];
+                    const uint32_t ps = eff_p % a.page_size;
+                    device const uint8_t* k_base = kv_pool + uint64_t(pb) * blk_bytes;
+                    k_fb = k_base + (kh_rec_off + ps) * kKBytes;
+                    v_fb = k_base + pool_recs * kKBytes + (kh_rec_off + ps) * kVBytes;
+                }
+                float vf[4];
+                const float sc_l2 = hix2_metal::rkv_gqa_prot_or_fallback_b4<KBits, VBits, 128u>(
+                    hit, pslot, side_k, side_v, k_fb, v_fb, qp_u0, qp_u1, qf, g, tl, lane, kGlimmerRkvAttnScaleL2, vf);
+                const float w = hix2_metal::rkv_gqa_online_softmax_step(sc_l2, m_l2, l_sum, acc, zp_acc, false);
+                l_sum += w;
+                acc[0] = fma(w, vf[0], acc[0]); acc[1] = fma(w, vf[1], acc[1]);
+                acc[2] = fma(w, vf[2], acc[2]); acc[3] = fma(w, vf[3], acc[3]);
+            }
+        }
+    }
+
+    if (mid_lo < mid_hi) {
+        uint2 qp = uint2(0u, 0u);
+        uint32_t q_i8 = 0u;
+        float q_sc = 0.0f, q_bias = 0.0f;
+        if (active) {
+            if (l_sum > 0.0f) hix2_metal::rkv_fwht32_fwd_b4(acc[0], acc[1], acc[2], acc[3], g, lane);
+            hix2_metal::rkv_fwht32_fwd_b4(qf[0], qf[1], qf[2], qf[3], g, lane);
+            if constexpr (UseHi4) {
+                const float amax = hix2_metal::rkv_gqa_group8_absmax_f32(qf[0], qf[1], qf[2], qf[3]);
+                q_sc = amax * (1.0f / 127.0f) * kGlimmerRkvAttnScaleL2;
+                q_bias = 0.5f * ((qf[0] + qf[1]) + (qf[2] + qf[3])) * kGlimmerRkvAttnScaleL2;
+                const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                q_i8 = hix2_metal::rkv_gqa_pack_i8x4_from_f(qf[0], qf[1], qf[2], qf[3], inv);
+            } else {
+                qp = uint2(hix2_metal::rkv_gqa_pack_h2(qf[0], qf[1]), hix2_metal::rkv_gqa_pack_h2(qf[2], qf[3]));
+            }
+        }
+
+        auto load_tile = [&](uint32_t buf, uint32_t base) {
+            const uint32_t kp = base + wave;
+            if (kp >= mid_hi) return;
+            const uint32_t eff_p = (a.window != 0u) ? (kp % ring) : kp;
+            const uint32_t pb = bt[eff_p / a.page_size];
+            const uint32_t ps = eff_p % a.page_size;
+            device const uint8_t* k_base = kv_pool + uint64_t(pb) * blk_bytes;
+            device const uint2* k_src = reinterpret_cast<device const uint2*>(k_base + (kh_rec_off + ps) * kKBytes);
+            device const uint2* v_src = reinterpret_cast<device const uint2*>(k_base + pool_recs * kKBytes + (kh_rec_off + ps) * kVBytes);
+            if (lane < kKRowU2) {
+                reinterpret_cast<threadgroup uint2*>(&lds.s_k[buf][wave][0])[lane] = k_src[lane];
+            } else if (lane < kKRowU2 + kVRowU2) {
+                reinterpret_cast<threadgroup uint2*>(&lds.s_v[buf][wave][0])[lane - kKRowU2] = v_src[lane - kKRowU2];
+            }
+            if constexpr (kKRowU2 + kVRowU2 > 32u) {
+                const uint32_t vt = lane + 32u - kKRowU2;
+                if (vt < kVRowU2) {
+                    reinterpret_cast<threadgroup uint2*>(&lds.s_v[buf][wave][0])[vt] = v_src[vt];
+                }
+            }
+        };
+
+        load_tile(0u, mid_lo);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint32_t cur_buf = 0u;
+        for (uint32_t base = mid_lo; base < mid_hi; base += kGlimmerRkvTileK) {
+            const uint32_t nxt_buf = cur_buf ^ 1u;
+            const bool has_next = (base + kGlimmerRkvTileK < mid_hi);
+            if (active) {
+                const uint32_t tile_n = min(mid_hi - base, kGlimmerRkvTileK);
+                for (uint32_t kt = 0u; kt < tile_n; ++kt) {
+                    const float d_acc = hix2_metal::rkv_gqa_dot_k_rec_tg<KBits, 128u>(
+                        &lds.s_k[cur_buf][kt][0], g, tl, qp, q_i8, q_sc, q_bias, UseHi4);
+                    const float sc_l2 = UseHi4
+                        ? hix2_metal::rkv_wave_sum_asc_f32(d_acc)
+                        : (hix2_metal::rkv_wave_sum_asc_f32(d_acc) * kGlimmerRkvAttnScaleL2);
+                    const float w = hix2_metal::rkv_gqa_online_softmax_step(sc_l2, m_l2, l_sum, acc, zp_acc, UseHi4);
+                    l_sum += w;
+                    hix2_metal::rkv_gqa_acc_v_rec_tg<VBits, 128u>(
+                        &lds.s_v[cur_buf][kt][0], g, tl, w, UseHi4, acc, zp_acc);
+                }
+            }
+            if (has_next) {
+                load_tile(nxt_buf, base + kGlimmerRkvTileK);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            cur_buf = nxt_buf;
+        }
+
+        if (active) {
+            if constexpr (UseHi4) {
+                acc[0] += zp_acc; acc[1] += zp_acc; acc[2] += zp_acc; acc[3] += zp_acc;
+            }
+            hix2_metal::rkv_fwht32_inv_b4(acc[0], acc[1], acc[2], acc[3], g, lane);
+        }
+    }
+
+    if (!active) return;
+    device float* ps = reinterpret_cast<device float*>(a.partial_va) +
+        ((uint64_t(t) * a.n_q + q_h) * a.n_splits + s_idx) * 130u;
+    if (lane == 0u) {
+        ps[0] = (l_sum > 0.0f) ? (m_l2 * hix2_metal::kRkvGqaLn2) : -INFINITY;
+        ps[1] = l_sum;
+    }
+    ps[2u + lane * 4u + 0u] = acc[0];
+    ps[2u + lane * 4u + 1u] = acc[1];
+    ps[2u + lane * 4u + 2u] = acc[2];
+    ps[2u + lane * 4u + 3u] = acc[3];
+}
+
+#define DEFINE_GLIMMER_RKV_SPLIT(SUFFIX, KBITS, VBITS, USE_HI4)                               \
+kernel void hix2_glimmer_attn_split_rkv_##SUFFIX(                                             \
+    constant Hix2GlimmerAttnRkvArgs& a [[buffer(0)]],                                         \
+    uint3 tg_id [[threadgroup_position_in_grid]],                                             \
+    uint tid [[thread_index_in_threadgroup]]) {                                               \
+    threadgroup hix2_metal::RkvGqaD128Lds<KBITS, VBITS, USE_HI4, kGlimmerRkvQPerCta, kGlimmerRkvTileK> lds; \
+    glimmer_rkv_attn_split_impl<KBITS, VBITS, USE_HI4>(a, tg_id, tid, lds);                   \
+}
+
+DEFINE_GLIMMER_RKV_SPLIT(8b,  8u, 8u, false)
+DEFINE_GLIMMER_RKV_SPLIT(6b,  6u, 6u, false)
+DEFINE_GLIMMER_RKV_SPLIT(5b,  6u, 4u, false)
+DEFINE_GLIMMER_RKV_SPLIT(4b,  4u, 4u, false)
+DEFINE_GLIMMER_RKV_SPLIT(hi4, 4u, 4u, true)
+#undef DEFINE_GLIMMER_RKV_SPLIT
+
+template <uint32_t KBits, uint32_t VBits, bool IsSplit>
+static inline void glimmer_rkv_attn_prefill_impl(
+    constant Hix2GlimmerAttnRkvArgs& wa,
+    uint3 tg_id,
+    uint tid,
+    threadgroup hix2_metal::RkvGqaPfD128Lds<KBits, VBits, IsSplit>& lds) {
+    constant Hix2GlimmerAttnArgs& a = wa.base;
+    if (a.head_dim != 128u || a.n_kv == 0u || (a.n_q % a.n_kv) != 0u) return;
+    const uint32_t gqa = a.n_q / a.n_kv;
+    if (gqa == 0u || gqa > 16u) return;
+    const uint32_t chunk_br = hix2_metal::kRkvGqaPfRows / gqa;
+    const uint32_t t0 = tg_id.x * chunk_br;
+    const uint32_t kv_h = tg_id.y;
+    const uint32_t sp = IsSplit ? tg_id.z : 0u;
+    const uint32_t ns = IsSplit ? a.n_splits : 1u;
+    if (t0 >= a.m_tokens || kv_h >= a.n_kv || (IsSplit && sp >= ns)) return;
+
+    constexpr uint32_t kKBytes = hix2_metal::rkv_gqa_rec_bytes<KBits, 128u>();
+    constexpr uint32_t kVBytes = hix2_metal::rkv_gqa_rec_bytes<VBits, 128u>();
+    const uint64_t pool_recs = uint64_t(a.n_kv) * a.page_size;
+    const uint64_t blk_bytes = pool_recs * uint64_t(kKBytes + kVBytes);
+    const uint64_t v_blk_off = pool_recs * uint64_t(kKBytes);
+    const uint64_t kh_rec_off = uint64_t(kv_h) * a.page_size;
+    const uint32_t ring = (a.kv_ring_slots != 0u) ? a.kv_ring_slots : a.window;
+    device const uint8_t* kv_pool = reinterpret_cast<device const uint8_t*>(a.kv_pool_va);
+    device const uint32_t* bt = reinterpret_cast<device const uint32_t*>(a.block_table_va);
+    device const uint16_t* gate_base = reinterpret_cast<device const uint16_t*>(a.gate_va);
+    device uint16_t* out_base = reinterpret_cast<device uint16_t*>(a.out_va);
+    device float* partial_base = reinterpret_cast<device float*>(a.partial_va);
+
+    auto resolve_kv = [&](uint32_t kp, thread device const uint8_t*& k_rec, thread device const uint8_t*& v_rec) {
+        const uint32_t eff_p = (a.window != 0u) ? (kp % ring) : kp;
+        const uint32_t pb = bt[eff_p / a.page_size];
+        const uint32_t ps = eff_p % a.page_size;
+        device const uint8_t* blk = kv_pool + uint64_t(pb) * blk_bytes;
+        k_rec = blk + (kh_rec_off + ps) * kKBytes;
+        v_rec = blk + v_blk_off + (kh_rec_off + ps) * kVBytes;
+    };
+
+    auto store_out = [&](uint32_t tok, uint32_t h, uint32_t lane, float m_r, float l_r, thread const float (&of)[4]) {
+        if constexpr (!IsSplit) {
+            const float inv_l = (l_r > 0.0f) ? (1.0f / l_r) : 0.0f;
+            const uint64_t out_off = (uint64_t(tok) * a.n_q + h) * 128u + lane * 4u;
+            device uint2* op = reinterpret_cast<device uint2*>(out_base + out_off);
+            if (gate_base != nullptr) {
+                const float4 gf = hix2_metal::rkv_unpack_u2_f4(*reinterpret_cast<device const uint2*>(gate_base + out_off));
+                *op = uint2(
+                    hix2_metal::rkv_gqa_pack_h2(hix2_round_f16_f(of[0] * inv_l) * glimmer_sigmoid_f32(gf.x),
+                                                hix2_round_f16_f(of[1] * inv_l) * glimmer_sigmoid_f32(gf.y)),
+                    hix2_metal::rkv_gqa_pack_h2(hix2_round_f16_f(of[2] * inv_l) * glimmer_sigmoid_f32(gf.z),
+                                                hix2_round_f16_f(of[3] * inv_l) * glimmer_sigmoid_f32(gf.w)));
+            } else {
+                *op = uint2(hix2_metal::rkv_gqa_pack_h2(of[0] * inv_l, of[1] * inv_l),
+                            hix2_metal::rkv_gqa_pack_h2(of[2] * inv_l, of[3] * inv_l));
+            }
+        } else {
+            device float* ps = partial_base + ((uint64_t(tok) * a.n_q + h) * ns + sp) * 130u;
+            if (lane == 0u) {
+                ps[0] = (l_r > 0.0f) ? (m_r * hix2_metal::kRkvGqaLn2) : -INFINITY;
+                ps[1] = l_r;
+            }
+            ps[2u + lane * 4u + 0u] = of[0];
+            ps[2u + lane * 4u + 1u] = of[1];
+            ps[2u + lane * 4u + 2u] = of[2];
+            ps[2u + lane * 4u + 3u] = of[3];
+        }
+    };
+
+    hix2_metal::rkv_gqa_prefill_d128_impl<KBits, VBits, IsSplit>(
+        reinterpret_cast<device const uint16_t*>(a.q_va),
+        t0, a.m_tokens, a.n_q, kv_h, gqa, a.start_pos, a.window, sp, ns, kGlimmerRkvAttnScaleL2,
+        tid, lds, resolve_kv, store_out);
+}
+
+#define DEFINE_GLIMMER_RKV_PREFILL_PAIR(SUFFIX, KBITS, VBITS)                                 \
+kernel void hix2_glimmer_attn_prefill_rkv_##SUFFIX(                                           \
+    constant Hix2GlimmerAttnRkvArgs& a [[buffer(0)]],                                         \
+    uint3 tg_id [[threadgroup_position_in_grid]],                                             \
+    uint tid [[thread_index_in_threadgroup]]) {                                               \
+    threadgroup hix2_metal::RkvGqaPfD128Lds<KBITS, VBITS, false> lds;                         \
+    glimmer_rkv_attn_prefill_impl<KBITS, VBITS, false>(a, tg_id, tid, lds);                   \
+}                                                                                             \
+kernel void hix2_glimmer_attn_prefill_split_rkv_##SUFFIX(                                     \
+    constant Hix2GlimmerAttnRkvArgs& a [[buffer(0)]],                                         \
+    uint3 tg_id [[threadgroup_position_in_grid]],                                             \
+    uint tid [[thread_index_in_threadgroup]]) {                                               \
+    threadgroup hix2_metal::RkvGqaPfD128Lds<KBITS, VBITS, true> lds;                          \
+    glimmer_rkv_attn_prefill_impl<KBITS, VBITS, true>(a, tg_id, tid, lds);                    \
+}
+
+DEFINE_GLIMMER_RKV_PREFILL_PAIR(8b,  8u, 8u)
+DEFINE_GLIMMER_RKV_PREFILL_PAIR(6b,  6u, 6u)
+DEFINE_GLIMMER_RKV_PREFILL_PAIR(5b,  6u, 4u)
+DEFINE_GLIMMER_RKV_PREFILL_PAIR(4b,  4u, 4u)
+DEFINE_GLIMMER_RKV_PREFILL_PAIR(hi4, 4u, 4u)
+#undef DEFINE_GLIMMER_RKV_PREFILL_PAIR

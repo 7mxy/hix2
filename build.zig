@@ -3620,6 +3620,8 @@ fn buildMetalModule(
         "kernels/metal/common/hix2_metal_moe_sort.h",
         "kernels/metal/common/hix2_metal_nax.h",
         "kernels/metal/common/hix2_metal_reduce.h",
+        "kernels/metal/common/hix2_metal_rkv.h",
+        "kernels/metal/common/hix2_metal_rkv_gqa.h",
         "kernels/metal/common/hix2_metal_tiles.h",
         "kernels/metal/common/hix2_metal_u24_k0.h",
         "kernels/metal/quant/hix2_metal_hi2_v6.h",

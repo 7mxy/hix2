@@ -5,6 +5,11 @@ pub const suffix_recycle = @import("suffix_recycle.zig");
 pub const litetree = @import("litetree.zig");
 pub const solospec_core = @import("solospec_core.zig");
 pub const driver = @import("driver.zig");
+pub const adaptive_cost = @import("adaptive_cost.zig");
+
+test {
+    _ = adaptive_cost;
+}
 pub const SuffixSpecMode = suffix_recycle.SuffixSpecMode;
 pub const LiteTreeMode = litetree.LiteTreeMode;
 pub const SoloSpecBlockMode = litetree.SoloSpecBlockMode;
@@ -1308,6 +1313,27 @@ pub const AdaptiveSpecSchedule = struct {
     pub fn selectK(self: *const AdaptiveSpecSchedule, batch_size: u32) u32 {
         if (self.is_sparse_moe) return self.selectKSparseMoe(batch_size);
         return self.selectKDense(batch_size);
+    }
+
+    /// Cost-model-driven draft depth selection using `self.ema_accept` as both
+    /// position-0 and pooled conditional acceptance estimate (unbiased when updated
+    /// via `observeRenewal`). Reuses `adaptive_cost.selectBestKFromEstimates`.
+    pub fn selectKWithCostModel(
+        self: *const AdaptiveSpecSchedule,
+        cost: *const adaptive_cost.StepCostModel,
+        batch_size: u32,
+        min_draft: u32,
+    ) u32 {
+        if (batch_size == 0 or self.max_draft == 0) return 0;
+        const alpha = if (std.math.isFinite(self.ema_accept))
+            std.math.clamp(self.ema_accept, 0.0, 1.0)
+        else
+            0.0;
+        const est = [_]adaptive_cost.AcceptanceEstimate{.{ .first = alpha, .rest = alpha }};
+        const may_stop = (self.verify_steps >= 4);
+        return adaptive_cost.selectBestKFromEstimates(cost, batch_size, self.max_draft, &est, may_stop, .{
+            .min_tokens = min_draft,
+        });
     }
 
     /// Select draft count for a decode step; if below `min_ema` at small batch,

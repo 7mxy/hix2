@@ -248,6 +248,65 @@ pub const Hi2V7SliceLayout = struct {
     fixed_draft_scale_va: u64 = 0,
     fixed_draft_zp_va: u64 = 0,
     fixed_inv_col_scale_va: u64 = 0,
+
+    pub fn isDraftZpElided(self: Hi2V7SliceLayout) bool {
+        return self.fixed_draft_zp_va != 0 or self.draft_zp_len == 0;
+    }
+};
+
+/// Shared bitmask & copy-plan helper for symmetric MoE zero-point copy elision (`Wave B2`, `P1 #9`).
+/// When a quantized MoE bank is symmetric, immutable zero-point payloads are initialized once
+/// and verified at load time so per-miss transfers copy only the 4 mutable payloads (e.g.
+/// `gate_up_q`, `gate_up_sc`, `down_q`, `down_sc`) instead of all 6.
+pub const SymmetricMoEPayloadMask = packed struct(u8) {
+    gate_up_q: bool = true,
+    gate_up_sc: bool = true,
+    down_q: bool = true,
+    down_sc: bool = true,
+    gate_up_zp: bool = true,
+    down_zp: bool = true,
+    _pad: u2 = 0,
+
+    pub fn forSymmetric(is_symmetric: bool) SymmetricMoEPayloadMask {
+        return .{
+            .gate_up_zp = !is_symmetric,
+            .down_zp = !is_symmetric,
+        };
+    }
+
+    pub fn activeCount(self: SymmetricMoEPayloadMask) usize {
+        return @as(usize, @intFromBool(self.gate_up_q)) +
+            @as(usize, @intFromBool(self.gate_up_sc)) +
+            @as(usize, @intFromBool(self.down_q)) +
+            @as(usize, @intFromBool(self.down_sc)) +
+            @as(usize, @intFromBool(self.gate_up_zp)) +
+            @as(usize, @intFromBool(self.down_zp));
+    }
+
+    /// Filter a 6-element payload descriptor array (`[gu_q, gu_sc, d_q, d_sc, gu_zp, d_zp]`)
+    /// down to the active mutable slice (4 for symmetric banks, 6 for asymmetric banks).
+    pub fn filterDescs(
+        self: SymmetricMoEPayloadMask,
+        src: *const [6]abi.Hix2BlitDesc,
+        dst_out: *[6]abi.Hix2BlitDesc,
+    ) []const abi.Hix2BlitDesc {
+        const flags = [6]bool{
+            self.gate_up_q,
+            self.gate_up_sc,
+            self.down_q,
+            self.down_sc,
+            self.gate_up_zp,
+            self.down_zp,
+        };
+        var n: usize = 0;
+        for (flags, 0..) |keep, i| {
+            if (keep and src[i].nbytes > 0) {
+                dst_out[n] = src[i];
+                n += 1;
+            }
+        }
+        return dst_out[0..n];
+    }
 };
 
 pub const Hi2V7ExpertLayout = struct {
@@ -7946,4 +8005,29 @@ test "Wave F-INT planAndAllocWaveFRamPool degrades gracefully via numa_pool" {
     try std.testing.expectEqual(@as(i32, 0), alloc.hint.preferred_numa_node);
     try std.testing.expectEqual(@as(usize, 4096), alloc.slab.slice().len);
     try std.testing.expectEqual(@as(usize, 0), @intFromPtr(alloc.slab.ptr) % numa_pool.PAGE_4K_BYTES);
+}
+
+test "Wave B2 SymmetricMoEPayloadMask elides immutable zero-point payloads (6 -> 4)" {
+    var all: [6]abi.Hix2BlitDesc = undefined;
+    for (&all, 0..) |*d, i| {
+        d.* = .{ .dst_va = 0x1000 + i * 0x100, .src_va = 0x2000 + i * 0x100, .nbytes = 64 + i, .flags = 0 };
+    }
+    var out: [6]abi.Hix2BlitDesc = undefined;
+
+    const asym = SymmetricMoEPayloadMask.forSymmetric(false);
+    try std.testing.expectEqual(@as(usize, 6), asym.activeCount());
+    try std.testing.expectEqual(@as(usize, 6), asym.filterDescs(&all, &out).len);
+
+    const sym = SymmetricMoEPayloadMask.forSymmetric(true);
+    try std.testing.expectEqual(@as(usize, 4), sym.activeCount());
+    const kept = sym.filterDescs(&all, &out);
+    try std.testing.expectEqual(@as(usize, 4), kept.len);
+    for (0..4) |i| try std.testing.expectEqual(all[i].dst_va, kept[i].dst_va);
+
+    var sl: Hi2V7SliceLayout = std.mem.zeroes(Hi2V7SliceLayout);
+    try std.testing.expect(sl.isDraftZpElided());
+    sl.draft_zp_len = 256;
+    try std.testing.expect(!sl.isDraftZpElided());
+    sl.fixed_draft_zp_va = 0xABCD0000;
+    try std.testing.expect(sl.isDraftZpElided());
 }

@@ -25,6 +25,7 @@ const prof_mod = @import("../../sched/prof.zig");
 const cpu_moe = @import("../../cpu/moe_expert.zig");
 const cpu_tail = @import("../../cpu/cpu_tail.zig");
 const step_pipeline = @import("../../sched/step_pipeline.zig");
+const sparse_bypass = @import("../../sched/sparse_bypass.zig");
 const pp_plan = @import("../../sched/pp_plan.zig");
 const arch_spec = @import("../../gpu/arch_spec.zig");
 const moe_adaptive_skip = @import("../moe_adaptive_skip.zig");
@@ -4959,9 +4960,7 @@ pub fn resolveQsaSpotlightKvArgs(
 /// Exact context length ceiling where every query has `n_vis <= max_sel`, so
 /// dense causal QSA attention is bit-identical to top-k sparse block selection.
 pub fn qsaDenseExactLimit(eff_budget: u32, compress_ratio: u32) u32 {
-    const comp = @max(@as(u32, 1), compress_ratio);
-    const max_sel = @max(@as(u32, 1), eff_budget / comp);
-    return max_sel * comp + (comp - 1);
+    return sparse_bypass.qsaDenseExactLimit(eff_budget, compress_ratio);
 }
 
 /// Returns whether top-k block selection is required at `seq_len_total`.
@@ -4973,11 +4972,7 @@ pub fn qsaUseSparseForSeqLen(
     compress_ratio: u32,
     shared_topk_enabled: bool,
 ) bool {
-    const limit = if (shared_topk_enabled)
-        qsaDenseExactLimit(eff_budget, compress_ratio)
-    else
-        eff_budget;
-    return seq_len_total > limit;
+    return sparse_bypass.qsaUseSparseForSeqLen(seq_len_total, eff_budget, compress_ratio, shared_topk_enabled);
 }
 
 pub fn qsaUseSparseFromEnv(seq_len_total: u32, eff_budget: u32, compress_ratio: u32) bool {

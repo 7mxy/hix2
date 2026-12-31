@@ -19,6 +19,7 @@ const vocab_head = @import("../../loader/vocab_head.zig");
 const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const fitq2_twopass = @import("../fitq2_twopass.zig");
 const tp_group_mod = @import("../../sched/p2p_tp.zig");
+const sparse_bypass = @import("../../sched/sparse_bypass.zig");
 const pp_plan = @import("../../sched/pp_plan.zig");
 const p2p_pp = @import("../../hal/p2p_pp.zig");
 const dense_gemm = @import("../dense_gemm.zig");
@@ -330,7 +331,7 @@ fn computeSeqAndBankKey(
         h.update(std.mem.asBytes(&sl.ranks[0].pos_gpu_va));
         const sm_u32: u32 = @intCast(ts.len);
         const eff_end = sl.pos + sm_u32;
-        const seq_sparse: u8 = if (eff_end > dsa_topk) 1 else 0;
+        const seq_sparse: u8 = if (sparse_bypass.dsaUseSparse(eff_end, dsa_topk)) 1 else 0;
         const seq_bucket: u32 = if (seq_sparse != 0) @min(max_seq_len, std.mem.alignForward(u32, eff_end, 4096)) else 0;
         h.update(std.mem.asBytes(&sm_u32));
         h.update(&[_]u8{seq_sparse});

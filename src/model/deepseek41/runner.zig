@@ -18,6 +18,7 @@ const kv_pager = @import("../../mem/kv_pager.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
 const prof_mod = @import("../../sched/prof.zig");
 const expert_profile_mod = @import("../../sched/expert_profile.zig");
+const sparse_bypass = @import("../../sched/sparse_bypass.zig");
 const tp_group_mod = @import("../../sched/p2p_tp.zig");
 const model_config = @import("../../loader/model_config.zig");
 const glp = @import("../../loader/glp.zig");
@@ -634,7 +635,14 @@ pub const KvState = struct {
 
     pub fn ringPerTokKeyBound(n_host_blocks: usize, causal_rows: u32, idx_topk: u32, has_sparse_sel: bool) usize {
         const cap_causal: usize = @min(@as(usize, causal_rows), n_host_blocks);
-        return if (has_sparse_sel) @min(@as(usize, idx_topk), cap_causal) else cap_causal;
+        return if (has_sparse_sel and sparse_bypass.mlaUseSparse(causal_rows, idx_topk))
+            @min(@as(usize, idx_topk), cap_causal)
+        else
+            cap_causal;
+    }
+
+    pub fn ds41CanBypassIndexer(causal_rows: u32, idx_topk: u32) bool {
+        return !sparse_bypass.mlaUseSparse(causal_rows, idx_topk);
     }
 
     pub fn ringSubBatchTokens(n_ring_slots: usize, per_tok_keys: usize, m_tokens: u32) error{KvRingTooSmall}!u32 {

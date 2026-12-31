@@ -1222,6 +1222,7 @@ pub const Ds41Kernels = struct {
     sparse_mla_mqa8_splitk_i8_ring: ?hal.KernelDesc = null,
     sparse_mla_rkv_8b: ?hal.KernelDesc = null,
     sparse_mla_rkv_8b_gen: ?hal.KernelDesc = null,
+    sparse_mla_rkv_8b_pf_sdot4: ?hal.KernelDesc = null,
     sparse_mla_rkv_6b: ?hal.KernelDesc = null,
     sparse_mla_rkv_5b: ?hal.KernelDesc = null,
     sparse_mla_rkv_4b: ?hal.KernelDesc = null,
@@ -1529,6 +1530,7 @@ pub const Ds41Kernels = struct {
                 .kv_quant_fp8_e5m2 = "hix2_ds41_kv_quant_fp8_e5m2",
                 .sparse_mla_rkv_8b = "hix2_ds41_sparse_mla_rkv_8b",
                 .sparse_mla_rkv_8b_gen = "hix2_ds41_sparse_mla_rkv_8b_gen",
+                .sparse_mla_rkv_8b_pf_sdot4 = "hix2_ds41_sparse_mla_rkv_8b_pf_sdot4",
                 .sparse_mla_rkv_6b = "hix2_ds41_sparse_mla_rkv_6b",
                 .sparse_mla_rkv_5b = "hix2_ds41_sparse_mla_rkv_5b",
                 .sparse_mla_rkv_4b = "hix2_ds41_sparse_mla_rkv_4b",
@@ -8302,7 +8304,10 @@ pub const Runner = struct {
                 if (need_mid_win_store) did_ring_win_store = true;
             } else if (rkv.main_kv_is_rkv) {
                 const rkv_mla_k = (switch (rkv.kv_mode) {
-                    .hi2_8b => if (head_dim == 512 and mc.qk_rope_head_dim == 64) rk.k.sparse_mla_rkv_8b else rk.k.sparse_mla_rkv_8b_gen,
+                    .hi2_8b => if (head_dim == 512 and mc.qk_rope_head_dim == 64)
+                        (if (slot_m > 8) (rk.k.sparse_mla_rkv_8b_pf_sdot4 orelse rk.k.sparse_mla_rkv_8b) else rk.k.sparse_mla_rkv_8b)
+                    else
+                        rk.k.sparse_mla_rkv_8b_gen,
                     .hi2_6b => rk.k.sparse_mla_rkv_6b,
                     .hi2_5b => rk.k.sparse_mla_rkv_5b,
                     .hi2_4b => rk.k.sparse_mla_rkv_4b,

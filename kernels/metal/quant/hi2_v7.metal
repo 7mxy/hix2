@@ -5395,43 +5395,44 @@ static inline void hix2_v7_gemv_dense_sk16_aos_exp_impl(
     hix2_v7_store_out_elem(args.out_va, uint64_t(m) * out_stride + r, val, out_f32);
 }
 
-kernel void hix2_v7_gemv_dense_sk16_aos_exp_fma(
-    constant Hix2Hi2V7MatmulArgs& args [[buffer(0)]],
-    uint3 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float s_sk[16][16];
-    threadgroup half s_lut[256];
-    device const Hix2Hi2V7Desc* desc = reinterpret_cast<device const Hix2Hi2V7Desc*>(args.desc_va);
-    const uint32_t cid_rt = static_cast<uint32_t>(desc->uniform_cid);
-    if (cid_rt == 5u) {
-        hix2_v7_gemv_dense_sk16_aos_exp_impl<5u>(args, tg, tid, s_sk, s_lut);
-    } else if (cid_rt == 6u) {
-        hix2_v7_gemv_dense_sk16_aos_exp_impl<6u>(args, tg, tid, s_sk, s_lut);
-    } else {
-        hix2_v7_gemv_dense_sk16_aos_exp_impl<17u>(args, tg, tid, s_sk, s_lut);
-    }
+#define HIX2_V7_DEF_AOS_EXP_CID(name, CID)                                                       \
+kernel void name(                                                                                \
+    constant Hix2Hi2V7MatmulArgs& args [[buffer(0)]],                                            \
+    uint3 tg [[threadgroup_position_in_grid]],                                                   \
+    uint tid [[thread_index_in_threadgroup]]) {                                                  \
+    threadgroup float s_sk[16][16];                                                              \
+    threadgroup half s_lut[(CID == 17u) ? 256u : 1u];                                            \
+    hix2_v7_gemv_dense_sk16_aos_exp_impl<CID>(args, tg, tid, s_sk, s_lut);                       \
 }
 
+HIX2_V7_DEF_AOS_EXP_CID(hix2_v7_gemv_dense_sk16_aos_exp_c5, 5u)
+HIX2_V7_DEF_AOS_EXP_CID(hix2_v7_gemv_dense_sk16_aos_exp_c6, 6u)
+HIX2_V7_DEF_AOS_EXP_CID(hix2_v7_gemv_dense_sk16_aos_exp_c17, 17u)
+#undef HIX2_V7_DEF_AOS_EXP_CID
+
 // ===========================================================================
-// Dense AoS blk_k=0 Split-K=16 multi-row-tile (RPT=4 + TG_X for CID=2/5,
-// RPT=2 for CID=6/17/18) with magic float4 decode (CID=2/5/6) or TG LUT.
-// M5U microbench: CID=2 1.33x, CID=5 1.75x (536 GB/s), CID=6 1.14x-1.16x,
-// CID=17 1.07x, CID=18 1.31x (all 120.0 dB exact).
-// Grid: (ceil(n_rt/RPT), m_tokens, 1), Block: (512, 1, 1)
+// Dense AoS blk_k=0 Split-K=16 per-CID multi-row-tile GEMV (zero tg_x,
+// minimal TG, branchless unrolled RPT loop for full MLP; requires rows%64==0).
+// 360 MiB cold-DRAM ABBA vs #832 uber-kernel (all diffs=0):
+//   CID=2  RPT=4: 83.1 -> 57.4 us (723.2 GB/s, 1.45x)
+//   CID=5  RPT=2: 98.0 -> 77.3 us (591.2 GB/s, 1.27x)
+//   CID=6  RPT=2: 29.6 -> 20.4 us (501.2 GB/s, 1.45x)
+//   CID=17 RPT=4: 29.8 -> 24.9 us (445.1 GB/s, 1.20x)
+//   CID=18 RPT=2: 32.2 -> 27.9 us (457.6 GB/s, 1.15x)
+// Grid: (n_rt/RPT, m_tokens, 1), Block: (512, 1, 1)
 // ===========================================================================
-template <uint32_t CID, uint32_t RPT, bool USE_TGX>
+template <uint32_t CID, uint32_t RPT>
 static inline void hix2_v7_gemv_dense_sk16_aos_magic_impl(
     constant Hix2Hi2V7MatmulArgs& args,
     uint3 tg,
     uint tid,
     threadgroup float (*s_sk)[RPT][16],
-    threadgroup uint32_t* tg_x,
     threadgroup half* s_lut) {
     const uint32_t rt0 = tg.x * RPT;
     const uint32_t m = tg.y;
     device const Hix2Hi2V7Desc* desc = reinterpret_cast<device const Hix2Hi2V7Desc*>(args.desc_va);
     const uint32_t n_rt = desc->r_total >> 4;
-    if (rt0 >= n_rt || m >= args.m_tokens) return;
+    if (rt0 + RPT > n_rt || m >= args.m_tokens) return;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint32_t k_cols = desc->k_cols;
@@ -5447,12 +5448,6 @@ static inline void hix2_v7_gemv_dense_sk16_aos_magic_impl(
     device const uint32_t* codes = reinterpret_cast<device const uint32_t*>(desc->codes_va);
     if constexpr (CID == 17u || CID == 18u) {
         hix2_v7_init_f32_lut(CID, tid, 512u, s_lut);
-    }
-    if constexpr (USE_TGX) {
-        const uint32_t x_words = k_cols >> 2;
-        for (uint32_t i = tid; i < x_words; i += 512u) tg_x[i] = x_u32[i];
-    }
-    if constexpr (USE_TGX || CID == 17u || CID == 18u) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const uint32_t k0 = khalf ? kHix2V6U24K0[2] : kHix2V6U24K0[0];
@@ -5491,15 +5486,11 @@ static inline void hix2_v7_gemv_dense_sk16_aos_magic_impl(
     for (uint32_t rr = 0u; rr < RPT; ++rr) acc[rr] = float4(0.0f);
     device const uint32_t* wbase = codes + (uint64_t(wave) * n_rt + rt0) * NW;
     for (uint32_t kt = wave; kt < n_kt; kt += 16u) {
-        const uint32_t x_off = (kt << 2) + (khalf << 1);
-        const uint2 xv = USE_TGX
-            ? uint2(tg_x[x_off], tg_x[x_off + 1u])
-            : *reinterpret_cast<device const uint2*>(x_u32 + x_off);
+        const uint2 xv = *reinterpret_cast<device const uint2*>(x_u32 + (kt << 2) + (khalf << 1));
         const float4 xf0 = float4(as_type<char4>(xv.x));
         const float4 xf1 = float4(as_type<char4>(xv.y));
         #pragma unroll
         for (uint32_t rr = 0u; rr < RPT; ++rr) {
-            if (rt0 + rr >= n_rt) continue;
             device const uint32_t* wp = wbase + rr * NW;
             if constexpr (CID == 2u) {
                 uint32_t x0 = 0u, x1 = 0u;
@@ -5543,7 +5534,7 @@ static inline void hix2_v7_gemv_dense_sk16_aos_magic_impl(
     for (uint32_t rr = 0u; rr < RPT; ++rr) {
         float a = (acc[rr].x + acc[rr].y) + (acc[rr].z + acc[rr].w);
         a += hix2_metal::kir_metal_shfl_xor_f32<1>(a);
-        if (khalf == 0u && (rt0 + rr) < n_rt) s_sk[wave][rr][row_in] = a;
+        if (khalf == 0u) s_sk[wave][rr][row_in] = a;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (wave != 0u || khalf != 0u) return;
@@ -5552,7 +5543,6 @@ static inline void hix2_v7_gemv_dense_sk16_aos_magic_impl(
     #pragma unroll
     for (uint32_t rr = 0u; rr < RPT; ++rr) {
         const uint32_t r = ((rt0 + rr) << 4) + row_in;
-        if (r >= desc->r_total) continue;
         float tot = 0.0f;
         #pragma unroll
         for (uint32_t s = 0u; s < 16u; ++s) tot += s_sk[s][rr][row_in];
@@ -5562,27 +5552,19 @@ static inline void hix2_v7_gemv_dense_sk16_aos_magic_impl(
     }
 }
 
-kernel void hix2_v7_gemv_dense_sk16_aos_magic(
-    constant Hix2Hi2V7MatmulArgs& args [[buffer(0)]],
-    uint3 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
-    device const Hix2Hi2V7Desc* desc = reinterpret_cast<device const Hix2Hi2V7Desc*>(args.desc_va);
-    const uint32_t cid_rt = static_cast<uint32_t>(desc->uniform_cid);
-    threadgroup float s_sk4[16][4][16];
-    threadgroup uint32_t tg_x[1664];
-    threadgroup half s_lut[256];
-    if (cid_rt == 2u) {
-        hix2_v7_gemv_dense_sk16_aos_magic_impl<2u, 4u, true>(args, tg, tid, s_sk4, tg_x, s_lut);
-    } else if (cid_rt == 5u) {
-        hix2_v7_gemv_dense_sk16_aos_magic_impl<5u, 4u, true>(args, tg, tid, s_sk4, tg_x, s_lut);
-    } else {
-        threadgroup float s_sk2[16][2][16];
-        if (cid_rt == 6u) {
-            hix2_v7_gemv_dense_sk16_aos_magic_impl<6u, 2u, false>(args, tg, tid, s_sk2, tg_x, s_lut);
-        } else if (cid_rt == 17u) {
-            hix2_v7_gemv_dense_sk16_aos_magic_impl<17u, 2u, false>(args, tg, tid, s_sk2, tg_x, s_lut);
-        } else {
-            hix2_v7_gemv_dense_sk16_aos_magic_impl<18u, 2u, false>(args, tg, tid, s_sk2, tg_x, s_lut);
-        }
-    }
+#define HIX2_V7_DEF_AOS_MAGIC_CID(name, CID, RPT)                                                \
+kernel void name(                                                                                \
+    constant Hix2Hi2V7MatmulArgs& args [[buffer(0)]],                                            \
+    uint3 tg [[threadgroup_position_in_grid]],                                                   \
+    uint tid [[thread_index_in_threadgroup]]) {                                                  \
+    threadgroup float s_sk[16][RPT][16];                                                         \
+    threadgroup half s_lut[(CID == 17u || CID == 18u) ? 256u : 1u];                              \
+    hix2_v7_gemv_dense_sk16_aos_magic_impl<CID, RPT>(args, tg, tid, s_sk, s_lut);                \
 }
+
+HIX2_V7_DEF_AOS_MAGIC_CID(hix2_v7_gemv_dense_sk16_aos_c2, 2u, 4u)
+HIX2_V7_DEF_AOS_MAGIC_CID(hix2_v7_gemv_dense_sk16_aos_c5, 5u, 2u)
+HIX2_V7_DEF_AOS_MAGIC_CID(hix2_v7_gemv_dense_sk16_aos_c6, 6u, 2u)
+HIX2_V7_DEF_AOS_MAGIC_CID(hix2_v7_gemv_dense_sk16_aos_c17, 17u, 4u)
+HIX2_V7_DEF_AOS_MAGIC_CID(hix2_v7_gemv_dense_sk16_aos_c18, 18u, 2u)
+#undef HIX2_V7_DEF_AOS_MAGIC_CID

@@ -246,6 +246,7 @@ fn makeCommonServeOpts(
         .allow_no_engram = cli.allow_no_engram,
         .mtp_model_spec = cli.mtp_model_spec,
         .dflash2_model_spec = cli.dflash2_model_spec,
+        .draft_model_spec = cli.draft_model_spec,
         .solospec_adapter_spec = cli.solospec_adapter_spec,
         .solospec_lossy_topk = cli.solospec_lossy_topk,
         .solospec_litetree = cli.solospec_litetree,
@@ -723,7 +724,7 @@ pub fn main(init: std.process.Init) !void {
         try out.print("Error: --spec-suffix {s} is not yet wired into model serve loops (use off)\n", .{@import("spec/spec.zig").suffixSpecModeName(cli.suffix_spec_mode)});
         return error.InvalidArgs;
     }
-    if (cli.run_test_server or cli.isServe()) {
+    if ((cli.run_test_server or cli.isServe()) and !(is_deepseek41_serve and cli.speculator_mode == .dspine2)) {
         try cli_serve.rejectUnsupportedDSpineServe(cli.speculator_mode, out);
     }
     cli.backend_kind = cli_args.resolveEffectiveBackendKind(cli.backend_kind, is_modernbert_serve, cli.run_smoke);
@@ -1832,6 +1833,8 @@ test {
     _ = @import("model/deepseek41/fitq2_projection.zig");
     _ = @import("model/deepseek41/runner.zig");
     _ = @import("model/deepseek41/engine.zig");
+    _ = @import("model/deepseek41/d7.zig");
+    _ = @import("model/deepseek41/dspine_loader.zig");
     _ = @import("model/deepseek41/test_indexer_fast.zig");
     _ = @import("model/deepseek41/test_w4a4_prefill.zig");
     _ = @import("model/hy41/config.zig");

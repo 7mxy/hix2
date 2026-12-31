@@ -167,6 +167,7 @@ pub const CliConfig = struct {
     allow_no_engram: bool = false,
     mtp_model_spec: ?[]const u8 = null,
     dflash2_model_spec: ?[]const u8 = null,
+    draft_model_spec: ?[]const u8 = null,
     solospec_adapter_spec: ?[]const u8 = null,
     solospec_lossy_topk: u32 = 0,
     solospec_litetree: spec.LiteTreeMode = .auto,
@@ -424,43 +425,43 @@ fn isKnownOption(s: []const u8) bool {
     const sp = splitFlagEq(s);
     if (std.mem.eql(u8, sp.flag, "--preset")) return true;
     const known = [_][]const u8{
-        "-h",                    "--help",                   "--model",
-        "--revision",            "--cache-dir",              "--hf-token",
-        "--offline",             "--tokenizer",              "--gpus",
-        "--tp",                  "--pp",                     "--pp-splits",
-        "--arch",                "--backend",                "--cpu-isa",
-        "--cpu-threads",         "--hsaco-dir",              "--sdma",
-        "--no-sdma",             "--decode-qos",             "--p2p",
-        "--p2p-cached",          "--wmma",                   "--no-wmma",
-        "--host",                "--port",                   "--served-model-name",
-        "--max-seq-len",         "--max-active-seqs",        "--kv-cache",
-        "--moe-act",             "--kv-resident",            "--kv-host-tokens",
-        "--kv-o1",               "--kv-o1-budget",           "--gpu-memory-utilization",
-        "--ram-budget-mb",       "--moe-offload-pct",        "--spill-dir",
-        "--moe-ssd-cache",       "--nvme-offload",           "--speculator",
-        "--spec-suffix",         "--mtp-steps",              "--no-vision",
-        "--lm-head-i8",          "--spotlight",              "--spotlight-head",
-        "--allow-no-engram",     "--mtp-model",              "--dflash2-model",
-        "--solospec-adapter",    "--solospec-lossy-topk",    "--solospec-litetree",
-        "--solospec-block",      "--prune-safetensors",      "--iters",
-        "--ref",                 "--prefill-len",            "--prefill-chunk",
-        "--prefill-span",        "--approx-prefill",         "--golden-dir",
-        "--vision-golden-dir",   "--video-golden-dir",       "--audio-golden-dir",
-        "--speech-golden-dir",   "--profile",                "--autotune",
-        "--tune-cache-dir",      "--base",                   "--quant",
-        "--text",                "--max-tokens",             "--out",
-        "--target-bpw",          "--activation",             "--gate-tier",
-        "--bootstrap",           "--min-tokens",             "--steer-file",
-        "--steer-alpha",         "--steer-layers",           "--steer-allow-hook-mismatch",
-        "--capture-resid-dir",   "--host-embed",             "--no-host-embed",
-        "--host-vision",         "--no-host-vision",         "--expert-profile",
-        "--expert-profile-save", "--no-expert-profile-save", "--corpus",
-        "--moe-topk",            "--moe-token-alpha",        "--moe-adaptive-skip",
-        "--url",                 "--spotlight-url",          "--write",
-        "--force",               "--prompt",                 "--duration",
-        "--steps",               "--guidance",               "--seed",
-        "--scheduler",           "--format",                 "--codec",
-        "--encode-backend",
+        "-h",                          "--help",                "--model",
+        "--revision",                  "--cache-dir",           "--hf-token",
+        "--offline",                   "--tokenizer",           "--gpus",
+        "--tp",                        "--pp",                  "--pp-splits",
+        "--arch",                      "--backend",             "--cpu-isa",
+        "--cpu-threads",               "--hsaco-dir",           "--sdma",
+        "--no-sdma",                   "--decode-qos",          "--p2p",
+        "--p2p-cached",                "--wmma",                "--no-wmma",
+        "--host",                      "--port",                "--served-model-name",
+        "--max-seq-len",               "--max-active-seqs",     "--kv-cache",
+        "--moe-act",                   "--kv-resident",         "--kv-host-tokens",
+        "--kv-o1",                     "--kv-o1-budget",        "--gpu-memory-utilization",
+        "--ram-budget-mb",             "--moe-offload-pct",     "--spill-dir",
+        "--moe-ssd-cache",             "--nvme-offload",        "--speculator",
+        "--spec-suffix",               "--mtp-steps",           "--no-vision",
+        "--lm-head-i8",                "--spotlight",           "--spotlight-head",
+        "--allow-no-engram",           "--mtp-model",           "--dflash2-model",
+        "--draft-model",               "--solospec-adapter",    "--solospec-lossy-topk",
+        "--solospec-litetree",         "--solospec-block",      "--prune-safetensors",
+        "--iters",                     "--ref",                 "--prefill-len",
+        "--prefill-chunk",             "--prefill-span",        "--approx-prefill",
+        "--golden-dir",                "--vision-golden-dir",   "--video-golden-dir",
+        "--audio-golden-dir",          "--speech-golden-dir",   "--profile",
+        "--autotune",                  "--tune-cache-dir",      "--base",
+        "--quant",                     "--text",                "--max-tokens",
+        "--out",                       "--target-bpw",          "--activation",
+        "--gate-tier",                 "--bootstrap",           "--min-tokens",
+        "--steer-file",                "--steer-alpha",         "--steer-layers",
+        "--steer-allow-hook-mismatch", "--capture-resid-dir",   "--host-embed",
+        "--no-host-embed",             "--host-vision",         "--no-host-vision",
+        "--expert-profile",            "--expert-profile-save", "--no-expert-profile-save",
+        "--corpus",                    "--moe-topk",            "--moe-token-alpha",
+        "--moe-adaptive-skip",         "--url",                 "--spotlight-url",
+        "--write",                     "--force",               "--prompt",
+        "--duration",                  "--steps",               "--guidance",
+        "--seed",                      "--scheduler",           "--format",
+        "--codec",                     "--encode-backend",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -939,6 +940,8 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.mtp_model_spec = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--dflash2-model")) {
         c.dflash2_model_spec = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--draft-model")) {
+        c.draft_model_spec = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--solospec-adapter")) {
         c.solospec_adapter_spec = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
     } else if (std.mem.eql(u8, sp.flag, "--solospec-lossy-topk")) {
@@ -1716,6 +1719,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --allow-no-engram                 Allow DeepSeek-V4.1 body-only execution when config sets engram_layer_ids
             \\  --mtp-model <dir|file>            Override/companion MTP weights (safetensors file or dir)
             \\  --dflash2-model <dir|file>        Companion DFlash2 draft model (safetensors file or dir)
+            \\  --draft-model <dir|file>          Companion draft model (e.g. DSpine2 HF safetensors dir)
             \\  --host-embed / --no-host-embed    Keep embeddings in host RAM vs VRAM (auto: VRAM if resident, RAM if offloaded on DeepSeek-V4.1)
             \\  --host-vision / --no-host-vision  Log resolved vision placement policy (DeepSeek-V4.1 only; vision loader wiring pending)
             \\  --solospec-adapter <dir>          NVIDIA SoloSpec LoRA adapter bundle dir (NVlabs/SoloSpec)

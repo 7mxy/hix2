@@ -796,6 +796,7 @@ pub const CommonServeOpts = struct {
     allow_no_engram: bool = false,
     mtp_model_spec: ?[]const u8 = null,
     dflash2_model_spec: ?[]const u8 = null,
+    draft_model_spec: ?[]const u8 = null,
     solospec_adapter_spec: ?[]const u8 = null,
     solospec_lossy_topk: u32 = 0,
     solospec_litetree: spec.LiteTreeMode = .auto,
@@ -2996,7 +2997,42 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             }
         }
     }
+    if (c.speculator_mode == .dspine2 and !is_fitq2) {
+        try out.print("Error: --speculator dspine2 requires deepseek41 FITQ2 TP=4 on KFD\n", .{});
+        return error.InvalidArgs;
+    }
+    const dspine2_model_spec: ?[]const u8 = if (is_fitq2 and c.speculator_mode == .dspine2)
+        (c.draft_model_spec orelse c.mtp_model_spec orelse c.dflash2_model_spec)
+    else
+        null;
     const fitq2_dspark_path = if (is_fitq2) switch (c.speculator_mode) {
+        .dspine2 => blk: {
+            if (c.topo.backend != .kfd_aql or c.tp_world != 4 or c.gpu_ids.len != 4) {
+                try out.print("Error: --speculator dspine2 requires deepseek41 FITQ2 TP=4 on KFD\n", .{});
+                return error.InvalidArgs;
+            }
+            if (c.approx_prefill) {
+                try out.print("Error: --speculator dspine2 uses 100% lossless full-depth prefill; remove --approx-prefill\n", .{});
+                return error.InvalidArgs;
+            }
+            // Milestone 1 exact-parity target is fp16; hi2-8b (lb12, exact FP16 k_pe) is the
+            // planned Milestone 2 compressed KV pairing once fp16 parity is verified.
+            if (dsv41_kv_ring != 0 or dsv41_kv_i8 or dsv41_kv_mode != .fp16) {
+                try out.print("Error: --speculator dspine2 Milestone 1 requires --kv-cache fp16 (hi2-8b pairing planned for Milestone 2)\n", .{});
+                return error.InvalidArgs;
+            }
+            const dir = dspine2_model_spec orelse {
+                try out.print("Error: --speculator dspine2 requires --draft-model <directory> (e.g. DeepSeek-V4.1-Flash-1214-DSpine2-b8)\n", .{});
+                return error.InvalidArgs;
+            };
+            const cfg_path = try std.fs.path.join(c.allocator, &.{ dir, "config.json" });
+            defer c.allocator.free(cfg_path);
+            std.Io.Dir.cwd().access(c.io, cfg_path, .{}) catch {
+                try out.print("Error: --speculator dspine2 draft directory missing config.json: {s}\n", .{dir});
+                return error.InvalidArgs;
+            };
+            break :blk null;
+        },
         .dspark => blk: {
             if (c.mtp_model_spec) |path| {
                 if (same_dspark_dir and fitq2_has_bundled_dspark) break :blk null;
@@ -3062,7 +3098,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         if (tp_policy.samePcieSwitch(&sw_ids, &rp_ids)) {
             util_mod.env.fitq2_preset.symmetric_pcie = true;
             if (!c.prefill_chunk_explicit and dsv41_chunk == 4096) dsv41_chunk = 2048;
-            if (!c.moe_offload_pct_explicit) {
+            if (!c.moe_offload_pct_explicit and c.speculator_mode != .dspine2) {
                 eff_moe_offload_pct = defaultSymmetricPresetOffloadPct(dsv41_kv_mode);
                 try out.print("[hix2-serve] symmetric 4-GPU PCIe switch detected: auto-selected ASYM_PAIRS=0 (1152/1152) moe_offload_pct={d} chunk={d}\n", .{ eff_moe_offload_pct.?, dsv41_chunk });
             } else {
@@ -3079,6 +3115,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         .tokenizer_path = c.tokenizer_path,
         .speculator_mode = if (is_fitq2 and c.speculator_mode == .auto and !fitq2_has_bundled_dspark) .none else c.speculator_mode,
         .mtp_model_path = fitq2_dspark_path,
+        .dspine2_model_spec = dspine2_model_spec,
         .mtp_steps = c.mtp_steps,
         .served_model_name = c.served_model_name,
         .host_embed = (c.host_embed_opt == @as(?bool, true)),
@@ -3123,7 +3160,10 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
 
         const qmode_hint = try ds41_weights.QuantMode.fromModelConfig(&c.active_model_cfg);
         const has_engram_hint = ((c.active_model_cfg.engram_layer_mask != 0 or c.active_model_cfg.engram_layer_ids_len > 0) and !ecfg.allow_no_engram);
-        const has_mtp_hint = (ecfg.speculator_mode != .none and c.active_model_cfg.mtp_num_hidden_layers > 0);
+        const has_mtp_hint = (ecfg.speculator_mode != .none and ecfg.speculator_mode != .dspine2 and c.active_model_cfg.mtp_num_hidden_layers > 0);
+        // Reserve worst-case rank-3 VRAM for DSpine2 arenas (tail_mem 1520 MiB + 32 experts 1990 MiB).
+        const dspine2_vram_bytes: u64 = if (ecfg.dspine2_model_spec != null) 3520 * 1024 * 1024 else 0;
+        const ds41_extra_rt_vram: u64 = ds41_steer_vram +| dspine2_vram_bytes;
         const ds41_spec = arch_spec.specForGfxTarget(c.device.gfxTarget(c.gpu_ids[0]));
         const mtp_fp: ds41_mtp.MtpWeights.MtpFootprint = if (has_mtp_hint)
             try ds41_mtp.MtpWeights.estimateDirectoryFootprintWithIoEx(c.allocator, c.io, fitq2_dspark_path orelse pfp, &c.active_model_cfg, dsv41_chunk, @intCast(c.tp_world))
@@ -3189,10 +3229,11 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 kv_i8_en: bool,
                 kv_mode_val: kv_conv_pager.KvCacheMode,
                 target_spec: arch_spec.ArchSpec,
+                has_dspine2: bool,
             ) struct { kv: u64, scratch: u64, floor: u64 } {
                 const rc = ds41_runner.RunnerConfig{
                     .fitq2_index_scratch = ds41_runner.fitq2IndexScratch(mc_ptr, tp_world, qm == .fitq2, !is_mtl and target_spec.id == .gfx1030, kv_res_toks, kv_i8_en),
-                    .min_verify_logits_cap = if (tp_world == 4 and qm == .fitq2 and util_mod.env.parseBoolTrue(util_mod.env.getSlice("HIX2_DS41_FITQ2_JOINT24") orelse "0")) 24 else 1,
+                    .min_verify_logits_cap = if (tp_world == 4 and qm == .fitq2 and util_mod.env.parseBoolTrue(util_mod.env.getSlice("HIX2_DS41_FITQ2_JOINT24") orelse "0")) 24 else if (has_dspine2) 8 else 1,
                     .max_seq_len = max_s,
                     .max_chunk = chk,
                     .prefill_span = span,
@@ -3219,7 +3260,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         if (explicit_moe_mb == null) {
             const init_he = (c.host_embed_opt == @as(?bool, true));
             const init_full = if (init_he) base_full_weights -| fp.embed_bytes else base_full_weights;
-            const probe_floor = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), ds41_steer_vram, qmode_hint, ecfg.max_seq_len, default_chunk, 0, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ecfg.kv_mode, ds41_spec);
+            const probe_floor = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), ds41_extra_rt_vram, qmode_hint, ecfg.max_seq_len, default_chunk, 0, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ecfg.kv_mode, ds41_spec, ecfg.dspine2_model_spec != null);
             budget = computeMinAvailVram(c.io, c.allocator, c.topo, @intCast(c.tp_world), gpu_util, @min(init_full +| probe_floor.floor, base_off_weights +| probe_floor.floor +| min_pool));
 
             const he_modes: []const bool = if (c.host_embed_opt != null or fp.embed_bytes == 0 or !host_embed_fits)
@@ -3232,7 +3273,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 &.{ default_chunk, @min(default_chunk, 1024), @min(default_chunk, 512), @min(default_chunk, 256) };
             var found_resident = false;
             for (cand_chunks) |cand_chk| {
-                const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), ds41_steer_vram, qmode_hint, ecfg.max_seq_len, cand_chk, 0, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ecfg.kv_mode, ds41_spec);
+                const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), ds41_extra_rt_vram, qmode_hint, ecfg.max_seq_len, cand_chk, 0, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ecfg.kv_mode, ds41_spec, ecfg.dspine2_model_spec != null);
                 for (he_modes) |cand_he| {
                     // Only allow auto host_embed when moving embed.weight saves VRAM cleanly (check chunk=2048/1024 before chunk=512 dev).
                     if (cand_chk == dsv41_chunk or cand_he or he_modes.len == 1) {
@@ -3297,8 +3338,8 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             const explicit_span_opt: ?usize = c.prefill_span_opt;
             const span_enabled_mode: bool = is_fitq2 and ecfg.fitq2_stage_prefill and (c.steer_file == null) and (c.capture_resid_dir == null);
             while (true) {
-                const fl_base = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), ds41_steer_vram, qmode_hint, ecfg.max_seq_len, ecfg.max_chunk, 0, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ecfg.kv_mode, ds41_spec);
-                const desired_kv_floor_base = fl_base.scratch +| mtp_fp.runtimeBytes() +| ds41_steer_vram +| (@as(u64, ecfg.max_active_seqs) * fl_base.kv);
+                const fl_base = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), ds41_extra_rt_vram, qmode_hint, ecfg.max_seq_len, ecfg.max_chunk, 0, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ecfg.kv_mode, ds41_spec, ecfg.dspine2_model_spec != null);
+                const desired_kv_floor_base = fl_base.scratch +| mtp_fp.runtimeBytes() +| ds41_extra_rt_vram +| (@as(u64, ecfg.max_active_seqs) * fl_base.kv);
                 wait_target = if (explicit_moe_mb) |mb|
                     (if (mb > 0) off_weights +| fl_base.floor +| (@as(u64, mb) * 1024 * 1024) else full_weights +| fl_base.floor)
                 else
@@ -3313,11 +3354,11 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                     try resolveFitq2AutoPrefillSpan(&c.active_model_cfg, &fp, ecfg.max_chunk, budget, off_weights, desired_kv_floor_base, min_pool);
                 ecfg.prefill_span = chosen_span;
 
-                const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), ds41_steer_vram, qmode_hint, ecfg.max_seq_len, ecfg.max_chunk, ecfg.prefill_span, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ecfg.kv_mode, ds41_spec);
+                const fl = ds41MemFloor(&c.active_model_cfg, @intCast(c.tp_world), false, has_engram_hint, has_mtp_active, mtp_fp.runtimeBytes(), ds41_extra_rt_vram, qmode_hint, ecfg.max_seq_len, ecfg.max_chunk, ecfg.prefill_span, ecfg.allow_no_engram, ecfg.kv_resident_tokens, ecfg.kv_i8, ecfg.kv_mode, ds41_spec, ecfg.dspine2_model_spec != null);
                 kv_per_slot = fl.kv;
                 scratch_b = fl.scratch;
                 const fixed_floor = fl.floor;
-                const desired_kv_floor = scratch_b +| mtp_fp.runtimeBytes() +| ds41_steer_vram +| (@as(u64, ecfg.max_active_seqs) * kv_per_slot);
+                const desired_kv_floor = scratch_b +| mtp_fp.runtimeBytes() +| ds41_extra_rt_vram +| (@as(u64, ecfg.max_active_seqs) * kv_per_slot);
                 offload_plan = if (explicit_moe_mb) |mb|
                     resolveExplicitMoeOffload(budget, full_weights, off_weights, fixed_floor, per_rank_ram_mb, mb)
                 else blk_auto: {
@@ -3368,7 +3409,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                     ecfg.fitq2_bank_budget_bytes = try fp.fitq2BankBytes(offload_plan.moe_offload_vram_mb);
                 }
                 fitq2_stage_bytes = try fp.fitq2StageBytes(offload_plan.moe_offload_vram_mb);
-                const min_required = off_weights +| scratch_b +| mtp_fp.runtimeBytes() +| ds41_steer_vram +| kv_per_slot +|
+                const min_required = off_weights +| scratch_b +| mtp_fp.runtimeBytes() +| ds41_extra_rt_vram +| kv_per_slot +|
                     (@as(u64, offload_plan.moe_offload_vram_mb) *| (1024 * 1024)) +| fitq2_stage_bytes;
                 if (min_required > budget) {
                     try out.print("Error: FITQ2 prefill staging needs {d} MiB per rank including both VRAM banks and one slot, with {d} MiB available\n", .{ min_required / (1024 * 1024), budget / (1024 * 1024) });
@@ -3460,7 +3501,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             off_weights +| (@as(u64, ecfg.moe_offload_vram_mb) * 1024 * 1024)
         else
             full_weights) +| fitq2_stage_bytes;
-        const ring_vram_budget = budget -| (w_active +| scratch_b +| mtp_fp.runtimeBytes() +| ds41_steer_vram);
+        const ring_vram_budget = budget -| (w_active +| scratch_b +| mtp_fp.runtimeBytes() +| ds41_extra_rt_vram);
         const derived_slot_cap = ds41_engine.maxBatchSlotsFor(ds41_spec, &c.active_model_cfg, 2, ring_vram_budget);
         ecfg.max_active_seqs = @min(ecfg.max_active_seqs, derived_slot_cap);
         while (ecfg.max_active_seqs > 1 and

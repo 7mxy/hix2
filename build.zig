@@ -3138,6 +3138,56 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_mxfp8_wo_a_gemv", .max_vgprs = if (is_rdna3) "80" else "64", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
+    // DSpine2 b8 native Wave32 modules (gfx1011, gfx1030, gfx1100).
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dspine_body.hip", "dspine_body", isa_audit_step, &.{
+        .{ .name = "d7_linear", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_norm", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_init_norm", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_slots", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_swiglu", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_mhc_dot", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_mhc_mix", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_collapse", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_post", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_route", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_expert", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_combine", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_rope", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_att_score", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_att_prob", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_att_value", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_core_pack", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_core", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_soft_tokens", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_message", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_lift", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_expert_in", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_expert_out", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_att_reduce", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_target_norm", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_target_gate", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_target_sum", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_hybrid", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_union", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_global_kv", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dspine_head.hip", "dspine_head", isa_audit_step, &.{
+        .{ .name = "d7_pack", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_head", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_select", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dspine_tail.hip", "dspine_tail", isa_audit_step, &.{
+        .{ .name = "d7_hnorm", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_hoist", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_enorm", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_gate", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_lookup", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_down", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_rescale", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_score", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_pick", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+    });
+
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/exlr8_emit.hip", "exlr8_quant", isa_audit_step, &.{
         .{ .name = "hix2_exlr8_dequant", .max_vgprs = if (is_rdna3) "96" else "80", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
         .{ .name = "hix2_exlr8_gemv", .max_vgprs = if (is_rdna3) "112" else "96", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },

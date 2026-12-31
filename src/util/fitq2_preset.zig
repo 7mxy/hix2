@@ -84,21 +84,24 @@ pub const Overrides = struct {
             try out.print("The V620 TP4 preset requires KFD, --tp 4 and --pp 1.\n", .{});
             return error.InvalidArgs;
         }
-        if ((c.speculator_mode != .auto and c.speculator_mode != .dspark) or c.mtp_model_spec == null) {
-            try out.print("The V620 TP4 preset requires --mtp-model with a DSpark companion.\n", .{});
+        const is_dspine2 = c.speculator_mode == .dspine2 and c.draft_model_spec != null;
+        if (!is_dspine2 and ((c.speculator_mode != .auto and c.speculator_mode != .dspark) or c.mtp_model_spec == null)) {
+            try out.print("The V620 TP4 preset requires --mtp-model with a DSpark companion (or --speculator dspine2 --draft-model <dir>).\n", .{});
             return error.InvalidArgs;
         }
         c.tp_world_opt = 4;
         if (c.gpus_csv == null) c.gpus_csv = "0,1,2,3";
         if (c.max_seq_len_opt == null) c.max_seq_len_opt = 262144;
-        if (c.moe_offload_pct == null) c.moe_offload_pct = 79;
+        if (!is_dspine2 and c.moe_offload_pct == null) c.moe_offload_pct = 79;
         if (c.prefill_chunk_opt == null) c.prefill_chunk_opt = 4096;
         if (c.host_embed_opt == null) c.host_embed_opt = true;
         if (!self.sdma) c.sdma_enabled = true;
         if (!self.utilization) c.gpu_mem_util = 0.98;
-        if (!self.slots) c.max_active_seqs = 4;
-        c.speculator_mode = .dspark;
-        if (!c.mtp_steps_explicit) c.mtp_steps = .k5;
+        if (!self.slots) c.max_active_seqs = if (is_dspine2) 1 else 4;
+        if (!is_dspine2) {
+            c.speculator_mode = .dspark;
+            if (!c.mtp_steps_explicit) c.mtp_steps = .k5;
+        }
     }
 };
 

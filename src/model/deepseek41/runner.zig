@@ -2343,6 +2343,8 @@ pub const PROF_BUCKET_COUNT: usize = 14;
 pub const StepPath = enum(u8) { eager = 0, graph = 1, mega = 2 };
 
 pub const Runner = struct {
+    d7_native: ?*@import("dspine_native.zig").Native = null,
+    d7_prompt: usize = 0,
     allocator: std.mem.Allocator,
     io: std.Io,
     device: hal.DeviceHAL,
@@ -4623,6 +4625,36 @@ pub const Runner = struct {
         try self.device.submitBarrier(rk.q, &.{}, rk.sig_ptr);
         self.device.flushQueue(rk.q);
         try self.device.waitSignal(rk.q, rk.sig_ptr, 65_000_000_000);
+    }
+
+    fn d7Rows(self: *Runner, name: []const u8, layer: usize, pos: usize, rows: usize, stride: usize, buf: hal.GpuBuf, va: u64) !void {
+        const native = self.d7_native orelse return;
+        if (self.d7_prompt == 0) return;
+        const win_base = native.window_base;
+        if (pos + rows <= win_base) return;
+        const first = @max(pos, win_base);
+        const row_cnt = pos + rows - first;
+        const amount = row_cnt * stride;
+        const ptr = va + (first - pos) * stride;
+        if (first + row_cnt > win_base + @import("d7.zig").CAPTURED_SLOTS or ptr < buf.va or ptr - buf.va + amount > buf.size) return error.InvalidArgs;
+        return native.capture(self.ranks[0].q, name, layer, first, ptr, amount, stride);
+    }
+
+    pub fn d7Draft(self: *Runner, kv: *KvState, pos: usize, anchor: u32) ![7]u32 {
+        // Milestone 1 exact-parity path uses fp16 global KV. Milestone 2 (hi2-8b, exact FP16 k_pe)
+        // will plug a compressed-row dequant step into globals[] here.
+        if (kv.kv_mode != .fp16 or kv.kv_ring_active or self.ranks.len != 4) return error.InvalidD7;
+        var globals: [4]u64 = undefined;
+        for (self.ranks, 0..) |*rk, i| {
+            const lay = &rk.w.layers[20];
+            if (lay.compress_ratio != 1) return error.InvalidD7;
+            const buf = kv.ranks[i].arena.buf;
+            const ptr = kv.ranks[i].main_kv_vas[lay.kv_source_slot.?];
+            if (ptr < buf.va or ptr - buf.va + pos * 1024 > buf.size) return error.InvalidD7;
+            globals[i] = ptr;
+        }
+        try self.syncAll();
+        return self.d7_native.?.draft(pos, anchor, globals);
     }
 
     /// Lend the history rows of an idle context to the adaptive expert cache.
@@ -9672,6 +9704,8 @@ pub const Runner = struct {
                     const n_heads_loc = plan.n_heads_local;
                     const cur_gates_va = cur_gates_vas[ri];
                     const cur_prev_gates_va = cur_prev_gates_vas[ri];
+                    if (ri == 0 and self.d7_prompt != 0 and (li == 21 or li >= 37))
+                        try self.d7Rows("pre", li, start_pos, m_tokens, 81920, rk.scratch_arena.buf, rk.res_va);
                     if (capture_dspark_taps and self.rank_dspark_taps_va[ri] != 0) {
                         if (ds41_cfg.dsparkTargetSlotForLayer(mc, l_u32)) |tap_idx| {
                             const tap_rows: u32 = if (tail_step == null) m_tokens else 256;
@@ -10384,7 +10418,7 @@ pub const Runner = struct {
                             self.ranks[0].idx_sel_shard_va != 0;
                         const narrow = !bypass_idx and self.fitq2_narrow_index and !solo and !prefill_shard and !use_cand0 and
                             !self.is_metal and parity_graph == null and !self.fitq2_group_index and
-                            dropped == 0 and total_rows == m_tokens and m_tokens >= 2 and (m_tokens <= 7 or (self.fitq2_solo9 and m_tokens == 9)) and
+                            dropped == 0 and total_rows == m_tokens and m_tokens >= 2 and (m_tokens <= 7 or (self.d7_prompt != 0 and m_tokens == 8) or (self.fitq2_solo9 and m_tokens == 9)) and
                             idx_heads == 32 and idx_dim == 128 and idx_topk == 512 and
                             self.ranks[0].k.indexer_score_i8_narrow != null and self.ranks[0].use_i8_idx and
                             self.ranks[0].scores_cap_floats >= @as(usize, m_tokens) * max_c_rows0;
@@ -10541,6 +10575,10 @@ pub const Runner = struct {
                     const o_groups_loc = plan.o_groups_local;
                     const mtl = rk.k.metal;
 
+                    if (ri == 0 and self.d7_prompt != 0) {
+                        if (li >= 37) try self.d7Rows("kv", li, start_pos, m_tokens, head_dim * 2, rk.scratch_arena.buf, rk.kv_va);
+                        if (li == 32 or li == 36) try self.d7Rows("picks", li, start_pos, m_tokens, idx_topk * 4, rk.scratch_arena.buf, rk.selected_slots[lay.index_source_slot.?]);
+                    }
                     // 5. Sparse MLA + SWA window store + inverse RoPE + grouped wo_a -> wo_b
                     if (batch_slots_opt) |bs| {
                         if (parity_graph != null or !try self.tryJointMla(rk, ri, li, bs)) {
@@ -12439,6 +12477,11 @@ pub const Runner = struct {
             if (steer_post_active) {
                 try self.submitSteerSite(parity_graph, cur_seg, steer_ctx, .post_layer, li, m_tokens);
             }
+            if (self.d7_prompt != 0 and li == 39) {
+                const src = &self.ranks[0];
+                try self.d7Rows("post", li, start_pos, m_tokens, 81920, src.scratch_arena.buf, src.res_va);
+                try self.d7Rows("gates", li, start_pos, m_tokens, 96, src.scratch_arena.buf, cur_prev_gates_vas[0]);
+            }
             if (capture_resid) {
                 if (self.resid_capture) |*rc| {
                     const rk0_c = &self.ranks[0];
@@ -14259,7 +14302,7 @@ pub const Runner = struct {
         self.fitq2_reference_split = tokens.len >= 7 and tokens.len <= 9 and !prev_wide and
             self.ranks.len == 4 and !self.is_metal and rk0.w.quant_mode == .fitq2 and
             kv.kv_mode == .fp16 and !kv.kv_ring_active and self.device.gfxTarget(rk0.dev_idx) == hal.parseGfxTarget("gfx1030") and
-            (self.fitq2_solo9 or util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_reference_split) orelse "0"));
+            (self.fitq2_solo9 or self.d7_prompt != 0 or util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_reference_split) orelse "0"));
         self.cancelPrefetchEngram();
         const use_graph = (!self.prof_phases and self.expert_profile_sampler == null and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and rk0.dense_fitq2 == null and rk0.fitq2_decode_stage == null and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap);
         const can_async_engram_v = (use_graph and self.ranks.len == 1 and !self.rcfg.allow_no_engram and rk0.w.engram != null);

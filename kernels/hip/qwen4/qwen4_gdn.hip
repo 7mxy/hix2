@@ -2,6 +2,7 @@
 #include "hix2_common.h"
 #include "hix2_conv2d.h"
 #include "hix2_hi2_v5.h"
+#include "hix2_kir_gdn_chunk.h"
 #include "hix2_kir_mma.h"
 #include "hix2_kir_norm.h"
 #include "hix2_kir_sched.h"
@@ -1096,11 +1097,17 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
             uint32_t s_qh2[BT][64];
             uint32_t s_kh2[BT][64];
         } qk;
+        struct {
+            uint32_t s_qh2[BT][64];
+            uint32_t s_b_t[BT / 2u][32][4];
+        } bt;
         float s_f32[BT][132];
     };
     alignas(16) __shared__ PrepWorkSmem smem;
     alignas(16) __shared__ float s_m[BT][36];
     alignas(16) __shared__ float s_p[BT][36];
+    alignas(16) __shared__ uint32_t s_a_h2[BT == 32u ? 32u : 1u][BT == 32u ? 16u : 1u];
+    __shared__ float s_red8[BT == 32u ? 16u : 1u];
     __shared__ float s_g[BT];
     __shared__ float s_beta[BT];
     __shared__ float s_bexp[BT];
@@ -1334,82 +1341,15 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
     hix2_kir::kir_lds_barrier();
 
     if constexpr (BT == 32u) {
-        if (wave < 4u) {
-            const uint32_t row_off = wave * 8u;
-            if (lane < 8u) s_m[row_off + lane][row_off + lane] = 1.0f;
-            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-            for (uint32_t i = 1u; i < 8u; ++i) {
-                if (lane < i) {
-                    const uint32_t r = row_off + i;
-                    const uint32_t c = row_off + lane;
-                    float acc = -s_m[r][c];
-                    for (uint32_t m = lane + 1u; m < i; ++m) {
-                        acc -= s_m[r][row_off + m] * s_m[row_off + m][c];
-                    }
-                    s_m[r][c] = acc;
-                }
-                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-            }
-        } else {
-            const uint32_t d0 = lane * 4u;
-            for (uint32_t t = wave - 4u; t < c_len; t += 4u) {
+        hix2_kir::gdn_chunk_schur_inv_32(s_m, tid, wave, lane, [&](uint32_t w_off, uint32_t ln) __attribute__((always_inline)) {
+            const uint32_t d0 = ln * 4u;
+            for (uint32_t t = w_off; t < c_len; t += 4u) {
                 const float sc_end = s_gend[t];
                 const uint2 k_u2 = *reinterpret_cast<const uint2*>(&smem.qk.s_kh2[t][(d0 >> 1) ^ ((t & 7u) * 4u)]);
                 *reinterpret_cast<G_PTR(uint2)>(kend_q_base + static_cast<uint64_t>(t) * 128u + d0) = k_u2;
-                if (lane == 0u) kend_sc_base[t] = sc_end;
+                if (ln == 0u) kend_sc_base[t] = sc_end;
             }
-        }
-        hix2_kir::kir_lds_barrier();
-        if (tid < 128u) {
-            const uint32_t blk = tid >> 6;
-            const uint32_t r = (tid >> 3) & 7u;
-            const uint32_t c = tid & 7u;
-            const uint32_t row_src = (blk == 0u) ? 8u : 24u;
-            const uint32_t col_src = (blk == 0u) ? 0u : 16u;
-            float x = 0.0f;
-            #pragma unroll
-            for (uint32_t k = 0u; k < 8u; ++k) {
-                x += s_m[row_src + r][col_src + k] * s_m[col_src + k][col_src + c];
-            }
-            s_m[blk * 8u + r][16u + c] = x;
-        }
-        hix2_kir::kir_lds_barrier();
-        if (tid < 128u) {
-            const uint32_t blk = tid >> 6;
-            const uint32_t r = (tid >> 3) & 7u;
-            const uint32_t c = tid & 7u;
-            const uint32_t row_src = (blk == 0u) ? 8u : 24u;
-            const uint32_t col_src = (blk == 0u) ? 0u : 16u;
-            float t_val = 0.0f;
-            #pragma unroll
-            for (uint32_t k = 0u; k < 8u; ++k) {
-                t_val -= s_m[row_src + r][row_src + k] * s_m[blk * 8u + k][16u + c];
-            }
-            s_m[row_src + r][col_src + c] = t_val;
-        }
-        hix2_kir::kir_lds_barrier();
-        {
-            const uint32_t r = tid >> 4;
-            const uint32_t c = tid & 15u;
-            float x = 0.0f;
-            #pragma unroll
-            for (uint32_t k = 0u; k < 16u; ++k) {
-                x += s_m[16u + r][k] * s_m[k][c];
-            }
-            s_m[r][16u + c] = x;
-        }
-        hix2_kir::kir_lds_barrier();
-        {
-            const uint32_t r = tid >> 4;
-            const uint32_t c = tid & 15u;
-            float t_val = 0.0f;
-            #pragma unroll
-            for (uint32_t k = 0u; k < 16u; ++k) {
-                t_val -= s_m[16u + r][16u + k] * s_m[k][16u + c];
-            }
-            s_m[16u + r][c] = t_val;
-        }
-        hix2_kir::kir_lds_barrier();
+        });
     } else {
         if (wave == 0u) {
             if (tid == 0u) s_m[0][0] = 1.0f;
@@ -1442,6 +1382,218 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
     const uint32_t d4 = lane * 4u;
     const uint32_t d2 = lane * 2u;
     constexpr uint32_t kPairs = BT / 16u; // BT=32 -> 2 pairs (4 rows/wave), BT=16 -> 1 pair (2 rows/wave)
+
+    if constexpr (BT == 32u) {
+        const bool any_act = (c_len > 0u);
+        // Scaled FP16 v_dot2_f32_f16 path for all 4 32x32 @ 32x128 matmuls.
+        // Wave w owns adjacent row pairs:
+        //   ra = {2*w, 2*w+1}      -> s_b_t slot w
+        //   rb = {30-2*w, 31-2*w}  -> s_b_t slot 15-w
+        // Enables 128-bit ds_write_b128 packing into s_b_t and exact per-wave
+        // lower-triangular jp bounds (17 iterations/wave across all 8 waves).
+        const uint32_t ra[2] = { wave * 2u, wave * 2u + 1u };
+        const uint32_t rb[2] = { 30u - wave * 2u, 31u - wave * 2u };
+        const bool aa[2] = { ra[0] < c_len, ra[1] < c_len };
+        const bool ab[2] = { rb[0] < c_len, rb[1] < c_len };
+        const uint32_t jp_a_slot = wave;
+        const uint32_t jp_b_slot = 15u - wave;
+
+        f32x4 ka[2], kb[2];
+        #pragma unroll
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            if (aa[p]) {
+                const uint2 ku = *reinterpret_cast<const uint2*>(&smem.qk.s_kh2[ra[p]][d2 ^ ((ra[p] & 7u) * 4u)]);
+                float k0, k1, k2, k3;
+                hix2_unpack_h2_word(ku.x, k0, k1);
+                hix2_unpack_h2_word(ku.y, k2, k3);
+                const float be = s_bexp[ra[p]];
+                ka[p] = f32x4{ k0 * be, k1 * be, k2 * be, k3 * be };
+            } else {
+                ka[p] = f32x4{0.0f, 0.0f, 0.0f, 0.0f};
+            }
+            if (ab[p]) {
+                const uint2 ku = *reinterpret_cast<const uint2*>(&smem.qk.s_kh2[rb[p]][d2 ^ ((rb[p] & 7u) * 4u)]);
+                float k0, k1, k2, k3;
+                hix2_unpack_h2_word(ku.x, k0, k1);
+                hix2_unpack_h2_word(ku.y, k2, k3);
+                const float be = s_bexp[rb[p]];
+                kb[p] = f32x4{ k0 * be, k1 * be, k2 * be, k3 * be };
+            } else {
+                kb[p] = f32x4{0.0f, 0.0f, 0.0f, 0.0f};
+            }
+        }
+        // Single fused barrier for K_sc reduction, T amax reduction, and finishing s_kh2 reads.
+        hix2_kir::gdn_chunk_scale_reg_reduce(ka, kb, s_red8, wave, lane);
+        hix2_kir::gdn_chunk_pack_a32_reduce(s_m, s_red8 + 8u, tid, wave, lane);
+        hix2_kir::kir_lds_barrier();
+        const float k_sc = hix2_kir::gdn_chunk_scale_reg_finish(s_red8);
+        const float t_sc = hix2_kir::gdn_chunk_pack_a32_finish(s_m, s_a_h2, s_red8 + 8u, tid);
+        if (k_sc >= 0.0f && t_sc >= 0.0f) {
+        const float k_inv = (k_sc > 0.0f) ? (1.0f / k_sc) : 0.0f;
+        hix2_kir::gdn_chunk_store_bt_pair_h2(smem.bt.s_b_t, lane, jp_a_slot, aa[0], aa[1], ka[0], ka[1], k_inv);
+        hix2_kir::gdn_chunk_store_bt_pair_h2(smem.bt.s_b_t, lane, jp_b_slot, ab[0], ab[1], kb[0], kb[1], k_inv);
+        hix2_kir::kir_lds_barrier();
+
+        // 1. W = T @ K_scaled -> w_out_va (half2). Drop W from regs after store
+        // (L1-resident) so vgpr_count stays <= 64 (16w/simd on RDNA2/3).
+        {
+            f32x4 wa[2] = { f32x4{0.0f,0.0f,0.0f,0.0f}, f32x4{0.0f,0.0f,0.0f,0.0f} };
+            f32x4 wb[2] = { f32x4{0.0f,0.0f,0.0f,0.0f}, f32x4{0.0f,0.0f,0.0f,0.0f} };
+            if (any_act && t_sc > 0.0f && k_sc > 0.0f) {
+                hix2_kir::gdn_chunk_mm32x128_dot2_adj(
+                    s_a_h2, smem.bt.s_b_t, wave, lane, c_len, t_sc * k_sc, wa, wb);
+            }
+            #pragma unroll
+            for (uint32_t p = 0u; p < 2u; ++p) {
+                if (aa[p]) *reinterpret_cast<G_PTR(uint2)>(w_base + static_cast<uint64_t>(ra[p]) * 128u + d4) =
+                    make_uint2(hix2_pack_h2_bits(wa[p][0], wa[p][1]), hix2_pack_h2_bits(wa[p][2], wa[p][3]));
+                if (ab[p]) *reinterpret_cast<G_PTR(uint2)>(w_base + static_cast<uint64_t>(rb[p]) * 128u + d4) =
+                    make_uint2(hix2_pack_h2_bits(wb[p][0], wb[p][1]), hix2_pack_h2_bits(wb[p][2], wb[p][3]));
+            }
+        }
+
+        // Load V rows for this wave into ka/kb (V_scaled) and compute v_scale.
+        #pragma unroll
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            if (aa[p]) {
+                const uint2 vr = *reinterpret_cast<G_CPTR(uint2)>(
+                    qkv_base + static_cast<uint64_t>(ra[p]) * qkv_stride + v_off + hv * 128u + d4);
+                float v0, v1, v2, v3;
+                hix2_unpack_h2_word(vr.x, v0, v1);
+                hix2_unpack_h2_word(vr.y, v2, v3);
+                const float bt_v = s_beta[ra[p]];
+                ka[p] = f32x4{ bt_v * v0, bt_v * v1, bt_v * v2, bt_v * v3 };
+            } else {
+                ka[p] = f32x4{0.0f, 0.0f, 0.0f, 0.0f};
+            }
+            if (ab[p]) {
+                const uint2 vr = *reinterpret_cast<G_CPTR(uint2)>(
+                    qkv_base + static_cast<uint64_t>(rb[p]) * qkv_stride + v_off + hv * 128u + d4);
+                float v0, v1, v2, v3;
+                hix2_unpack_h2_word(vr.x, v0, v1);
+                hix2_unpack_h2_word(vr.y, v2, v3);
+                const float bt_v = s_beta[rb[p]];
+                kb[p] = f32x4{ bt_v * v0, bt_v * v1, bt_v * v2, bt_v * v3 };
+            } else {
+                kb[p] = f32x4{0.0f, 0.0f, 0.0f, 0.0f};
+            }
+        }
+        hix2_kir::gdn_chunk_scale_reg_reduce(ka, kb, s_red8, wave, lane);
+        hix2_kir::kir_lds_barrier();
+        const float v_sc = hix2_kir::gdn_chunk_scale_reg_finish(s_red8);
+        const float v_inv = (v_sc > 0.0f) ? (1.0f / v_sc) : 0.0f;
+        hix2_kir::gdn_chunk_store_bt_pair_h2(smem.bt.s_b_t, lane, jp_a_slot, aa[0], aa[1], ka[0], ka[1], v_inv);
+        hix2_kir::gdn_chunk_store_bt_pair_h2(smem.bt.s_b_t, lane, jp_b_slot, ab[0], ab[1], kb[0], kb[1], v_inv);
+        hix2_kir::kir_lds_barrier();
+
+        // 2. U_v = T @ V_scaled -> uv_out_va (f32x4). Reload from L1 for O_intra.
+        ka[0] = f32x4{0.0f,0.0f,0.0f,0.0f}; ka[1] = f32x4{0.0f,0.0f,0.0f,0.0f};
+        kb[0] = f32x4{0.0f,0.0f,0.0f,0.0f}; kb[1] = f32x4{0.0f,0.0f,0.0f,0.0f};
+        if (any_act && t_sc > 0.0f && v_sc > 0.0f) {
+            hix2_kir::gdn_chunk_mm32x128_dot2_adj(
+                s_a_h2, smem.bt.s_b_t, wave, lane, c_len, t_sc * v_sc, ka, kb);
+        }
+        #pragma unroll
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            if (aa[p]) *reinterpret_cast<G_PTR(f32x4)>(uv_base + static_cast<uint64_t>(ra[p]) * 128u + d4) = ka[p];
+            if (ab[p]) *reinterpret_cast<G_PTR(f32x4)>(uv_base + static_cast<uint64_t>(rb[p]) * 128u + d4) = kb[p];
+        }
+
+        // Reload W from w_base (L1 hit) and fuse W_sc + P amax reduction barrier.
+        {
+            uint2 w_pk[4] = { make_uint2(0u, 0u), make_uint2(0u, 0u), make_uint2(0u, 0u), make_uint2(0u, 0u) };
+            #pragma unroll
+            for (uint32_t p = 0u; p < 2u; ++p) {
+                if (aa[p]) w_pk[p] = *reinterpret_cast<G_CPTR(uint2)>(w_base + static_cast<uint64_t>(ra[p]) * 128u + d4);
+                if (ab[p]) w_pk[2u + p] = *reinterpret_cast<G_CPTR(uint2)>(w_base + static_cast<uint64_t>(rb[p]) * 128u + d4);
+            }
+            hix2_kir::gdn_chunk_scale_u2_reduce(w_pk, s_red8, wave, lane);
+        }
+        hix2_kir::gdn_chunk_pack_a32_reduce(s_p, s_red8 + 8u, tid, wave, lane);
+        hix2_kir::kir_lds_barrier();
+        const float w_sc = hix2_kir::gdn_chunk_scale_reg_finish(s_red8);
+        const float p_sc = hix2_kir::gdn_chunk_pack_a32_finish(s_p, s_a_h2, s_red8 + 8u, tid);
+        const float w_inv = (w_sc > 0.0f) ? (1.0f / w_sc) : 0.0f;
+        {
+            uint2 w0 = make_uint2(0u, 0u), w1 = make_uint2(0u, 0u);
+            if (aa[0]) w0 = *reinterpret_cast<G_CPTR(uint2)>(w_base + static_cast<uint64_t>(ra[0]) * 128u + d4);
+            if (aa[1]) w1 = *reinterpret_cast<G_CPTR(uint2)>(w_base + static_cast<uint64_t>(ra[1]) * 128u + d4);
+            hix2_kir::gdn_chunk_store_bt_pair_u2(smem.bt.s_b_t, lane, jp_a_slot, aa[0], aa[1], w0, w1, w_inv);
+            w0 = make_uint2(0u, 0u); w1 = make_uint2(0u, 0u);
+            if (ab[0]) w0 = *reinterpret_cast<G_CPTR(uint2)>(w_base + static_cast<uint64_t>(rb[0]) * 128u + d4);
+            if (ab[1]) w1 = *reinterpret_cast<G_CPTR(uint2)>(w_base + static_cast<uint64_t>(rb[1]) * 128u + d4);
+            hix2_kir::gdn_chunk_store_bt_pair_u2(smem.bt.s_b_t, lane, jp_b_slot, ab[0], ab[1], w0, w1, w_inv);
+        }
+        hix2_kir::kir_lds_barrier();
+
+        // 3. Q_eff = diag(exp(G)*inv_q) @ Q_raw - P @ W -> qeff_out_va (half2)
+        {
+            f32x4 pwa[2] = { f32x4{0.0f,0.0f,0.0f,0.0f}, f32x4{0.0f,0.0f,0.0f,0.0f} };
+            f32x4 pwb[2] = { f32x4{0.0f,0.0f,0.0f,0.0f}, f32x4{0.0f,0.0f,0.0f,0.0f} };
+            if (any_act && p_sc > 0.0f && w_sc > 0.0f) {
+                hix2_kir::gdn_chunk_mm32x128_dot2_adj(
+                    s_a_h2, smem.bt.s_b_t, wave, lane, c_len, p_sc * w_sc, pwa, pwb);
+            }
+            if (any_act) {
+                #pragma unroll
+                for (uint32_t p = 0u; p < 2u; ++p) {
+                    if (aa[p]) {
+                        const uint32_t ia = ra[p];
+                        const uint2 qu = *reinterpret_cast<const uint2*>(&smem.bt.s_qh2[ia][d2 ^ ((ia & 7u) * 4u)]);
+                        float q0, q1, q2, q3;
+                        hix2_unpack_h2_word(qu.x, q0, q1);
+                        hix2_unpack_h2_word(qu.y, q2, q3);
+                        const float sc_a = s_qsc[ia];
+                        *reinterpret_cast<G_PTR(uint2)>(qeff_base + static_cast<uint64_t>(ia) * 128u + d4) = make_uint2(
+                            hix2_pack_h2_bits(sc_a * q0 - pwa[p][0], sc_a * q1 - pwa[p][1]),
+                            hix2_pack_h2_bits(sc_a * q2 - pwa[p][2], sc_a * q3 - pwa[p][3]));
+                    }
+                    if (ab[p]) {
+                        const uint32_t ib = rb[p];
+                        const uint2 qu = *reinterpret_cast<const uint2*>(&smem.bt.s_qh2[ib][d2 ^ ((ib & 7u) * 4u)]);
+                        float q0, q1, q2, q3;
+                        hix2_unpack_h2_word(qu.x, q0, q1);
+                        hix2_unpack_h2_word(qu.y, q2, q3);
+                        const float sc_b = s_qsc[ib];
+                        *reinterpret_cast<G_PTR(uint2)>(qeff_base + static_cast<uint64_t>(ib) * 128u + d4) = make_uint2(
+                            hix2_pack_h2_bits(sc_b * q0 - pwb[p][0], sc_b * q1 - pwb[p][1]),
+                            hix2_pack_h2_bits(sc_b * q2 - pwb[p][2], sc_b * q3 - pwb[p][3]));
+                    }
+                }
+            }
+        }
+
+        // Reload U_v from uv_base (L1 hit) -> s_b_t (reusing P in s_a_h2!)
+        ka[0] = f32x4{0.0f,0.0f,0.0f,0.0f}; ka[1] = f32x4{0.0f,0.0f,0.0f,0.0f};
+        kb[0] = f32x4{0.0f,0.0f,0.0f,0.0f}; kb[1] = f32x4{0.0f,0.0f,0.0f,0.0f};
+        #pragma unroll
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            if (aa[p]) ka[p] = *reinterpret_cast<G_CPTR(f32x4)>(uv_base + static_cast<uint64_t>(ra[p]) * 128u + d4);
+            if (ab[p]) kb[p] = *reinterpret_cast<G_CPTR(f32x4)>(uv_base + static_cast<uint64_t>(rb[p]) * 128u + d4);
+        }
+        hix2_kir::gdn_chunk_scale_reg_reduce(ka, kb, s_red8, wave, lane);
+        hix2_kir::kir_lds_barrier();
+        const float u_sc = hix2_kir::gdn_chunk_scale_reg_finish(s_red8);
+        const float u_inv = (u_sc > 0.0f) ? (1.0f / u_sc) : 0.0f;
+        hix2_kir::gdn_chunk_store_bt_pair_h2(smem.bt.s_b_t, lane, jp_a_slot, aa[0], aa[1], ka[0], ka[1], u_inv);
+        hix2_kir::gdn_chunk_store_bt_pair_h2(smem.bt.s_b_t, lane, jp_b_slot, ab[0], ab[1], kb[0], kb[1], u_inv);
+        hix2_kir::kir_lds_barrier();
+
+        // 4. O_intra = P @ U_v -> ointra_out_va (f32x4)
+        ka[0] = f32x4{0.0f,0.0f,0.0f,0.0f}; ka[1] = f32x4{0.0f,0.0f,0.0f,0.0f};
+        kb[0] = f32x4{0.0f,0.0f,0.0f,0.0f}; kb[1] = f32x4{0.0f,0.0f,0.0f,0.0f};
+        if (any_act && p_sc > 0.0f && u_sc > 0.0f) {
+            hix2_kir::gdn_chunk_mm32x128_dot2_adj(
+                s_a_h2, smem.bt.s_b_t, wave, lane, c_len, p_sc * u_sc, ka, kb);
+        }
+        #pragma unroll
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            if (aa[p]) *reinterpret_cast<G_PTR(f32x4)>(ointra_base + static_cast<uint64_t>(ra[p]) * 128u + d4) = ka[p];
+            if (ab[p]) *reinterpret_cast<G_PTR(f32x4)>(ointra_base + static_cast<uint64_t>(rb[p]) * 128u + d4) = kb[p];
+        }
+        return;
+        }
+    }
 
     uint32_t row_a[kPairs];
     uint32_t row_b[kPairs];

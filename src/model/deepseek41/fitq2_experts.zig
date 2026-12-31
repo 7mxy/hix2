@@ -6,9 +6,12 @@ const abi = @import("abi");
 const model_config = @import("../../loader/model_config.zig");
 const fitq = @import("../../loader/fitq_loader_common.zig");
 const hal = @import("../../hal/hal.zig");
+const numa_pool = @import("../../hal/numa_pool.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const fitq2_projection = @import("fitq2_projection.zig");
 const pager_mod = @import("../../mem/expert_pager.zig");
+const cache_aware_router = @import("../../mem/cache_aware_router.zig");
+const moe_prefetch_policy = @import("../../mem/moe_prefetch_policy.zig");
 const weights = @import("weights.zig");
 
 pub const StaticPlacement = struct {
@@ -104,6 +107,18 @@ pub const CompactPlacement = struct {
         baseline: StaticPlacement,
         wanted: ?[]const u32,
     ) !?CompactPlacement {
+        return withinStaticBudgetAuto(allocator, plans, page_sizes, baseline, wanted, null, 2);
+    }
+
+    pub fn withinStaticBudgetAuto(
+        allocator: std.mem.Allocator,
+        plans: []const LayerPlan,
+        page_sizes: []const usize,
+        baseline: StaticPlacement,
+        wanted: ?[]const u32,
+        local_counts: ?[]const u64,
+        min_slots_per_layer: u32,
+    ) !?CompactPlacement {
         if (plans.len == 0 or plans.len != page_sizes.len) return error.InvalidFitq2ExpertPlacement;
         const count = plans[0].experts.len;
         if (baseline.vram_slots >= count) return null;
@@ -123,7 +138,14 @@ pub const CompactPlacement = struct {
             }
         }
 
+        // Strict precedence: explicit layer_slots override > auto knapsack > uniform compact.
         if (wanted) |counts| return try packCounts(allocator, count, sizes, page_sizes, baseline, counts);
+        if (local_counts) |lc| {
+            if (try planAutoLayerSlots(allocator, lc, count, sizes, page_sizes, baseline, min_slots_per_layer)) |auto_counts| {
+                defer allocator.free(auto_counts);
+                return try packCounts(allocator, count, sizes, page_sizes, baseline, auto_counts);
+            }
+        }
 
         // Keep one regular slot per layer and pack the leading experts together.
         // The fixed budget already covers that regular slot on every layer.
@@ -142,6 +164,154 @@ pub const CompactPlacement = struct {
             .prefix = prefix,
             .expert_sizes = packed_sizes,
         };
+    }
+
+    /// Deterministic greedy marginal-hit-per-byte knapsack solver computing optimal uneven
+    /// per-layer resident slot counts `keep[l]` in `[min_keep .. n_local - 1]` strictly within
+    /// `budget.vram_bytes` and `budget.ram_bytes`. Returns `null` to fall back to uniform when
+    /// counts are empty, mismatched, flat (zero variance), or cannot fit inside the budget.
+    pub fn planAutoLayerSlots(
+        allocator: std.mem.Allocator,
+        local_counts: []const u64,
+        n_local: usize,
+        sizes: []const usize,
+        strides: []const usize,
+        budget: StaticPlacement,
+        min_slots_per_layer: u32,
+    ) !?[]u32 {
+        const num_layers = strides.len;
+        if (num_layers == 0 or n_local <= 2 or budget.vram_slots >= n_local) return null;
+        const expected = std.math.mul(usize, num_layers, n_local) catch return null;
+        if (local_counts.len != expected or sizes.len != expected) return null;
+
+        // Fall back to uniform when all expert counts are identical (including all zeros).
+        const first_c = local_counts[0];
+        var has_variance = false;
+        for (local_counts[1..]) |c| {
+            if (c != first_c) {
+                has_variance = true;
+                break;
+            }
+        }
+        if (!has_variance) return null;
+
+        const min_keep_raw = @max(@as(usize, min_slots_per_layer), 2);
+        const min_keep = @min(@min(min_keep_raw, n_local - 1), @max(@as(usize, budget.vram_slots), 2));
+        const keep = try allocator.alloc(u32, num_layers);
+        errdefer allocator.free(keep);
+
+        var used: usize = 0;
+        var host: usize = 0;
+        for (strides, keep, 0..) |stride, *k, li| {
+            k.* = @intCast(min_keep);
+            used = std.math.add(usize, used, stride) catch {
+                allocator.free(keep);
+                return null;
+            };
+            const row = sizes[li * n_local ..][0 .. min_keep - 1];
+            for (row) |b| {
+                used = std.math.add(usize, used, b) catch {
+                    allocator.free(keep);
+                    return null;
+                };
+            }
+            const rem_host = std.math.mul(usize, n_local - min_keep, stride) catch {
+                allocator.free(keep);
+                return null;
+            };
+            host = std.math.add(usize, host, rem_host) catch {
+                allocator.free(keep);
+                return null;
+            };
+        }
+        if (used > budget.vram_bytes) {
+            allocator.free(keep);
+            return null;
+        }
+
+        // Each iteration adds slot index `keep[l] - 1` on the layer with the highest
+        // exact rational marginal gain `hits / byte_cost` (u128 cross-multiplication).
+        while (true) {
+            const avail = budget.vram_bytes - used;
+            var best_l: ?usize = null;
+            var best_gain: u64 = 0;
+            var best_cost: usize = 0;
+            for (0..num_layers) |li| {
+                const k: usize = keep[li];
+                if (k >= n_local - 1) continue;
+                const slot = k - 1;
+                const cost = sizes[li * n_local + slot];
+                if (cost > avail) continue;
+                const gain = local_counts[li * n_local + slot];
+                const better = if (best_l == null)
+                    true
+                else if (cost == 0 and best_cost > 0)
+                    true
+                else if (best_cost == 0 and cost > 0)
+                    false
+                else if (best_cost == 0 and cost == 0)
+                    (gain > best_gain)
+                else blk: {
+                    const lhs: u128 = @as(u128, gain) * @as(u128, best_cost);
+                    const rhs: u128 = @as(u128, best_gain) * @as(u128, cost);
+                    break :blk if (lhs != rhs) lhs > rhs else cost < best_cost;
+                };
+                if (better) {
+                    best_l = li;
+                    best_gain = gain;
+                    best_cost = cost;
+                }
+            }
+            const li = best_l orelse break;
+            keep[li] += 1;
+            used += best_cost;
+            host -= strides[li];
+        }
+
+        if (used > budget.vram_bytes or host > budget.ram_bytes) {
+            allocator.free(keep);
+            return null;
+        }
+        return keep;
+    }
+
+    test "planAutoLayerSlots maximizes weighted decode hit rate inside budget and falls back on flat counts" {
+        const allocator = std.testing.allocator;
+        // 2 layers x 6 local experts. Layer 0 is heavily skewed hot; layer 1 is cold.
+        const sizes = [_]usize{
+            256, 256, 256, 256, 256, 256,
+            256, 256, 256, 256, 256, 256,
+        };
+        const strides = [_]usize{ 256, 256 };
+        const counts = [_]u64{
+            1000, 900, 800, 700, 10, 1,
+            100,  5,   4,   3,   2,  1,
+        };
+        // Uniform baseline: 3 slots/layer => used = 2*(256 + 2*256) = 1536, host = 2*(3*256) = 1536.
+        const budget = StaticPlacement{ .vram_slots = 3, .vram_bytes = 1536, .ram_bytes = 1536 };
+        const auto = (try planAutoLayerSlots(allocator, &counts, 6, &sizes, &strides, budget, 2)).?;
+        defer allocator.free(auto);
+
+        // Layer 0 gets strictly more slots than layer 1, all within [2..5] and exact budget.
+        try std.testing.expect(auto[0] > auto[1]);
+        try std.testing.expect(auto[0] <= 5 and auto[1] >= 2);
+        const packed_auto = try packCounts(allocator, 6, &sizes, &strides, budget, auto);
+        defer packed_auto.deinit(allocator);
+        try std.testing.expect(packed_auto.placement.vram_bytes <= budget.vram_bytes);
+        try std.testing.expect(packed_auto.placement.ram_bytes <= budget.ram_bytes);
+
+        // Weighted hits strictly exceed uniform (3, 3).
+        var uni_hits: u64 = 0;
+        var auto_hits: u64 = 0;
+        for (0..2) |li| {
+            for (0..3) |s| uni_hits += counts[li * 6 + s];
+            for (0..auto[li]) |s| auto_hits += counts[li * 6 + s];
+        }
+        try std.testing.expect(auto_hits > uni_hits);
+
+        // Flat counts return null (uniform fallback).
+        const flat: [12]u64 = @splat(42);
+        try std.testing.expect((try planAutoLayerSlots(allocator, &flat, 6, &sizes, &strides, budget, 2)) == null);
     }
 };
 
@@ -367,6 +537,66 @@ pub const KvLoan = struct {
             std.debug.assert(cursor == out.used);
             return out;
         }
+
+        /// Allocate up to `max_pages` per layer greedily by marginal cold-expert
+        /// hit-per-byte (`cold_weights[layer][next_page] / strides[layer]`, exact u128
+        /// cross-multiplication). Falls back to uniform round-robin `init` when all
+        /// cold weights are zero. Strictly enforces `used <= bytes` and 256B alignment.
+        pub fn initWeighted(
+            strides: *const [40]u32,
+            bytes: u64,
+            cold_weights: *const [40][max_pages]u64,
+        ) Plan {
+            for (strides) |stride| if (stride == 0 or stride % 256 != 0) return .{};
+            var any_nonzero = false;
+            for (cold_weights) |row| {
+                for (row) |w| {
+                    if (w > 0) {
+                        any_nonzero = true;
+                        break;
+                    }
+                }
+                if (any_nonzero) break;
+            }
+            if (!any_nonzero) return init(strides, bytes);
+
+            var out: Plan = .{};
+            while (true) {
+                const avail = bytes - out.used;
+                var best_l: ?usize = null;
+                var best_gain: u64 = 0;
+                var best_stride: u32 = 0;
+                for (strides, 0..) |stride, li| {
+                    const p = out.pages[li];
+                    if (p >= max_pages or stride > avail) continue;
+                    const gain = cold_weights[li][p];
+                    const better = if (best_l == null)
+                        true
+                    else blk: {
+                        const lhs: u128 = @as(u128, gain) * @as(u128, best_stride);
+                        const rhs: u128 = @as(u128, best_gain) * @as(u128, stride);
+                        break :blk if (lhs != rhs) lhs > rhs else stride < best_stride;
+                    };
+                    if (better) {
+                        best_l = li;
+                        best_gain = gain;
+                        best_stride = stride;
+                    }
+                }
+                const li = best_l orelse break;
+                out.pages[li] += 1;
+                out.used += best_stride;
+                out.total += 1;
+            }
+
+            var cursor: u64 = 0;
+            for (strides, out.pages, &out.offsets) |stride, n, *offset| {
+                offset.* = cursor;
+                cursor += @as(u64, stride) * n;
+            }
+            std.debug.assert(cursor == out.used and out.used <= bytes);
+            return out;
+        }
     };
 
     /// Contexts lent for the current turn. The generation only grows, so an
@@ -410,6 +640,30 @@ test "KV loan per-rank plan bounds and offsets" {
     for ([_][]const u8{ "4", "0000000000000000000000000000000000000000", "5555555555555555555555555555555555555555", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "2222222222222222222222222222222222222222" }) |bad| {
         try std.testing.expect(KvLoan.Plan.custom(&strides, 20480, bad) == null);
     }
+
+    // Weighted allocation prioritizes hot cold-expert layers inside the exact budget.
+    var cold_w: [40][KvLoan.max_pages]u64 = @splat(@splat(1));
+    for (0..10) |li| cold_w[li] = .{ 1000, 900, 800, 700 };
+    const wp = KvLoan.Plan.initWeighted(&strides, 20480, &cold_w);
+    const up = KvLoan.Plan.init(&strides, 20480);
+    try std.testing.expectEqual(@as(u64, 20480), wp.used);
+    var w_hits: u64 = 0;
+    var u_hits: u64 = 0;
+    var cursor: u64 = 0;
+    for (wp.pages, up.pages, wp.offsets, strides, cold_w) |wn, un, off, stride, row| {
+        try std.testing.expect(wn <= KvLoan.max_pages and off % 256 == 0 and off == cursor);
+        cursor += @as(u64, wn) * stride;
+        for (0..wn) |k| w_hits += row[k];
+        for (0..un) |k| u_hits += row[k];
+    }
+    try std.testing.expect(cursor == wp.used and w_hits > u_hits);
+    try std.testing.expectEqual(@as(u8, KvLoan.max_pages), wp.pages[0]);
+
+    // All-zero weights fall back cleanly to uniform round-robin `init`.
+    const zero_w: [40][KvLoan.max_pages]u64 = @splat(@splat(0));
+    const zp = KvLoan.Plan.initWeighted(&strides, 20480, &zero_w);
+    try std.testing.expectEqualSlices(u8, &up.pages, &zp.pages);
+    try std.testing.expectEqual(up.used, zp.used);
 }
 
 test "deepseek41 FITQ2 KV loan pages stay inside one context and never overlap" {
@@ -2461,4 +2715,364 @@ test "deepseek41 FITQ2 packed widths isolate live slots and both prefill overwri
         }
         try t.expect(cursor <= 2 * n * max);
     }
+}
+
+/// Host-side hysteresis and churn guard for FITQ2's GPU `LoanCache`.
+/// Wraps `#525`'s `SelfTuningOffloadControllerType` (EWMA frequency,
+/// `min_residency_steps`, `ColdHitTable` hysteresis, and `promote_margin`) to
+/// dynamically raise `DecodeStageOverlap.Options.min_uses` when bursty `c=4`
+/// or topic shifts try to thrash warm slots. Zero overhead when `has_cold` is
+/// false (static-resident fast path).
+pub const LoanCacheGuard = struct {
+    pub const MAX_LAYERS: usize = 40;
+    pub const MAX_EXPERTS: usize = 256;
+    pub const MAX_DYNAMIC_SLOTS: usize = abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS;
+    pub const Controller = moe_prefetch_policy.SelfTuningOffloadControllerType(
+        MAX_LAYERS,
+        MAX_EXPERTS,
+        MAX_DYNAMIC_SLOTS,
+    );
+
+    pub const Config = struct {
+        num_layers: usize = MAX_LAYERS,
+        experts_per_rank: usize,
+        dynamic_slots_per_layer: usize = MAX_DYNAMIC_SLOTS,
+        expert_page_bytes: u64 = 1,
+        base_min_uses: u8 = 1,
+        churn_boost_max: u8 = 4,
+        min_residency_steps: u32 = 8,
+        promote_margin: u32 = moe_prefetch_policy.EWMA_UNIT / 2,
+        min_cold_hits: u8 = 2,
+        ewma_decay_q16: u32 = moe_prefetch_policy.DEFAULT_EWMA_DECAY_Q16,
+        max_hit_age_steps: u32 = 64,
+        has_cold: bool = true,
+    };
+
+    ctrl: Controller = undefined,
+    base_min_uses: u8 = 1,
+    churn_boost_max: u8 = 4,
+    enabled: bool = false,
+
+    pub fn initInPlace(self: *LoanCacheGuard, cfg: Config) moe_prefetch_policy.OffloadBudgetError!void {
+        self.base_min_uses = cfg.base_min_uses;
+        self.churn_boost_max = cfg.churn_boost_max;
+        if (!cfg.has_cold or cfg.dynamic_slots_per_layer == 0) {
+            self.enabled = false;
+            return;
+        }
+        const dyn_slots = @min(cfg.dynamic_slots_per_layer, MAX_DYNAMIC_SLOTS);
+        const layer_bytes = std.math.mul(u64, @as(u64, dyn_slots), cfg.expert_page_bytes) catch return error.InvalidVramBudget;
+        const dyn_bytes = std.math.mul(u64, @as(u64, cfg.num_layers), layer_bytes) catch return error.InvalidVramBudget;
+        const budget: moe_prefetch_policy.RankExpertBudget = .{
+            .tp_world = 4,
+            .ep_world = 2,
+            .num_layers = cfg.num_layers,
+            .experts_per_rank = cfg.experts_per_rank,
+            .expert_page_bytes = cfg.expert_page_bytes,
+            .usable_vram_bytes = dyn_bytes,
+            .fixed_non_expert_bytes = 0,
+            .prefill_reserved_bytes = 0,
+            .decode_reserved_bytes = 0,
+            .reclaimable_prefill_bytes = 0,
+            .decode_stage_reserve_bytes = 0,
+            .static_slots_per_layer = 0,
+            .static_vram_bytes = 0,
+            .dynamic_slots_per_layer = dyn_slots,
+            .dynamic_vram_bytes = dyn_bytes,
+            .ram_experts_per_layer = cfg.experts_per_rank,
+            .ram_pool_bytes = 0,
+            .prefill_headroom_bytes = 0,
+            .decode_headroom_bytes = 0,
+            .fully_resident = false,
+        };
+        try self.ctrl.initInPlace(.{
+            .ewma_decay_q16 = cfg.ewma_decay_q16,
+            .min_cold_hits = cfg.min_cold_hits,
+            .max_hit_age_steps = cfg.max_hit_age_steps,
+            .min_residency_steps = cfg.min_residency_steps,
+            .promote_margin = cfg.promote_margin,
+        }, budget);
+        self.ctrl.applyPhaseHandoff(.{
+            .target_phase = .decode,
+            .reason = .reclaim_prefill_for_decode,
+            .target_dynamic_slots_per_layer = dyn_slots,
+            .slots_to_evict_per_layer = 0,
+            .slots_to_grant_per_layer = dyn_slots,
+            .invalidate_dynamic_tags = false,
+            .next_bank_generation = 0,
+            .must_drain_before_switch = false,
+            .prefill_scratch_reserved_bytes = 0,
+            .dynamic_slots_bytes = dyn_bytes,
+            .region_headroom_bytes = 0,
+        });
+        self.enabled = true;
+    }
+
+    pub fn init(allocator: std.mem.Allocator, cfg: Config) !*LoanCacheGuard {
+        const self = try allocator.create(LoanCacheGuard);
+        errdefer allocator.destroy(self);
+        try self.initInPlace(cfg);
+        return self;
+    }
+
+    pub fn deinit(self: *LoanCacheGuard, allocator: std.mem.Allocator) void {
+        allocator.destroy(self);
+    }
+
+    pub fn setStaticMask(self: *LoanCacheGuard, layer: usize, mask: []const u64) void {
+        if (!self.enabled) return;
+        self.ctrl.setStaticMask(layer, mask);
+    }
+
+    /// Evaluates one routed layer step and returns the effective GPU `min_uses`
+    /// threshold (`>= base_min_uses`). Returns `base_min_uses` immediately on
+    /// static-resident configurations (`enabled == false`).
+    pub fn observeAndGate(
+        self: *LoanCacheGuard,
+        layer: usize,
+        step_id: u32,
+        routed_eids: []const u32,
+        base_min_uses: u8,
+    ) u8 {
+        if (!self.enabled or routed_eids.len == 0) return base_min_uses;
+        const before = self.ctrl.telemetry;
+        var decisions: [MAX_DYNAMIC_SLOTS]moe_prefetch_policy.PromotionDecision = undefined;
+        _ = self.ctrl.evaluateDecodeStep(
+            layer,
+            step_id,
+            routed_eids,
+            .{ .max_promotions = self.ctrl.active_dynamic_slots },
+            &decisions,
+        );
+        const after = self.ctrl.telemetry;
+        const promoted = (after.fills_free -| before.fills_free) +| (after.promotions_evict -| before.promotions_evict);
+        if (promoted > 0) return base_min_uses;
+        const blocked_res = after.blocked_min_residency -| before.blocked_min_residency;
+        if (blocked_res > 0) {
+            return @max(base_min_uses, @min(@as(u8, 255), base_min_uses +| @min(self.churn_boost_max, 2)));
+        }
+        const blocked_hyst = after.blocked_hysteresis -| before.blocked_hysteresis;
+        const blocked_margin = after.blocked_margin -| before.blocked_margin;
+        if (blocked_hyst > 0 or blocked_margin > 0) {
+            return @max(base_min_uses, @min(@as(u8, 255), base_min_uses +| @min(self.churn_boost_max, 1)));
+        }
+        return base_min_uses;
+    }
+
+    pub fn snapshotTelemetry(self: *const LoanCacheGuard) moe_prefetch_policy.SelfTuneTelemetry {
+        return self.ctrl.telemetry;
+    }
+};
+
+test "LoanCacheGuard fast-path noop when static resident and hysteresis gating when offloaded" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    // Static-resident fast path: zero work, returns base_min_uses untouched.
+    const static_guard = try LoanCacheGuard.init(alloc, .{
+        .num_layers = 2,
+        .experts_per_rank = 16,
+        .dynamic_slots_per_layer = 2,
+        .base_min_uses = 2,
+        .has_cold = false,
+    });
+    defer static_guard.deinit(alloc);
+    try t.expect(!static_guard.enabled);
+    try t.expectEqual(@as(u8, 2), static_guard.observeAndGate(0, 1, &.{ 0, 1, 2 }, 2));
+
+    // Offloaded guard: fills free slots at base_min_uses, then raises min_uses
+    // when cold one-off misses hit min_residency_steps and hysteresis.
+    const guard = try LoanCacheGuard.init(alloc, .{
+        .num_layers = 2,
+        .experts_per_rank = 16,
+        .dynamic_slots_per_layer = 2,
+        .expert_page_bytes = 4096,
+        .base_min_uses = 1,
+        .min_residency_steps = 4,
+        .min_cold_hits = 2,
+        .has_cold = true,
+    });
+    defer guard.deinit(alloc);
+    try t.expect(guard.enabled);
+    guard.setStaticMask(0, &.{0b1}); // expert 0 static
+
+    // Step 1: fill both free slots with cold experts 1 and 2 -> stays at base_min_uses.
+    try t.expectEqual(@as(u8, 1), guard.observeAndGate(0, 1, &.{ 0, 1, 2 }, 1));
+    // Step 2: one-off cold miss expert 3 while slots age 1 < min_residency_steps(4) -> boost by +2.
+    try t.expectEqual(@as(u8, 3), guard.observeAndGate(0, 2, &.{3}, 1));
+    // Step 6: slots now past min_residency_steps(4); first miss on expert 4 blocked by hysteresis -> +1.
+    try t.expectEqual(@as(u8, 2), guard.observeAndGate(0, 6, &.{4}, 1));
+    // Repeated hits on resident experts only -> base_min_uses.
+    try t.expectEqual(@as(u8, 1), guard.observeAndGate(0, 7, &.{ 0, 1, 2 }, 1));
+    const tel = guard.snapshotTelemetry();
+    try t.expect(tel.hits_static >= 2);
+    try t.expect(tel.fills_free == 2);
+    try t.expect(tel.blocked_min_residency >= 1);
+    try t.expect(tel.blocked_hysteresis >= 1);
+}
+
+/// NUMA-local, hugepage-preferring host-RAM slab for cold FITQ2 staging and
+/// CPU-side expert buffers, backed by `#525`'s `src/hal/numa_pool.zig`
+/// (`MAP_HUGETLB` 2 MiB + `mbind` per PCIe root port + exact-range `mlock`,
+/// with graceful THP / 4 KiB / interleave / non-Linux fallback).
+///
+/// Note: KFD-registered cold expert DMA slabs in `src/mem/vpage.zig` keep
+/// `dev.allocMem(..., .host_pinned)` because SDMA and GPU kernels require
+/// KFD-mapped GPU VAs; replacing those directly with unregistered `mmap`
+/// slabs would break DMA visibility.
+pub const ColdHostSlab = struct {
+    slab: numa_pool.NumaSlab,
+    preferred_numa_node: ?u16,
+    try_hugetlb: bool,
+    try_mlock: bool,
+
+    pub fn allocForRank(
+        allocator: std.mem.Allocator,
+        preferred_numa_node: ?u16,
+        bytes: usize,
+        try_hugetlb: bool,
+        try_mlock: bool,
+    ) numa_pool.Error!ColdHostSlab {
+        const slab = try numa_pool.allocWithOpts(
+            allocator,
+            preferred_numa_node,
+            true,
+            bytes,
+            .{
+                .try_hugetlb = try_hugetlb,
+                .try_mlock = try_mlock,
+            },
+        );
+        return .{
+            .slab = slab,
+            .preferred_numa_node = preferred_numa_node,
+            .try_hugetlb = try_hugetlb,
+            .try_mlock = try_mlock,
+        };
+    }
+
+    pub fn slice(self: *ColdHostSlab) []align(numa_pool.PAGE_4K_BYTES) u8 {
+        return self.slab.slice();
+    }
+
+    pub fn constSlice(self: *const ColdHostSlab) []align(numa_pool.PAGE_4K_BYTES) const u8 {
+        return self.slab.constSlice();
+    }
+
+    pub fn isHugepageBacked(self: *const ColdHostSlab) bool {
+        return self.slab.isHugepageBacked();
+    }
+
+    pub fn deinit(self: *ColdHostSlab) void {
+        self.slab.deinit();
+    }
+};
+
+test "ColdHostSlab allocates via numa_pool with graceful fallback and clean deinit" {
+    const t = std.testing;
+    try t.expectError(error.InvalidSize, ColdHostSlab.allocForRank(t.allocator, 0, 0, true, true));
+
+    var s = try ColdHostSlab.allocForRank(t.allocator, 0, 8192, true, true);
+    defer s.deinit();
+    try t.expectEqual(@as(usize, 8192), s.constSlice().len);
+    try t.expectEqual(@as(?u16, 0), s.preferred_numa_node);
+    try t.expect(s.try_hugetlb and s.try_mlock);
+    const buf = s.slice();
+    buf[0] = 0x5A;
+    buf[8191] = 0xA5;
+    try t.expectEqual(@as(u8, 0x5A), s.constSlice()[0]);
+    try t.expectEqual(@as(u8, 0xA5), s.constSlice()[8191]);
+
+    // Idempotent teardown.
+    s.deinit();
+    try t.expectEqual(@as(usize, 0), s.slab.mapped_len);
+}
+
+/// Shared KV occupancy threshold (`85%`) from `#525`'s `cache_aware_router`
+/// above which dynamic FITQ2 expert promotions freeze to keep `ev_delta == 0`.
+pub const KV_FREEZE_OCCUPANCY_PCT: u64 = @intCast(cache_aware_router.CACHELESS_KV_PCT_THRESHOLD);
+
+/// Returns true when dynamic FITQ2 LoanCache / KvLoan promotion should freeze
+/// due to any KFD eviction delta (`kfd_evicted_ms_delta != 0`) or KV occupancy
+/// reaching `>= 85%` of `usable_vram_bytes` (exact `u128` comparison via
+/// `cache_aware_router.shouldEnableCachelessMode`).
+pub inline fn shouldFreezeDynamicPromotion(
+    kv_used_bytes: u64,
+    usable_vram_bytes: u64,
+    kfd_evicted_ms_delta: u64,
+) bool {
+    if (kfd_evicted_ms_delta != 0) return true;
+    return cache_aware_router.shouldEnableCachelessMode(kv_used_bytes, usable_vram_bytes);
+}
+
+/// Applies the KV-pressure / eviction-delta promotion freeze to
+/// `DecodeStageOverlap.Options`. Returns `opts` unchanged when healthy; when
+/// frozen, clears `adaptive_loan`, `frequency`, and `kv_pages` (keeping the
+/// `frequency => adaptive_loan` invariant intact) and raises `min_uses` to
+/// `maxInt(u8)` so no dynamic slot churn occurs under reclaim pressure.
+pub inline fn gateDecodeStageOptions(
+    opts: DecodeStageOverlap.Options,
+    kv_used_bytes: u64,
+    usable_vram_bytes: u64,
+    kfd_evicted_ms_delta: u64,
+) DecodeStageOverlap.Options {
+    if (!shouldFreezeDynamicPromotion(kv_used_bytes, usable_vram_bytes, kfd_evicted_ms_delta)) {
+        return opts;
+    }
+    var gated = opts;
+    gated.adaptive_loan = false;
+    gated.frequency = false;
+    gated.kv_pages = null;
+    gated.min_uses = std.math.maxInt(u8);
+    return gated;
+}
+
+test "shouldFreezeDynamicPromotion and gateDecodeStageOptions protect ev_delta == 0" {
+    const t = std.testing;
+    try t.expectEqual(@as(u64, 85), KV_FREEZE_OCCUPANCY_PCT);
+    try t.expect(!shouldFreezeDynamicPromotion(84, 100, 0));
+    try t.expect(shouldFreezeDynamicPromotion(85, 100, 0));
+    try t.expect(shouldFreezeDynamicPromotion(100, 100, 0));
+    try t.expect(shouldFreezeDynamicPromotion(0, 0, 0));
+    try t.expect(shouldFreezeDynamicPromotion(10, 100, 1));
+    // Large u64 boundary without overflow.
+    const big = std.math.maxInt(u64) / 2;
+    try t.expect(!shouldFreezeDynamicPromotion(big - (big / 5), big, 0));
+    try t.expect(shouldFreezeDynamicPromotion(big, big, 0));
+
+    const dummy_kv: DecodeStage.KvPages = .{
+        .va = @splat(0x1000),
+        .generation = @splat(1),
+        .pages = 4,
+    };
+    const base_opts: DecodeStageOverlap.Options = .{
+        .min_uses = 2,
+        .copy_blocks = 8,
+        .mask_copy = true,
+        .gate_first = true,
+        .adaptive_loan = true,
+        .frequency = true,
+        .kv_pages = dummy_kv,
+    };
+
+    // Healthy: exact identity.
+    const ok_opts = gateDecodeStageOptions(base_opts, 84, 100, 0);
+    try t.expectEqual(base_opts.min_uses, ok_opts.min_uses);
+    try t.expect(ok_opts.adaptive_loan and ok_opts.frequency and ok_opts.kv_pages != null);
+
+    // KV pressure >= 85%: freeze cleanly while keeping unrelated flags and invariants.
+    const kv_frozen = gateDecodeStageOptions(base_opts, 85, 100, 0);
+    try t.expect(!kv_frozen.adaptive_loan);
+    try t.expect(!kv_frozen.frequency);
+    try t.expect(kv_frozen.kv_pages == null);
+    try t.expectEqual(@as(u8, std.math.maxInt(u8)), kv_frozen.min_uses);
+    try t.expectEqual(@as(u8, 8), kv_frozen.copy_blocks);
+    try t.expect(kv_frozen.mask_copy and kv_frozen.gate_first);
+
+    // Any non-zero eviction delta freezes immediately even at low KV occupancy.
+    const ev_frozen = gateDecodeStageOptions(base_opts, 10, 100, 3);
+    try t.expect(!ev_frozen.adaptive_loan);
+    try t.expect(!ev_frozen.frequency);
+    try t.expect(ev_frozen.kv_pages == null);
+    try t.expectEqual(@as(u8, std.math.maxInt(u8)), ev_frozen.min_uses);
 }

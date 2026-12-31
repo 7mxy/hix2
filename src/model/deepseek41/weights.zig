@@ -1268,6 +1268,9 @@ pub const DeepSeek41Weights = struct {
     fitq2_copy_queue: ?hal.QueueHandle = null,
     fitq2_vram_slots_per_layer: u32 = 0,
     fitq2_expert_perms: [][]u32 = &.{},
+    /// Weighted counts for the first `KvLoan.max_pages` cold experts per layer (in local order)
+    /// used for profile-weighted `KvLoan.Plan.initWeighted` when no env override is set.
+    fitq2_kv_cold_weights: ?[40][fitq2_experts.KvLoan.max_pages]u64 = null,
     mtp: ?mtp_mod.MtpWeights = null,
     expert_pager: ?*expert_pager.Ds41MoePager = null,
     total_vram_bytes: u64,
@@ -2443,11 +2446,33 @@ fn resolveEffectiveModelConfig(
 /// WKV shard plus its gate, and the largest routed-expert page per layer (slot stride).
 const Fitq2HeatOrder = []const []const u32;
 
+const Fitq2OrderSource = enum {
+    env_order,
+    expert_profile,
+    fitq_stats,
+    none,
+};
+
+fn resolveFitq2OrderSource(
+    has_env_order: bool,
+    has_expert_profile: bool,
+    has_fitq_stats: bool,
+) Fitq2OrderSource {
+    if (has_env_order) return .env_order;
+    if (has_expert_profile) return .expert_profile;
+    if (has_fitq_stats) return .fitq_stats;
+    return .none;
+}
+
 const LoadedFitq2HeatOrder = struct {
     allocator: std.mem.Allocator,
     parsed: ?std.json.Parsed(Fitq2HeatOrder) = null,
     owned_rows: [][]u32 = &.{},
     owned_flat: []u32 = &.{},
+    /// Weighted global per-expert counts `[num_layers * n_routed_experts]` in global expert-ID order.
+    /// Empty for order-only sources (`HIX2_DS41_FITQ2_EXPERT_ORDER` env or legacy order-only profile).
+    owned_counts: []u64 = &.{},
+    source_tag: []const u8 = "fitq_stats.json",
 
     fn layers(self: *const LoadedFitq2HeatOrder) Fitq2HeatOrder {
         if (self.parsed) |p| return p.value;
@@ -2461,8 +2486,72 @@ const LoadedFitq2HeatOrder = struct {
             if (self.owned_rows.len > 0) self.allocator.free(self.owned_rows);
             if (self.owned_flat.len > 0) self.allocator.free(self.owned_flat);
         }
+        if (self.owned_counts.len > 0) self.allocator.free(self.owned_counts);
     }
 };
+
+fn buildHeatOrderFromCounts(
+    allocator: std.mem.Allocator,
+    counts: []const u64,
+    num_layers: usize,
+    n_routed_experts: usize,
+    source_tag: []const u8,
+) !LoadedFitq2HeatOrder {
+    const total = try std.math.mul(usize, num_layers, n_routed_experts);
+    if (counts.len != total) return error.InvalidFitq2ExpertOrder;
+    const owned_counts = try allocator.dupe(u64, counts);
+    errdefer allocator.free(owned_counts);
+    const flat = try allocator.alloc(u32, total);
+    errdefer allocator.free(flat);
+    const rows = try allocator.alloc([]u32, num_layers);
+    errdefer allocator.free(rows);
+    for (0..num_layers) |li| {
+        const row = flat[li * n_routed_experts ..][0..n_routed_experts];
+        const l_counts = owned_counts[li * n_routed_experts ..][0..n_routed_experts];
+        for (row, 0..) |*slot, ei| slot.* = @intCast(ei);
+        std.mem.sort(u32, row, l_counts, struct {
+            fn gt(ctx: []const u64, a: u32, b: u32) bool {
+                if (ctx[a] != ctx[b]) return ctx[a] > ctx[b];
+                return a < b;
+            }
+        }.gt);
+        rows[li] = row;
+    }
+    return .{
+        .allocator = allocator,
+        .owned_rows = rows,
+        .owned_flat = flat,
+        .owned_counts = owned_counts,
+        .source_tag = source_tag,
+    };
+}
+
+fn cloneHeatOrder(
+    allocator: std.mem.Allocator,
+    order: []const []const u32,
+    num_layers: usize,
+    n_routed_experts: usize,
+    source_tag: []const u8,
+) !LoadedFitq2HeatOrder {
+    if (order.len != num_layers) return error.InvalidFitq2ExpertOrder;
+    const total = try std.math.mul(usize, num_layers, n_routed_experts);
+    const flat = try allocator.alloc(u32, total);
+    errdefer allocator.free(flat);
+    const rows = try allocator.alloc([]u32, num_layers);
+    errdefer allocator.free(rows);
+    for (0..num_layers) |li| {
+        if (order[li].len != n_routed_experts) return error.InvalidFitq2ExpertOrder;
+        const row = flat[li * n_routed_experts ..][0..n_routed_experts];
+        @memcpy(row, order[li]);
+        rows[li] = row;
+    }
+    return .{
+        .allocator = allocator,
+        .owned_rows = rows,
+        .owned_flat = flat,
+        .source_tag = source_tag,
+    };
+}
 
 const Fitq2ExpertKey = struct { layer: usize, expert: usize };
 
@@ -2559,24 +2648,7 @@ fn parseFitq2StatsHeatOrder(
         }
     }
     if (seen_count != total) return null;
-
-    const flat = try allocator.alloc(u32, total);
-    errdefer allocator.free(flat);
-    const rows = try allocator.alloc([]u32, num_layers);
-    errdefer allocator.free(rows);
-    for (0..num_layers) |li| {
-        const row = flat[li * n_routed_experts ..][0..n_routed_experts];
-        const l_counts = counts[li * n_routed_experts ..][0..n_routed_experts];
-        for (row, 0..) |*slot, ei| slot.* = @intCast(ei);
-        std.mem.sort(u32, row, l_counts, struct {
-            fn gt(ctx: []const u64, a: u32, b: u32) bool {
-                if (ctx[a] != ctx[b]) return ctx[a] > ctx[b];
-                return a < b;
-            }
-        }.gt);
-        rows[li] = row;
-    }
-    return .{ .allocator = allocator, .owned_rows = rows, .owned_flat = flat };
+    return try buildHeatOrderFromCounts(allocator, counts, num_layers, n_routed_experts, "fitq_stats.json");
 }
 
 const Fitq2LptPerms = struct {
@@ -2685,6 +2757,10 @@ fn loadFitq2LptPerms(
     const n_routed_experts = mc.n_routed_experts;
     if (tp_world <= 1 or n_routed_experts == 0 or (n_routed_experts % tp_world) != 0) return null;
 
+    // Strict precedence: HIX2_DS41_FITQ2_EXPERT_ORDER env > loaded ExpertProfile > fitq_stats.json.
+    if (util.env.getSlice("HIX2_DS41_FITQ2_EXPERT_ORDER") != null) {
+        return null;
+    }
     if (expert_profile_path) |ep_path| {
         const id = try checkpointIdentity(allocator, io, model_path, mc, .fitq2);
         defer allocator.free(id.checkpoint_fingerprint);
@@ -2699,8 +2775,6 @@ fn loadFitq2LptPerms(
             return try buildPermsFromOrder(allocator, prof.order(), num_layers, n_routed_experts, tp_world, "expert-profile-legacy");
         }
         // Missing file with load_path == save_path bootstraps cleanly from fitq_stats.json.
-    } else if (util.env.getSlice("HIX2_DS41_FITQ2_EXPERT_ORDER") != null) {
-        return null;
     }
 
     const stats_path = try std.fmt.allocPrint(allocator, "{s}/fitq_stats.json", .{model_path});
@@ -2716,16 +2790,35 @@ fn loadFitq2HeatOrder(
     allocator: std.mem.Allocator,
     io: std.Io,
     model_path: []const u8,
+    mc: *const model_config.ModelConfig,
     num_layers: usize,
     n_routed_experts: usize,
+    expert_profile_path: ?[]const u8,
+    expert_profile_save_path: ?[]const u8,
 ) !?LoadedFitq2HeatOrder {
+    // Strict precedence: HIX2_DS41_FITQ2_EXPERT_ORDER env > loaded ExpertProfile > fitq_stats.json.
     if (util.env.getSlice("HIX2_DS41_FITQ2_EXPERT_ORDER")) |path| {
         const json = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(2 * 1024 * 1024));
         defer allocator.free(json);
         const parsed = try std.json.parseFromSlice(Fitq2HeatOrder, allocator, json, .{});
         errdefer parsed.deinit();
         if (parsed.value.len != num_layers) return error.InvalidFitq2ExpertOrder;
-        return .{ .allocator = allocator, .parsed = parsed };
+        return .{ .allocator = allocator, .parsed = parsed, .source_tag = "env:HIX2_DS41_FITQ2_EXPERT_ORDER" };
+    }
+    if (expert_profile_path) |ep_path| {
+        const id = try checkpointIdentity(allocator, io, model_path, mc, .fitq2);
+        defer allocator.free(id.checkpoint_fingerprint);
+        if (try expert_profile_mod.ExpertProfile.loadWithBootstrapForCheckpoint(allocator, io, ep_path, expert_profile_save_path, id)) |prof_val| {
+            var prof = prof_val;
+            defer prof.deinit();
+            if (prof.has_counts) {
+                const counts = try prof.weightedCountsAlloc(allocator, expert_profile_mod.DEFAULT_PHASE_WEIGHTS);
+                defer allocator.free(counts);
+                return try buildHeatOrderFromCounts(allocator, counts, num_layers, n_routed_experts, "expert-profile");
+            }
+            return try cloneHeatOrder(allocator, prof.order(), num_layers, n_routed_experts, "expert-profile-legacy");
+        }
+        // Missing file with load_path == save_path bootstraps cleanly from fitq_stats.json.
     }
     const stats_path = try std.fmt.allocPrint(allocator, "{s}/fitq_stats.json", .{model_path});
     defer allocator.free(stats_path);
@@ -2787,7 +2880,7 @@ pub fn measureModelFootprintIoEx(
     errdefer if (compact_totals.len > 0) allocator.free(compact_totals);
     if (compact_totals.len > 0) @memset(compact_totals, 0);
     const heat_order = if (compact_enabled)
-        try loadFitq2HeatOrder(allocator, io, model_path, mc.num_hidden_layers, mc.n_routed_experts)
+        try loadFitq2HeatOrder(allocator, io, model_path, &mc, mc.num_hidden_layers, mc.n_routed_experts, expert_profile_path, expert_profile_save_path)
     else
         null;
     defer if (heat_order) |order| order.deinit();
@@ -3328,6 +3421,7 @@ pub fn loadFromPathEx(
     errdefer if (fitq2_copy_queue) |queue| device.destroyQueue(queue);
     var fitq2_pager: ?*expert_pager.MoeExpertPager = null;
     var fitq2_vram_slots_per_layer: u32 = 0;
+    var fitq2_kv_cold_weights: ?[40][fitq2_experts.KvLoan.max_pages]u64 = null;
     errdefer if (fitq2_pager) |pager| {
         pager.deinit();
         allocator.destroy(pager);
@@ -3348,7 +3442,7 @@ pub fn loadFromPathEx(
         trellismx_perms = tp_perms;
     }
     if (qmode == .fitq2) {
-        const heat_order = try loadFitq2HeatOrder(allocator, io, model_path, fitq2_expert_plans.len, mc.n_routed_experts);
+        const heat_order = try loadFitq2HeatOrder(allocator, io, model_path, &mc, fitq2_expert_plans.len, mc.n_routed_experts, opts.expert_profile, opts.expert_profile_save);
         defer if (heat_order) |order| order.deinit();
         if (plan.moe_is_ep and plan.moe_ep_world > 1) {
             fitq2_lpt_perms = try loadFitq2LptPerms(allocator, io, model_path, &mc, plan.moe_ep_world, opts.expert_profile, opts.expert_profile_save);
@@ -3357,8 +3451,10 @@ pub fn loadFromPathEx(
             if (tp_rank == 0) {
                 try out_log.print("[dsv41-fitq2] enabled 2D LPT EP expert balancing from {s}\n", .{lp.source_tag});
             }
-        } else if (heat_order != null and tp_rank == 0) {
-            try out_log.print("[dsv41-fitq2] preferring hot experts for static VRAM placement\n", .{});
+        } else if (heat_order) |order| {
+            if (tp_rank == 0) {
+                try out_log.print("[dsv41-fitq2] preferring hot experts for static VRAM placement from {s}\n", .{order.source_tag});
+            }
         }
 
         const page_bytes = try allocator.alloc(usize, fitq2_expert_plans.len);
@@ -3411,12 +3507,67 @@ pub fn loadFromPathEx(
                 try out_log.print("[fitq2-layer-slots] rank={d} counts={any}\n", .{ tp_rank, layer_slots.?.value[tp_rank] });
             }
         }
+        // Build per-layer local expert heat counts aligned with `fitq2_expert_plans[li].experts[slot]`.
+        var fitq2_local_counts: []u64 = &.{};
+        defer if (fitq2_local_counts.len > 0) allocator.free(fitq2_local_counts);
+        if (heat_order) |order| {
+            if (order.owned_counts.len == fitq2_expert_plans.len * mc.n_routed_experts) {
+                const lc = try allocator.alloc(u64, fitq2_expert_plans.len * plan.n_experts_local);
+                for (fitq2_expert_plans, 0..) |*layer, li| {
+                    for (layer.experts, 0..) |expert, slot| {
+                        const striped_id: usize = @as(usize, expert.local_id) * plan.moe_ep_world + plan.moe_ep_rank;
+                        const global_id: usize = if (fitq2_lpt_perms) |lp| lp.perms[li][striped_id] else striped_id;
+                        lc[li * plan.n_experts_local + slot] = order.owned_counts[li * mc.n_routed_experts + global_id];
+                    }
+                }
+                fitq2_local_counts = lc;
+            }
+        }
         const compact = if (fitq2_experts.compactResidencyEnabled())
-            try fitq2_experts.CompactPlacement.withinStaticBudget(allocator, fitq2_expert_plans, page_bytes, fixed_placement, if (layer_slots) |*ls| &ls.value[tp_rank] else null)
+            try fitq2_experts.CompactPlacement.withinStaticBudgetAuto(
+                allocator,
+                fitq2_expert_plans,
+                page_bytes,
+                fixed_placement,
+                if (layer_slots) |*ls| &ls.value[tp_rank] else null,
+                if (layer_slots == null and fitq2_local_counts.len > 0) fitq2_local_counts else null,
+                @min(@as(u32, 8), fixed_placement.vram_slots),
+            )
         else
             null;
         defer if (compact) |packed_layout| packed_layout.deinit(allocator);
+        if (compact) |packed_layout| {
+            if (layer_slots == null and fitq2_local_counts.len > 0) {
+                var min_k: usize = std.math.maxInt(usize);
+                var max_k: usize = 0;
+                var sum_k: usize = 0;
+                for (packed_layout.prefix) |row| {
+                    const k = row.len + 1;
+                    min_k = @min(min_k, k);
+                    max_k = @max(max_k, k);
+                    sum_k += k;
+                }
+                if (min_k != max_k) {
+                    try out_log.print("[fitq2-auto-slots] rank={d} min={d} max={d} sum={d} vram={d}/{d} ram={d}/{d}\n", .{
+                        tp_rank, min_k, max_k, sum_k, packed_layout.placement.vram_bytes, fixed_placement.vram_bytes, packed_layout.placement.ram_bytes, fixed_placement.ram_bytes,
+                    });
+                }
+            }
+        }
         const placement = if (compact) |packed_layout| packed_layout.placement else fixed_placement;
+        if (fitq2_expert_plans.len == 40 and fitq2_local_counts.len == 40 * plan.n_experts_local) {
+            var cw: [40][fitq2_experts.KvLoan.max_pages]u64 = @splat(@splat(0));
+            for (0..40) |li| {
+                const first_cold: usize = if (compact) |packed_layout| packed_layout.prefix[li].len + 1 else placement.vram_slots;
+                for (0..fitq2_experts.KvLoan.max_pages) |p| {
+                    const slot = first_cold + p;
+                    if (slot < plan.n_experts_local) {
+                        cw[li][p] = fitq2_local_counts[li * plan.n_experts_local + slot];
+                    }
+                }
+            }
+            fitq2_kv_cold_weights = cw;
+        }
         fitq2_vram_slots_per_layer = placement.vram_slots;
         fitq2_expert_vram = placement.vram_bytes;
         fitq2_copy_queue = try device.createQueue(dev_idx, .normal);
@@ -4437,6 +4588,7 @@ pub fn loadFromPathEx(
         .fitq2_pager = fitq2_pager,
         .fitq2_copy_queue = fitq2_copy_queue,
         .fitq2_vram_slots_per_layer = fitq2_vram_slots_per_layer,
+        .fitq2_kv_cold_weights = fitq2_kv_cold_weights,
         .fitq2_expert_perms = blk_perms: {
             if (fitq2_lpt_perms) |lp| {
                 const owned = lp.perms;
@@ -6103,4 +6255,23 @@ test "FITQ2 split checkpoint asymmetric pairs and all trunk expert plan shapes" 
     try t.expectEqual(@as(usize, 30720), plans);
     try t.expectEqual(@as(usize, 24), parts);
     std.debug.print("[fitq2-asymmetric] {d} asymmetric plans and {d} physical slices passed\\n", .{ plans, parts });
+}
+
+test "resolveFitq2OrderSource enforces env > expert_profile > fitq_stats > none precedence" {
+    const t = std.testing;
+    try t.expectEqual(Fitq2OrderSource.env_order, resolveFitq2OrderSource(true, true, true));
+    try t.expectEqual(Fitq2OrderSource.env_order, resolveFitq2OrderSource(true, false, false));
+    try t.expectEqual(Fitq2OrderSource.expert_profile, resolveFitq2OrderSource(false, true, true));
+    try t.expectEqual(Fitq2OrderSource.expert_profile, resolveFitq2OrderSource(false, true, false));
+    try t.expectEqual(Fitq2OrderSource.fitq_stats, resolveFitq2OrderSource(false, false, true));
+    try t.expectEqual(Fitq2OrderSource.none, resolveFitq2OrderSource(false, false, false));
+
+    const counts = [_]u64{ 5, 40, 10, 40, 100, 1, 50, 2 };
+    const ho = try buildHeatOrderFromCounts(t.allocator, &counts, 2, 4, "expert-profile");
+    defer ho.deinit();
+    try t.expectEqualStrings("expert-profile", ho.source_tag);
+    try t.expectEqualSlices(u64, &counts, ho.owned_counts);
+    // Layer 0 ties at 40 break by lowest expert id (1 before 3).
+    try t.expectEqualSlices(u32, &.{ 1, 3, 2, 0 }, ho.layers()[0]);
+    try t.expectEqualSlices(u32, &.{ 0, 2, 3, 1 }, ho.layers()[1]);
 }

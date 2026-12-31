@@ -4580,18 +4580,28 @@ pub const Runner = struct {
                     if (lay.experts != .fitq2) return false;
                     stride.* = (lay.experts.fitq2.packed_loan orelse return false).stride;
                 }
-                const default = Loan.Plan.init(&strides, kv.loanRange(ri).bytes);
+                // Strict precedence: explicit HIX2_DS41_FITQ2_KV_PAGES_{0,3} > profile-weighted > uniform.
+                const uniform_default = Loan.Plan.init(&strides, kv.loanRange(ri).bytes);
                 const digits = switch (ri) {
                     0 => util.env.getSlice(util.env.Names.ds41_fitq2_kv_pages_0),
                     3 => util.env.getSlice(util.env.Names.ds41_fitq2_kv_pages_3),
                     else => null,
                 };
-                const plan = if (digits) |spec| Loan.Plan.custom(&strides, default.used, spec) orelse {
+                const mode_tag: []const u8 = if (digits != null)
+                    "custom"
+                else if (rk.w.fitq2_kv_cold_weights != null)
+                    "weighted"
+                else
+                    "uniform";
+                const plan = if (digits) |spec| Loan.Plan.custom(&strides, uniform_default.used, spec) orelse {
                     std.debug.print("[fitq2-kv-loan] refused invalid page plan for rank {d}\n", .{ri});
                     return false;
-                } else default;
+                } else if (rk.w.fitq2_kv_cold_weights) |*cw|
+                    Loan.Plan.initWeighted(&strides, kv.loanRange(ri).bytes, cw)
+                else
+                    uniform_default;
                 if (plan.total == 0) return false;
-                std.debug.print("[fitq2-kv-loan] rank={d} context_pages={d} context_bytes={d} per_layer={any}\n", .{ ri, plan.total, plan.used, plan.pages });
+                std.debug.print("[fitq2-kv-loan] rank={d} mode={s} context_pages={d} context_bytes={d} per_layer={any}\n", .{ ri, mode_tag, plan.total, plan.used, plan.pages });
                 self.fitq2_kv_plans[ri] = plan;
             }
             if (self.fitq2_kv_plans[ri].?.used > kv.loanRange(ri).bytes) return false;

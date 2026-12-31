@@ -566,14 +566,25 @@ pub const TpGroup = struct {
 
         // Allocate small device_cached staging pool for 3-kernel ti8_f16 prefill all-reduce
         // when enabled (--p2p-cached auto: RDNA1 only; on: any kfd_aql TP=4 GPU; off: never).
-        if (load_ti8_3k and
-            self.ar_ti8_rs[0] != null and self.ar_ti8_ag[0] != null and self.ar_ti8_unp[0] != null)
-        {
+        const ti8_3k_kernels_ready = blk: {
+            if (!load_ti8_3k) break :blk false;
+            for (0..w) |r| {
+                if (self.ar_ti8_rs[r] == null or self.ar_ti8_ag[r] == null or self.ar_ti8_unp[r] == null) {
+                    break :blk false;
+                }
+            }
+            break :blk true;
+        };
+        if (ti8_3k_kernels_ready) {
             const pool_bytes = TI8_3K_RING_LEN * 2 * 4 * TI8_3K_SLOT_BYTES;
             if (allocAndMapStage(device, w, pool_bytes, .device_cached, &self.ti8_3k_stage_bufs)) {
                 if (allocAndMapStage(device, w, 4096, .host_pinned, &self.ti8_3k_sig_bufs)) {
+                    var sigs_ok = true;
                     for (0..w) |r| {
-                        const hp = self.ti8_3k_sig_bufs[r].host_ptr.?;
+                        const hp = self.ti8_3k_sig_bufs[r].host_ptr orelse {
+                            sigs_ok = false;
+                            break;
+                        };
                         @memset(hp[0..4096], 0);
                         for (0..TI8_3K_RING_LEN) |s| {
                             inline for (.{ 0, 1, 2 }) |ph| {
@@ -595,7 +606,14 @@ pub const TpGroup = struct {
                             }
                         }
                     }
-                    self.ti8_3k_ok = true;
+                    if (sigs_ok) {
+                        self.ti8_3k_ok = true;
+                    } else {
+                        for (0..w) |r| {
+                            device.freeMem(self.ti8_3k_sig_bufs[r]);
+                            device.freeMem(self.ti8_3k_stage_bufs[r]);
+                        }
+                    }
                 } else |_| {
                     for (0..w) |r| device.freeMem(self.ti8_3k_stage_bufs[r]);
                 }
@@ -1268,7 +1286,7 @@ pub const TpGroup = struct {
                         };
                         try self.device.submitBarrierEx(q, &deps1, null, .{
                             .barrier = true,
-                            .acquire = .system,
+                            .acquire = .none,
                             .release = .none,
                             .flush_doorbell = false,
                         });
@@ -1306,7 +1324,7 @@ pub const TpGroup = struct {
                         };
                         try self.device.submitBarrierEx(q, &deps2, null, .{
                             .barrier = true,
-                            .acquire = .system,
+                            .acquire = .none,
                             .release = .none,
                             .flush_doorbell = false,
                         });

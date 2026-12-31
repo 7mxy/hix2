@@ -39,17 +39,10 @@ const HfFixture = struct {
         return sl.va;
     }
 
-    fn uploadF32Name(self: HfFixture, hf_name: []const u8, n: usize, fold16: bool) !u64 {
+    fn uploadF32Name(self: HfFixture, hf_name: []const u8, n: usize) !u64 {
         const buf = try a.alloc(f32, n);
         defer a.free(buf);
         try self.hf.readF32(hf_name, buf);
-        if (fold16) {
-            for (buf) |*x| {
-                var acc: f32 = 0.0;
-                inline for (0..16) |_| acc += x.*;
-                x.* = acc / 16.0;
-            }
-        }
         return self.uploadBytes(std.mem.sliceAsBytes(buf));
     }
 
@@ -245,13 +238,8 @@ const HfFixture = struct {
         }
         var nbuf: [128]u8 = undefined;
         const hname = hfTensorName(name, &nbuf) orelse return error.UnknownDSpineTensor;
-        const fold16 = comptime std.mem.eql(u8, name, "read_res_scales") or
-            std.mem.eql(u8, name, "raw_inv_temp") or
-            std.mem.eql(u8, name, "write_scales") or
-            std.mem.eql(u8, name, "rec_gate_biases") or
-            std.mem.eql(u8, name, "tail_scales");
         if (size[1] == 2) return self.uploadF16Name(hname, size[0]);
-        return self.uploadF32Name(hname, size[0], fold16);
+        return self.uploadF32Name(hname, size[0]);
     }
 
     pub fn load(self: HfFixture, name: []const u8, n: usize, width: usize) !u64 {
@@ -263,15 +251,12 @@ const HfFixture = struct {
             }
             return self.uploadBytes(std.mem.sliceAsBytes(buf));
         }
-        if (std.mem.eql(u8, name, "hn")) return self.uploadF32Name("selected_prefix_bridge.tail_h_norm.weight", n, false);
-        if (std.mem.eql(u8, name, "en")) return self.uploadF32Name("selected_prefix_bridge.tail_embed_norm.weight", n, false);
+        if (std.mem.eql(u8, name, "hn")) return self.uploadF32Name("selected_prefix_bridge.tail_h_norm.weight", n);
+        if (std.mem.eql(u8, name, "en")) return self.uploadF32Name("selected_prefix_bridge.tail_embed_norm.weight", n);
         if (std.mem.eql(u8, name, "scale")) {
             var ts: [3]f32 = undefined;
             try self.hf.readF32("selected_prefix_bridge.fp32_controls.tail_scales", &ts);
-            var v = ts[1];
-            var acc: f32 = 0.0;
-            inline for (0..16) |_| acc += v;
-            v = acc / 16.0;
+            const v = ts[1];
             return self.uploadBytes(std.mem.asBytes(&v));
         }
         if (std.mem.eql(u8, name, "gate")) return self.uploadF16Name("selected_prefix_bridge.tail_gate_proj.weight", n);
@@ -298,6 +283,24 @@ const HfFixture = struct {
     }
 };
 
+pub const MAX_SLOTS: usize = 4;
+
+const SlotState = struct {
+    source: body.Window.Source,
+    source_freq_slice: arena.VramSlice,
+    l36_va: u64,
+    l32_va: u64,
+    history_va: u64,
+    local_history: [4]u64,
+    bank_freq_slices: [4]arena.VramSlice,
+    filled: [captured]u16 = @splat(0),
+    prompt: usize = 0,
+    window_base: usize = 0,
+    last: usize = 0,
+    freq_valid_base: usize = 0,
+    freq_initialized: bool = false,
+};
+
 pub const Native = struct {
     dev: hal.DeviceHAL,
     q: hal.QueueHandle,
@@ -309,12 +312,13 @@ pub const Native = struct {
     cpu_embed: arena.VramArena,
     key_mem: arena.VramArena,
     arenas: [4]arena.VramArena,
+    extra_r0: [MAX_SLOTS - 1]arena.VramArena = undefined,
+    extra_hist: [MAX_SLOTS - 1][4]arena.VramArena = undefined,
+    extra_inited: usize = 0,
     sigs: [4]hal.Signal,
     qs: [4]hal.QueueHandle,
     banks: [4]body.Bank,
-    source: body.Window.Source,
-    source_freq_slice: arena.VramSlice,
-    bank_freq_slices: [4]arena.VramSlice,
+    slots: [MAX_SLOTS]SlotState = undefined,
     rope_cfg: loader.RopeConfig,
     window: body.Window,
     network: body.Body,
@@ -324,13 +328,7 @@ pub const Native = struct {
     ha: [4]head.Args,
     kernels: tail.Kernels,
     args: tail.Args,
-    last: usize,
     timing: [4]i128,
-    filled: [captured]u16,
-    prompt: usize,
-    window_base: usize,
-    freq_valid_base: usize,
-    freq_initialized: bool,
 
     pub fn create(
         io: std.Io,
@@ -343,7 +341,7 @@ pub const Native = struct {
     ) !*Native {
         var hf = try loader.HfBundle.open(a, io, draft_dir);
         defer hf.deinit();
-        var target = try loader.TargetTables.open(a, target_model_dir);
+        var target = try loader.TargetTables.open(a, io, target_model_dir);
         defer target.deinit();
         var core_ids: [loader.CORE_K]u32 = undefined;
         try hf.readCoreIds(&core_ids);
@@ -366,13 +364,8 @@ pub const Native = struct {
         self.qs = qs;
         self.q = q;
         self.rope_cfg = hf.rope;
-        self.last = 0;
         self.timing = @splat(0);
-        self.filled = @splat(0);
-        self.prompt = 0;
-        self.window_base = 0;
-        self.freq_valid_base = 0;
-        self.freq_initialized = false;
+        self.extra_inited = 0;
         self.sig = try dev.allocSignal(0);
         errdefer dev.freeSignal(0, self.sig);
 
@@ -391,8 +384,6 @@ pub const Native = struct {
             .kv = .{ try f.floats(captured * 256), try f.floats(captured * 256), try f.floats(captured * 256) },
             .freq = src_freq_sl.va,
         };
-        self.source = source;
-        self.source_freq_slice = src_freq_sl;
         self.anchor = try mem.alloc(4, 256);
 
         var bus = try arena.VramArena.init(dev, 0, (16 * D + 256) * 4, .host_pinned);
@@ -495,11 +486,86 @@ pub const Native = struct {
             try dev.copyH2D(arenas[r].buf, shard_sl.offset, std.mem.sliceAsBytes(head_buf));
             ha[r] = .{ .base = bases, .head = shard_sl.va, .packed_va = try fr.floats(7 * D / 2), .keys = keys, .ids = short, .start = @intCast(r * head_chunk_rows) };
         }
-        for (&arenas, 0..) |*m, r| std.debug.print("[dspine2] rank={d} vram_used={d}\n", .{ r, m.usedBytes() + switch (r) {
-            0 => mem.usedBytes() + bus.usedBytes() + ep.buf.size,
-            3 => tail_mem.usedBytes() + key_mem.buf.size,
-            else => 0,
-        } });
+        self.slots[0] = .{
+            .source = source,
+            .source_freq_slice = src_freq_sl,
+            .l36_va = ep.buf.va + exchange + history,
+            .l32_va = ep.buf.va + exchange + history + picks,
+            .history_va = ep.buf.va + exchange,
+            .local_history = .{ banks[0].local_history, banks[1].local_history, banks[2].local_history, banks[3].local_history },
+            .bank_freq_slices = bank_freq_slices,
+        };
+        // Allocate per-slot capture rings for c=2..4 batched DSpine2 verification.
+        // Fits inside rank 0's existing slack vs rank 3 (0 MiB extra ds41MemFloor).
+        var extra_inited: usize = 0;
+        errdefer for (0..extra_inited) |ei| {
+            for (0..4) |r| self.extra_hist[ei][r].deinit(dev);
+            self.extra_r0[ei].deinit(dev);
+        };
+        for (1..MAX_SLOTS) |si| {
+            const ei = si - 1;
+            var r0a = try arena.VramArena.init(dev, 0, 264 * 1024 * 1024, .host_vram_bar);
+            errdefer r0a.deinit(dev);
+            for (1..4) |r| {
+                if (try dev.enablePeerAccess(0, @intCast(r), r0a.buf) != r0a.buf.va) return error.PeerMapping;
+            }
+            const sf_sl = try r0a.alloc(freq_rows * 64 * 4, 256);
+            const src_s = body.Window.Source{
+                .pre = .{
+                    (try r0a.alloc(captured * 4 * D * 4, 256)).va,
+                    (try r0a.alloc(captured * 4 * D * 4, 256)).va,
+                    (try r0a.alloc(captured * 4 * D * 4, 256)).va,
+                    (try r0a.alloc(captured * 4 * D * 4, 256)).va,
+                },
+                .post = (try r0a.alloc(captured * 4 * D * 4, 256)).va,
+                .gates = (try r0a.alloc(captured * 24 * 4, 256)).va,
+                .kv = .{
+                    (try r0a.alloc(captured * 256 * 4, 256)).va,
+                    (try r0a.alloc(captured * 256 * 4, 256)).va,
+                    (try r0a.alloc(captured * 256 * 4, 256)).va,
+                },
+                .freq = sf_sl.va,
+            };
+            const l36_s = (try r0a.alloc(picks, 256)).va;
+            const l32_s = (try r0a.alloc(picks, 256)).va;
+            const hist_va_s = (try r0a.alloc(history, 256)).va;
+            var hist_s: [4]arena.VramArena = undefined;
+            var lh_vas: [4]u64 = undefined;
+            var bf_sls: [4]arena.VramSlice = undefined;
+            var hr_init: usize = 0;
+            errdefer for (0..hr_init) |r| hist_s[r].deinit(dev);
+            for (0..4) |r| {
+                hist_s[r] = try arena.VramArena.init(dev, @intCast(r), 5 * 1024 * 1024, .device_uncached);
+                hr_init += 1;
+                lh_vas[r] = (try hist_s[r].alloc(3 * captured * 512 * 4, 256)).va;
+                bf_sls[r] = try hist_s[r].alloc(freq_rows * 64 * 4, 256);
+            }
+            self.extra_r0[ei] = r0a;
+            self.extra_hist[ei] = hist_s;
+            self.slots[si] = .{
+                .source = src_s,
+                .source_freq_slice = sf_sl,
+                .l36_va = l36_s,
+                .l32_va = l32_s,
+                .history_va = hist_va_s,
+                .local_history = lh_vas,
+                .bank_freq_slices = bf_sls,
+            };
+            extra_inited += 1;
+        }
+        self.extra_inited = extra_inited;
+        for (&arenas, 0..) |*m, r| {
+            var extra_b: usize = 0;
+            for (0..extra_inited) |ei| {
+                extra_b += self.extra_hist[ei][r].buf.size;
+                if (r == 0) extra_b += self.extra_r0[ei].buf.size;
+            }
+            std.debug.print("[dspine2] rank={d} vram_used={d}\n", .{ r, extra_b + m.usedBytes() + switch (r) {
+                0 => mem.usedBytes() + bus.usedBytes() + ep.buf.size,
+                3 => tail_mem.usedBytes() + key_mem.buf.size,
+                else => 0,
+            } });
+        }
         self.mem = mem;
         self.bus = bus;
         self.ep = ep;
@@ -508,7 +574,6 @@ pub const Native = struct {
         self.key_mem = key_mem;
         self.arenas = arenas;
         self.banks = banks;
-        self.bank_freq_slices = bank_freq_slices;
         self.window = window;
         self.network = network;
         self.ids = ids;
@@ -521,6 +586,10 @@ pub const Native = struct {
 
     pub fn destroy(self: *Native) void {
         const dev = self.dev;
+        for (0..self.extra_inited) |ei| {
+            for (0..4) |r| self.extra_hist[ei][r].deinit(dev);
+            self.extra_r0[ei].deinit(dev);
+        }
         for (0..4) |r| {
             dev.freeSignal(@intCast(r), self.sigs[r]);
             self.arenas[r].deinit(dev);
@@ -535,57 +604,76 @@ pub const Native = struct {
         a.destroy(self);
     }
 
-    fn ensureFreq(self: *Native, base: usize) !void {
-        if (self.freq_initialized and self.freq_valid_base == base) return;
+    pub fn slotWindowBase(self: *const Native, slot: usize) usize {
+        return self.slots[slot].window_base;
+    }
+
+    fn ensureFreqForSlot(self: *Native, slot: usize, base: usize) !void {
+        const ss = &self.slots[slot];
+        if (ss.freq_initialized and ss.freq_valid_base == base) return;
         const buf = try a.alloc(f32, freq_rows * loader.R);
         defer a.free(buf);
         try loader.computeCompressedRope(self.rope_cfg, base, freq_rows, buf);
         const bytes = std.mem.sliceAsBytes(buf);
-        try self.dev.copyH2D(self.mem.buf, self.source_freq_slice.offset, bytes);
+        const r0_buf = if (slot == 0) self.mem.buf else self.extra_r0[slot - 1].buf;
+        try self.dev.copyH2D(r0_buf, ss.source_freq_slice.offset, bytes);
         for (0..4) |r| {
-            try self.dev.copyH2D(self.arenas[r].buf, self.bank_freq_slices[r].offset, bytes);
+            const rb = if (slot == 0) self.arenas[r].buf else self.extra_hist[slot - 1][r].buf;
+            try self.dev.copyH2D(rb, ss.bank_freq_slices[r].offset, bytes);
         }
-        self.freq_valid_base = base;
-        self.freq_initialized = true;
+        ss.freq_valid_base = base;
+        ss.freq_initialized = true;
     }
 
     /// Reset the sliding capture ring for a new request of arbitrary length >= 128.
     pub fn resetForRequest(self: *Native, prompt_len: usize) !void {
-        if (prompt_len < window_rows) return error.InvalidD7;
-        self.prompt = prompt_len;
-        self.window_base = prompt_len - window_rows;
-        self.last = 0;
-        self.filled = @splat(0);
-        try self.ensureFreq(self.window_base);
+        return self.resetForRequestSlot(0, prompt_len);
+    }
+
+    pub fn resetForRequestSlot(self: *Native, slot: usize, prompt_len: usize) !void {
+        if (slot >= MAX_SLOTS or prompt_len < window_rows) return error.InvalidD7;
+        const ss = &self.slots[slot];
+        ss.prompt = prompt_len;
+        ss.window_base = prompt_len - window_rows;
+        ss.last = 0;
+        ss.filled = @splat(0);
+        try self.ensureFreqForSlot(slot, ss.window_base);
     }
 
     /// Slide the 648-slot capture ring down to keep only the trailing 128 live rows.
     /// Guarantees zero mid-layer slides and supports unbounded generation lengths.
-    fn slideWindow(self: *Native, count: usize) !void {
+    fn slideWindowForSlot(self: *Native, slot: usize, count: usize) !void {
+        const ss = &self.slots[slot];
         const shift = count - window_rows;
         if (shift < window_rows) return error.InvalidD7; // disjointness guard
         const dev = self.dev;
         inline for (0..4) |i| {
-            try self.network.copyTap(self.q, self.source.pre[i], self.source.pre[i] + shift * 4 * D * 4, window_rows * 4 * D * 4);
+            try self.network.copyTap(self.q, ss.source.pre[i], ss.source.pre[i] + shift * 4 * D * 4, window_rows * 4 * D * 4);
         }
-        try self.network.copyTap(self.q, self.source.post, self.source.post + shift * 4 * D * 4, window_rows * 4 * D * 4);
-        try self.network.copyTap(self.q, self.source.gates, self.source.gates + shift * 96, window_rows * 96);
+        try self.network.copyTap(self.q, ss.source.post, ss.source.post + shift * 4 * D * 4, window_rows * 4 * D * 4);
+        try self.network.copyTap(self.q, ss.source.gates, ss.source.gates + shift * 96, window_rows * 96);
         inline for (0..3) |i| {
-            try self.network.copyTap(self.q, self.source.kv[i], self.source.kv[i] + shift * 1024, window_rows * 1024);
+            try self.network.copyTap(self.q, ss.source.kv[i], ss.source.kv[i] + shift * 1024, window_rows * 1024);
         }
-        try self.network.copyTap(self.q, self.banks[0].l36, self.banks[0].l36 + shift * 2048, window_rows * 2048);
-        try self.network.copyTap(self.q, self.banks[0].l32, self.banks[0].l32 + shift * 2048, window_rows * 2048);
+        try self.network.copyTap(self.q, ss.l36_va, ss.l36_va + shift * 2048, window_rows * 2048);
+        try self.network.copyTap(self.q, ss.l32_va, ss.l32_va + shift * 2048, window_rows * 2048);
         try dev.submitBarrier(self.q, &.{}, &self.sig);
         try dev.waitSignal(self.q, &self.sig, 3_000_000_000);
-        std.mem.copyForwards(u16, self.filled[0..window_rows], self.filled[shift .. shift + window_rows]);
-        @memset(self.filled[window_rows..], 0);
-        self.window_base += shift;
-        self.last = 0;
-        try self.ensureFreq(self.window_base);
+        std.mem.copyForwards(u16, ss.filled[0..window_rows], ss.filled[shift .. shift + window_rows]);
+        @memset(ss.filled[window_rows..], 0);
+        ss.window_base += shift;
+        ss.last = 0;
+        try self.ensureFreqForSlot(slot, ss.window_base);
     }
 
     pub fn capture(self: *Native, q: hal.QueueHandle, name: []const u8, layer: usize, first: usize, src: u64, n: usize, stride: usize) !void {
-        const start = self.window_base;
+        return self.captureSlot(0, q, name, layer, first, src, n, stride);
+    }
+
+    pub fn captureSlot(self: *Native, slot: usize, q: hal.QueueHandle, name: []const u8, layer: usize, first: usize, src: u64, n: usize, stride: usize) !void {
+        if (slot >= MAX_SLOTS) return error.InvalidD7;
+        const ss = &self.slots[slot];
+        const start = ss.window_base;
         if (first < start or n == 0 or stride == 0 or n % stride != 0 or first + n / stride > start + captured) return error.InvalidD7;
         const index: usize = if (std.mem.eql(u8, name, "pre")) switch (layer) {
             21 => 0,
@@ -600,37 +688,67 @@ pub const Native = struct {
         };
         if (stride != expected) return error.InvalidD7;
         const dst = switch (index) {
-            0...3 => self.source.pre[index],
-            4 => self.source.post,
-            5 => self.source.gates,
-            6...8 => self.source.kv[index - 6],
-            9 => self.banks[0].l36,
-            else => self.banks[0].l32,
+            0...3 => ss.source.pre[index],
+            4 => ss.source.post,
+            5 => ss.source.gates,
+            6...8 => ss.source.kv[index - 6],
+            9 => ss.l36_va,
+            else => ss.l32_va,
         };
         const off = first - start;
         try self.network.copyTap(q, dst + off * stride, src, n);
-        for (self.filled[off..][0 .. n / stride]) |*m| {
+        for (ss.filled[off..][0 .. n / stride]) |*m| {
             if (index == 0) m.* = 0;
             m.* |= @as(u16, 1) << @intCast(index);
         }
     }
 
-    pub fn draft(self: *Native, pos: usize, token: u32, global: [4]u64, ordered: bool, floor: u8) !d7.Draft {
-        if (pos < self.prompt or token >= V or
-            (if (self.last == 0) pos < self.window_base + window_rows else pos <= self.last or pos > self.last + 8)) return error.InvalidD7;
-        var count = pos - self.window_base;
+    pub fn draft(self: *Native, pos: usize, token: u32, global: [4]u64) ![7]u32 {
+        return self.draftSlotRkv(0, pos, token, global, @splat(0), 0, 1024, 0);
+    }
+
+    pub fn draftRkv(self: *Native, pos: usize, token: u32, global: [4]u64, sink: [4]u64, kv_mode: u32, row_bytes: u32, sink_rows: u32) ![7]u32 {
+        return self.draftSlotRkv(0, pos, token, global, sink, kv_mode, row_bytes, sink_rows);
+    }
+
+    pub fn draftSlotRkv(self: *Native, slot: usize, pos: usize, token: u32, global: [4]u64, sink: [4]u64, kv_mode: u32, row_bytes: u32, sink_rows: u32) ![7]u32 {
+        return (try self.draftPrefix(slot, pos, token, global, sink, kv_mode, row_bytes, sink_rows, 0)).ids;
+    }
+
+    pub fn draftPrefix(self: *Native, slot: usize, pos: usize, token: u32, global: [4]u64, sink: [4]u64, kv_mode: u32, row_bytes: u32, sink_rows: u32, floor: u8) !d7.Draft {
+        if (slot >= MAX_SLOTS) return error.InvalidD7;
+        const ss = &self.slots[slot];
+        if (pos < ss.prompt or token >= V or
+            (if (ss.last == 0) pos < ss.window_base + window_rows else pos <= ss.last or pos > ss.last + 8)) return error.InvalidD7;
+        var count = pos - ss.window_base;
         if (count >= captured - 16) {
-            try self.slideWindow(count);
-            count = pos - self.window_base;
+            try self.slideWindowForSlot(slot, count);
+            count = pos - ss.window_base;
         }
-        for (self.filled[count - window_rows .. count]) |m| if (m != 2047) return error.IncompleteD7Window;
-        for (&self.banks, global) |*bank, ptr| bank.source = ptr;
+        for (ss.filled[count - window_rows .. count]) |m| if (m != 2047) return error.IncompleteD7Window;
+        for (&self.banks, global, sink, 0..) |*bank, ptr, sptr, r| {
+            bank.local_history = ss.local_history[r];
+            bank.freq = ss.bank_freq_slices[r].va;
+            bank.l36 = ss.l36_va;
+            bank.l32 = ss.l32_va;
+            bank.source = ptr;
+            bank.sink = sptr;
+            bank.kv_mode = kv_mode;
+            bank.row_bytes = row_bytes;
+            bank.sink_rows = sink_rows;
+        }
         const dev = self.dev;
         const now = @import("util").common.nowNs;
         const started = now();
         try self.mem.copyIn(dev, self.anchor, std.mem.asBytes(&token));
-        if (self.last == 0) for (0..15) |prefix| try self.window.extend(&self.network, self.source, prefix * 8);
-        const in = try self.window.prepare(&self.network, self.source, self.banks, count, @intCast(pos), self.anchor.va);
+        // Each slot owns its own window.history slice, so switching slots in c=2..4
+        // batched DSpine2 mode never replays the 15-block prefix.
+        self.window.history = ss.history_va;
+        if (ss.last == 0) {
+            const base_row = count - window_rows;
+            for (0..15) |prefix| try self.window.extend(&self.network, ss.source, base_row + prefix * 8);
+        }
+        const in = try self.window.prepare(&self.network, ss.source, self.banks, count, @intCast(pos), self.anchor.va);
         try self.network.submit(in, self.bus.buf.va, &self.sig);
         try dev.waitSignal(self.q, &self.sig, 3_000_000_000);
         const projected = now();
@@ -640,7 +758,7 @@ pub const Native = struct {
         for (0..4) |r| try dev.waitSignal(self.qs[r], &self.sigs[r], 3_000_000_000);
         const selected = now();
         try dev.launch(self.qs[3], self.hk[3].select, 7, 512, self.ha[3], null);
-        const scored = d7.scoreDraft(ordered, self.kernels.pick_scored != null, floor);
+        const scored = d7.scoreDraft(kv_mode == 0, self.kernels.pick_scored != null, floor);
         try self.kernels.submit(dev, self.qs[3], self.args, scored, &self.sigs[3]);
         try dev.waitSignal(self.qs[3], &self.sigs[3], 3_000_000_000);
         const ended = now();
@@ -649,7 +767,7 @@ pub const Native = struct {
         try self.tail_mem.copyOut(dev, bytes, self.ids);
         for (packet.ids) |id| if (id >= V) return error.InvalidD7;
         self.timing = .{ projected - started, selected - projected, ended - selected, now() - ended };
-        self.last = pos;
+        ss.last = pos;
         return packet.draft(scored, floor);
     }
 };

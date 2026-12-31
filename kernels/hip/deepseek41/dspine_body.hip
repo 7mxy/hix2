@@ -4,6 +4,7 @@
 #include "hix2_kir_math.h"
 #include "hix2_kir_mma.h"
 #include "hix2_kir_reduce.h"
+#include "hix2_kir_rkv.h"
 using namespace hix2_kir;
 namespace {
 constexpr int D=5120,B=8,T=256,I=2304;
@@ -535,4 +536,24 @@ OP(global_kv){
     unsigned i=idx(),r=i/512;
     auto indices=ids(a.x);
     a.o[i]=r<indices[0]?float(halfptr(a.w)[indices[1+r]*512+i%512]):0.f;
+}
+OP(global_kv_rkv){
+    const unsigned r=blockIdx.x;
+    const unsigned g=blockIdx.y*8u+(tid()>>5);
+    const unsigned lane=tid()&31u;
+    const unsigned d=g*32u+lane;
+    auto indices=ids(a.x);
+    if(r>=indices[0]){a.o[r*512u+d]=0.f;return;}
+    const unsigned crow=indices[1u+r];
+    if(a.p!=0&&crow<a.m){
+        a.o[r*512u+d]=float(halfptr(a.p)[crow*512u+d]);
+        return;
+    }
+    G_CPTR(uint8_t) rec=reinterpret_cast<G_CPTR(uint8_t)>(reinterpret_cast<uint64_t>(a.w))+static_cast<uint64_t>(crow)*a.k;
+    if(g<14u){
+        const float y=rkv_decode_group32(lane,g,448u,a.flag,rec);
+        a.o[r*512u+d]=rkv_fwht32_inv(y,lane,g);
+    }else{
+        a.o[r*512u+d]=float(reinterpret_cast<G_CPTR(_Float16)>(rec+480u)[(g-14u)*32u+lane]);
+    }
 }

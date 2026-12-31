@@ -408,10 +408,41 @@ pub const TargetTables = struct {
     head_s: []const f32,
     head_signs: []const u32,
 
-    pub fn open(allocator: std.mem.Allocator, model_dir: []const u8) !TargetTables {
-        const p1 = try std.fmt.allocPrint(allocator, "{s}/model-00001-of-00054.safetensors", .{model_dir});
+    pub fn open(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) !TargetTables {
+        // Resolve shard filenames from model.safetensors.index.json when present; fall back to
+        // the canonical single-shard/2-shard names only if no index exists.
+        var p1: []u8 = undefined;
+        var p2: []u8 = undefined;
+        var resolved = false;
+        const idx_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors.index.json", .{model_dir});
+        defer allocator.free(idx_path);
+        if (std.Io.Dir.cwd().readFileAlloc(io, idx_path, allocator, .limited(16 * 1024 * 1024))) |idx_bytes| {
+            defer allocator.free(idx_bytes);
+            if (std.json.parseFromSlice(std.json.Value, allocator, idx_bytes, .{})) |parsed_val| {
+                var parsed = parsed_val;
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    if (parsed.value.object.get("weight_map")) |wm| {
+                        if (wm == .object) {
+                            const s1 = wm.object.get("embed.weight.q");
+                            const s2 = wm.object.get("head.weight.q");
+                            if (s1 != null and s1.? == .string and s2 != null and s2.? == .string) {
+                                p1 = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ model_dir, s1.?.string });
+                                errdefer allocator.free(p1);
+                                p2 = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ model_dir, s2.?.string });
+                                resolved = true;
+                            }
+                        }
+                    }
+                }
+            } else |_| {}
+        } else |_| {}
+        if (!resolved) {
+            p1 = try std.fmt.allocPrint(allocator, "{s}/model-00001-of-00054.safetensors", .{model_dir});
+            errdefer allocator.free(p1);
+            p2 = try std.fmt.allocPrint(allocator, "{s}/model-00002-of-00054.safetensors", .{model_dir});
+        }
         defer allocator.free(p1);
-        const p2 = try std.fmt.allocPrint(allocator, "{s}/model-00002-of-00054.safetensors", .{model_dir});
         defer allocator.free(p2);
         var f1 = try safetensors.SafetensorsFile.open(allocator, p1);
         errdefer f1.deinit();

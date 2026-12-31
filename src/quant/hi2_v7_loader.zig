@@ -123,6 +123,7 @@ pub const Hi2V7Kernels = struct {
     gemv_dense_sk8: ?hal.KernelDesc = null,
     gemv_dense_sk16_soa_fma: ?hal.KernelDesc = null,
     gemv_dense_sk16_aos_exp_fma: ?hal.KernelDesc = null,
+    gemv_dense_sk16_aos_magic: ?hal.KernelDesc = null,
     gemm_dense_nax_64x64_bk128: ?hal.KernelDesc = null,
     gemm_dense_nax_64x64_bk64_exp: ?hal.KernelDesc = null,
     apply_epilogue: hal.KernelDesc,
@@ -278,6 +279,7 @@ pub const Hi2V7Kernels = struct {
         const gemv_dense_sk8 = if (is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_dense_sk8") catch null else null;
         const gemv_dense_sk16_soa_fma = if (is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_dense_sk16_soa_fma") catch null else null;
         const gemv_dense_sk16_aos_exp_fma = if (is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_dense_sk16_aos_exp_fma") catch null else null;
+        const gemv_dense_sk16_aos_magic = if (is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_dense_sk16_aos_magic") catch null else null;
         const gemm_dense_nax_64x64_bk128 = if (is_metal) device.getKernel(v7_mod, "hix2_v7_gemm_dense_nax_64x64_bk128") catch null else null;
         const gemm_dense_nax_64x64_bk64_exp = if (is_metal) device.getKernel(v7_mod, "hix2_v7_gemm_dense_nax_64x64_bk64_exp") catch null else null;
         return .{
@@ -309,6 +311,7 @@ pub const Hi2V7Kernels = struct {
             .gemv_dense_sk8 = gemv_dense_sk8,
             .gemv_dense_sk16_soa_fma = gemv_dense_sk16_soa_fma,
             .gemv_dense_sk16_aos_exp_fma = gemv_dense_sk16_aos_exp_fma,
+            .gemv_dense_sk16_aos_magic = gemv_dense_sk16_aos_magic,
             .gemm_dense_nax_64x64_bk128 = gemm_dense_nax_64x64_bk128,
             .gemm_dense_nax_64x64_bk64_exp = gemm_dense_nax_64x64_bk64_exp,
             .apply_epilogue = try device.getKernel(v7_mod, "hix2_v7_apply_epilogue"),
@@ -1304,7 +1307,15 @@ pub fn launchMatmulWithScratch(
                 (mat.uniform_cid == 5 or mat.uniform_cid == 6 or mat.uniform_cid == 17) and
                 k.gemv_dense_sk16_aos_exp_fma != null and
                 mat.blk_k == 64 and
+                (mat.rows & 15) == 0 and (mat.cols & 63) == 0 and
+                (args.x_i8_va & 7) == 0 and (x_stride & 7) == 0;
+            const use_dense_sk16_aos_magic = use_gemv and k.is_metal and !is_soa and
+                (mat.uniform_cid == 2 or mat.uniform_cid == 5 or mat.uniform_cid == 6 or
+                    mat.uniform_cid == 17 or mat.uniform_cid == 18) and
+                k.gemv_dense_sk16_aos_magic != null and
+                mat.blk_k == 0 and
                 (mat.rows & 15) == 0 and (mat.cols & 15) == 0 and
+                mat.cols <= 6656 and
                 (args.x_i8_va & 7) == 0 and (x_stride & 7) == 0;
             const use_dense_sk16_soa = use_gemv and k.is_metal and is_soa and
                 (mat.uniform_cid == 5 or mat.uniform_cid == 6 or mat.uniform_cid == 17) and
@@ -1342,6 +1353,8 @@ pub fn launchMatmulWithScratch(
                 (mat.cols & 127) == 0;
             kd = if (use_dense_sk16_aos_exp)
                 k.gemv_dense_sk16_aos_exp_fma.?
+            else if (use_dense_sk16_aos_magic)
+                k.gemv_dense_sk16_aos_magic.?
             else if (use_dense_sk16_soa)
                 k.gemv_dense_sk16_soa_fma.?
             else if (use_dense_sk8)
@@ -1373,7 +1386,12 @@ pub fn launchMatmulWithScratch(
                 else => return error.UnsupportedHi2V7Codec,
             };
 
-            if (use_dense_sk16_aos_exp or use_dense_sk16_soa) {
+            if (use_dense_sk16_aos_magic) {
+                const rpt: u32 = if (mat.uniform_cid == 2 or mat.uniform_cid == 5) 4 else 2;
+                const n_rt: u32 = mat.rows / 16;
+                grid = .{ (n_rt + rpt - 1) / rpt, mc, 1 };
+                block = .{ 512, 1, 1 };
+            } else if (use_dense_sk16_aos_exp or use_dense_sk16_soa) {
                 grid = .{ mat.rows / 16, mc, 1 };
                 block = .{ 512, 1, 1 };
             } else if (use_dense_sk8) {

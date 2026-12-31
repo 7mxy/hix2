@@ -54,6 +54,10 @@ pub const Bank = struct {
     nkeys: u64,
     freq: u64,
     source: u64,
+    sink: u64 = 0,
+    kv_mode: u32 = 0,
+    row_bytes: u32 = 1024,
+    sink_rows: u32 = 0,
     l36: u64,
     l32: u64,
 };
@@ -122,7 +126,11 @@ pub const Window = struct {
             bank.stride = self.capacity * 512 * 4;
             bank.freq += count * 64 * 4;
             try body.dev.launch(rank.q, rank.k.pick, 1, 256, Op{ .o = bank.nkeys, .x = bank.l36 + (count - 1) * 512 * 4, .w = bank.l32 + (count - 1) * 512 * 4, .n = pos }, null);
-            try body.dev.launchEx(rank.q, rank.k.global_kv, .{ 768 * 512 / 256, 1, 1 }, .{ 256, 1, 1 }, 0, Op{ .o = bank.global, .x = bank.nkeys, .w = bank.source }, null, .{ .flush_doorbell = true });
+            if (bank.kv_mode != 0) {
+                try body.dev.launchEx(rank.q, rank.k.global_kv_rkv, .{ 768, 2, 1 }, .{ 256, 1, 1 }, 0, Op{ .o = bank.global, .x = bank.nkeys, .w = bank.source, .p = bank.sink, .k = bank.row_bytes, .m = bank.sink_rows, .flag = bank.kv_mode }, null, .{ .flush_doorbell = true });
+            } else {
+                try body.dev.launchEx(rank.q, rank.k.global_kv, .{ 768 * 512 / 256, 1, 1 }, .{ 256, 1, 1 }, 0, Op{ .o = bank.global, .x = bank.nkeys, .w = bank.source }, null, .{ .flush_doorbell = true });
+            }
         }
         try self.extend(body, src, count - B);
         return .{ .context = self.state + (B - 1) * D * 4, .anchor = anchor, .banks = local, .freq = src.freq + count * 64 * 4 };
@@ -173,7 +181,7 @@ pub const ExpertSlice = struct {
     }
 };
 
-const RankKernels = struct { core: K, core_out: K, pick: K, global_kv: K, linear: K, rope: K, score: K, prob: K, value: K, gather: K, expert: K, act: K, scatter: K };
+const RankKernels = struct { core: K, core_out: K, pick: K, global_kv: K, global_kv_rkv: K, linear: K, rope: K, score: K, prob: K, value: K, gather: K, expert: K, act: K, scatter: K };
 const Rank = struct {
     corehead: u64,
     fuse: u64,
@@ -200,7 +208,7 @@ const Rank = struct {
             }
         }
         const x = try f.floats(B * D + 256);
-        return .{ .corehead = try f.shard("corehead", r), .fuse = try f.shard("fuse", r), .ctx_down = try f.shard("ctx_down", r), .query = try f.floats(B * 8192), .rot = try f.floats(B * 8192), .prob = try f.floats(128 * 904), .k = try bundle.loadRequired(RankKernels, device, md, .{ .core = "d7_core", .core_out = "d7_core_out", .linear = "d7_linear", .rope = "d7_rope", .pick = "d7_union", .global_kv = "d7_global_kv", .score = "d7_att_score", .prob = "d7_att_prob", .value = "d7_att_value", .gather = "d7_expert_in", .expert = "d7_expert", .act = "d7_swiglu", .scatter = "d7_expert_out" }), .weights = weights, .q = q, .sig = sig, .x = x, .route = x + B * D * 4, .gate = try f.floats(24 * I), .up = try f.floats(24 * I), .act = try f.floats(24 * I), .out = try f.floats(24 * D) };
+        return .{ .corehead = try f.shard("corehead", r), .fuse = try f.shard("fuse", r), .ctx_down = try f.shard("ctx_down", r), .query = try f.floats(B * 8192), .rot = try f.floats(B * 8192), .prob = try f.floats(128 * 904), .k = try bundle.loadRequired(RankKernels, device, md, .{ .core = "d7_core", .core_out = "d7_core_out", .linear = "d7_linear", .rope = "d7_rope", .pick = "d7_union", .global_kv = "d7_global_kv", .global_kv_rkv = "d7_global_kv_rkv", .score = "d7_att_score", .prob = "d7_att_prob", .value = "d7_att_value", .gather = "d7_expert_in", .expert = "d7_expert", .act = "d7_swiglu", .scatter = "d7_expert_out" }), .weights = weights, .q = q, .sig = sig, .x = x, .route = x + B * D * 4, .gate = try f.floats(24 * I), .up = try f.floats(24 * I), .act = try f.floats(24 * I), .out = try f.floats(24 * D) };
     }
     fn attention(self: *const Rank, dev: hal.DeviceHAL, rank: u32, layer: usize, src: u64, dst: u64, in: Bank) !void {
         const w = self.weights[layer];

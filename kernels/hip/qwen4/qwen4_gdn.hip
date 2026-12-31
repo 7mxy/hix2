@@ -1223,58 +1223,110 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
             s_m[i][j] = 0.0f;
         }
     } else {
-        const uint32_t i0 = wave;
-        const uint32_t j = lane;
-        const uint32_t sw_j = (j & 7u) * 4u;
-        float dot_qk[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        float dot_kk[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        // Folded 2x2 lower-triangular bijection with 2-way K-split across lane pairs:
+        // (r in 0..7, c in 0..15) -> (c <= r) ? (r, c) : (15 - r, 15 - c) covers all
+        // 120 off-diagonal 2x2 tiles plus diagonal tiles 0..7 with zero divergent
+        // branches, 2x fewer dot2 ops, and 3.3x fewer LDS reads than 1x4 row mapping.
+        const uint32_t tile_id = tid >> 1;
+        const uint32_t ks = tid & 1u;
+        const uint32_t r_f = tile_id >> 4;
+        const uint32_t c_f = tile_id & 15u;
+        const bool flip = (c_f > r_f);
+        const uint32_t tr = flip ? (15u - r_f) : r_f;
+        const uint32_t tc = flip ? (15u - c_f) : c_f;
+        const uint32_t i0 = tr * 2u, i1 = i0 + 1u;
+        const uint32_t j0 = tc * 2u, j1 = j0 + 1u;
+        const uint32_t sw_i0 = (i0 & 7u) * 4u, sw_i1 = (i1 & 7u) * 4u;
+        const uint32_t sw_j0 = (j0 & 7u) * 4u, sw_j1 = (j1 & 7u) * 4u;
+
+        float qk00 = 0.0f, qk01 = 0.0f, qk10 = 0.0f, qk11 = 0.0f;
+        float kk00 = 0.0f, kk01 = 0.0f, kk10 = 0.0f, kk11 = 0.0f;
         #pragma nounroll
-        for (uint32_t p = 0u; p < 16u; p += 2u) {
-            const uint32_t kw0 = p * 4u;
-            const uint32_t kw1 = (p + 1u) * 4u;
-            const uint4 kj0 = *reinterpret_cast<const uint4*>(&smem.qk.s_kh2[j][kw0 ^ sw_j]);
-            const uint4 kj1 = *reinterpret_cast<const uint4*>(&smem.qk.s_kh2[j][kw1 ^ sw_j]);
+        for (uint32_t p = ks; p < 16u; p += 2u) {
+            const uint32_t kw = p * 4u;
+            const uint4 q0 = *reinterpret_cast<const uint4*>(&smem.qk.s_qh2[i0][kw ^ sw_i0]);
+            const uint4 q1 = *reinterpret_cast<const uint4*>(&smem.qk.s_qh2[i1][kw ^ sw_i1]);
+            const uint4 ki0 = *reinterpret_cast<const uint4*>(&smem.qk.s_kh2[i0][kw ^ sw_i0]);
+            const uint4 ki1 = *reinterpret_cast<const uint4*>(&smem.qk.s_kh2[i1][kw ^ sw_i1]);
+            const uint4 kj0 = *reinterpret_cast<const uint4*>(&smem.qk.s_kh2[j0][kw ^ sw_j0]);
+            const uint4 kj1 = *reinterpret_cast<const uint4*>(&smem.qk.s_kh2[j1][kw ^ sw_j1]);
+
+            qk00 = hix2_dot2_u32(q0.x, kj0.x, qk00); qk01 = hix2_dot2_u32(q0.x, kj1.x, qk01);
+            qk10 = hix2_dot2_u32(q1.x, kj0.x, qk10); qk11 = hix2_dot2_u32(q1.x, kj1.x, qk11);
+            kk00 = hix2_dot2_u32(ki0.x, kj0.x, kk00); kk01 = hix2_dot2_u32(ki0.x, kj1.x, kk01);
+            kk10 = hix2_dot2_u32(ki1.x, kj0.x, kk10); kk11 = hix2_dot2_u32(ki1.x, kj1.x, kk11);
+
+            qk00 = hix2_dot2_u32(q0.y, kj0.y, qk00); qk01 = hix2_dot2_u32(q0.y, kj1.y, qk01);
+            qk10 = hix2_dot2_u32(q1.y, kj0.y, qk10); qk11 = hix2_dot2_u32(q1.y, kj1.y, qk11);
+            kk00 = hix2_dot2_u32(ki0.y, kj0.y, kk00); kk01 = hix2_dot2_u32(ki0.y, kj1.y, kk01);
+            kk10 = hix2_dot2_u32(ki1.y, kj0.y, kk10); kk11 = hix2_dot2_u32(ki1.y, kj1.y, kk11);
+
+            qk00 = hix2_dot2_u32(q0.z, kj0.z, qk00); qk01 = hix2_dot2_u32(q0.z, kj1.z, qk01);
+            qk10 = hix2_dot2_u32(q1.z, kj0.z, qk10); qk11 = hix2_dot2_u32(q1.z, kj1.z, qk11);
+            kk00 = hix2_dot2_u32(ki0.z, kj0.z, kk00); kk01 = hix2_dot2_u32(ki0.z, kj1.z, kk01);
+            kk10 = hix2_dot2_u32(ki1.z, kj0.z, kk10); kk11 = hix2_dot2_u32(ki1.z, kj1.z, kk11);
+
+            qk00 = hix2_dot2_u32(q0.w, kj0.w, qk00); qk01 = hix2_dot2_u32(q0.w, kj1.w, qk01);
+            qk10 = hix2_dot2_u32(q1.w, kj0.w, qk10); qk11 = hix2_dot2_u32(q1.w, kj1.w, qk11);
+            kk00 = hix2_dot2_u32(ki0.w, kj0.w, kk00); kk01 = hix2_dot2_u32(ki0.w, kj1.w, kk01);
+            kk10 = hix2_dot2_u32(ki1.w, kj0.w, kk10); kk11 = hix2_dot2_u32(ki1.w, kj1.w, kk11);
+        }
+        qk00 += __shfl_xor(qk00, 1, 32); qk01 += __shfl_xor(qk01, 1, 32);
+        qk10 += __shfl_xor(qk10, 1, 32); qk11 += __shfl_xor(qk11, 1, 32);
+        kk00 += __shfl_xor(kk00, 1, 32); kk01 += __shfl_xor(kk01, 1, 32);
+        kk10 += __shfl_xor(kk10, 1, 32); kk11 += __shfl_xor(kk11, 1, 32);
+
+        auto store_pm = [&](uint32_t row, uint32_t col, float qk, float kk) __attribute__((always_inline)) {
+            if (col > row) return;
+            if (row < c_len) {
+                const float dec = expf(fminf(s_g[row] - s_g[col], 0.0f));
+                const float ikc = s_inv_k[col];
+                s_p[row][col] = dec * s_inv_q[row] * ikc * qk;
+                s_m[row][col] = (col < row) ? (s_beta[row] * dec * s_inv_k[row] * ikc * kk) : 0.0f;
+            } else {
+                s_p[row][col] = 0.0f;
+                s_m[row][col] = 0.0f;
+            }
+        };
+        if (ks == 0u) {
+            store_pm(i0, j0, qk00, kk00);
+            store_pm(i0, j1, qk01, kk01);
+            store_pm(i1, j0, qk10, kk10);
+            store_pm(i1, j1, qk11, kk11);
+        }
+        // Remaining 8 diagonal 2x2 tiles (tr=tc in 8..15, rows 16..31): one wave per tile.
+        {
+            const uint32_t t_d = 8u + wave;
+            const uint32_t d0 = t_d * 2u, d1 = d0 + 1u;
+            const uint32_t sw_d0 = (d0 & 7u) * 4u, sw_d1 = (d1 & 7u) * 4u;
+            const uint32_t kw = lane * 2u;
+            const uint2 q0 = *reinterpret_cast<const uint2*>(&smem.qk.s_qh2[d0][kw ^ sw_d0]);
+            const uint2 q1 = *reinterpret_cast<const uint2*>(&smem.qk.s_qh2[d1][kw ^ sw_d1]);
+            const uint2 k0 = *reinterpret_cast<const uint2*>(&smem.qk.s_kh2[d0][kw ^ sw_d0]);
+            const uint2 k1 = *reinterpret_cast<const uint2*>(&smem.qk.s_kh2[d1][kw ^ sw_d1]);
+            float p00 = hix2_dot2_u32(q0.y, k0.y, hix2_dot2_u32(q0.x, k0.x, 0.0f));
+            float p11 = hix2_dot2_u32(q1.y, k1.y, hix2_dot2_u32(q1.x, k1.x, 0.0f));
+            float p10 = hix2_dot2_u32(q1.y, k0.y, hix2_dot2_u32(q1.x, k0.x, 0.0f));
+            float m10 = hix2_dot2_u32(k1.y, k0.y, hix2_dot2_u32(k1.x, k0.x, 0.0f));
             #pragma unroll
-            for (uint32_t r = 0u; r < 4u; ++r) {
-                const uint32_t i = i0 + r * 8u;
-                if (j <= i && i < c_len) {
-                    const uint32_t sw_i = (i & 7u) * 4u;
-                    const uint4 qi0 = *reinterpret_cast<const uint4*>(&smem.qk.s_qh2[i][kw0 ^ sw_i]);
-                    const uint4 qi1 = *reinterpret_cast<const uint4*>(&smem.qk.s_qh2[i][kw1 ^ sw_i]);
-                    dot_qk[r] = hix2_dot2_u32(qi0.x, kj0.x, dot_qk[r]);
-                    dot_qk[r] = hix2_dot2_u32(qi0.y, kj0.y, dot_qk[r]);
-                    dot_qk[r] = hix2_dot2_u32(qi0.z, kj0.z, dot_qk[r]);
-                    dot_qk[r] = hix2_dot2_u32(qi0.w, kj0.w, dot_qk[r]);
-                    dot_qk[r] = hix2_dot2_u32(qi1.x, kj1.x, dot_qk[r]);
-                    dot_qk[r] = hix2_dot2_u32(qi1.y, kj1.y, dot_qk[r]);
-                    dot_qk[r] = hix2_dot2_u32(qi1.z, kj1.z, dot_qk[r]);
-                    dot_qk[r] = hix2_dot2_u32(qi1.w, kj1.w, dot_qk[r]);
-                    if (j < i) {
-                        const uint4 ki0 = *reinterpret_cast<const uint4*>(&smem.qk.s_kh2[i][kw0 ^ sw_i]);
-                        const uint4 ki1 = *reinterpret_cast<const uint4*>(&smem.qk.s_kh2[i][kw1 ^ sw_i]);
-                        dot_kk[r] = hix2_dot2_u32(ki0.x, kj0.x, dot_kk[r]);
-                        dot_kk[r] = hix2_dot2_u32(ki0.y, kj0.y, dot_kk[r]);
-                        dot_kk[r] = hix2_dot2_u32(ki0.z, kj0.z, dot_kk[r]);
-                        dot_kk[r] = hix2_dot2_u32(ki0.w, kj0.w, dot_kk[r]);
-                        dot_kk[r] = hix2_dot2_u32(ki1.x, kj1.x, dot_kk[r]);
-                        dot_kk[r] = hix2_dot2_u32(ki1.y, kj1.y, dot_kk[r]);
-                        dot_kk[r] = hix2_dot2_u32(ki1.z, kj1.z, dot_kk[r]);
-                        dot_kk[r] = hix2_dot2_u32(ki1.w, kj1.w, dot_kk[r]);
-                    }
-                }
+            for (int off = 16; off >= 1; off >>= 1) {
+                p00 += __shfl_xor(p00, off, 32);
+                p11 += __shfl_xor(p11, off, 32);
+                p10 += __shfl_xor(p10, off, 32);
+                m10 += __shfl_xor(m10, off, 32);
+            }
+            if (lane == 0u) {
+                store_pm(d0, d0, p00, 0.0f);
+                store_pm(d1, d0, p10, m10);
+                store_pm(d1, d1, p11, 0.0f);
             }
         }
-        const float inv_kj = s_inv_k[j];
-        #pragma unroll
-        for (uint32_t r = 0u; r < 4u; ++r) {
-            const uint32_t i = i0 + r * 8u;
-            if (j <= i && i < c_len) {
-                const float dec = expf(fminf(s_g[i] - s_g[j], 0.0f));
-                s_p[i][j] = dec * s_inv_q[i] * inv_kj * dot_qk[r];
-                s_m[i][j] = (j < i) ? (s_beta[i] * dec * s_inv_k[i] * inv_kj * dot_kk[r]) : 0.0f;
-            } else {
-                s_p[i][j] = 0.0f;
-                s_m[i][j] = 0.0f;
+        // Clear strictly upper triangle read by subsequent lower-tri loops up to j_end.
+        for (uint32_t idx = tid; idx < 1024u; idx += 256u) {
+            const uint32_t rr = idx >> 5, cc = idx & 31u;
+            if (cc > rr) {
+                s_p[rr][cc] = 0.0f;
+                s_m[rr][cc] = 0.0f;
             }
         }
     }

@@ -134,20 +134,90 @@ pub const NumaSlab = struct {
     }
 };
 
+pub const MlockStatus = enum {
+    locked,
+    skipped_null,
+    skipped_empty,
+    skipped_overflow,
+    skipped_unsupported,
+    denied_limit_or_perm,
+    failed_errno,
+};
+
+pub const MlockSpan = struct {
+    start: usize,
+    len: usize,
+};
+
+pub const MlockResult = struct {
+    ok: bool = false,
+    status: MlockStatus = .skipped_unsupported,
+    locked_bytes: usize = 0,
+    err_code: u16 = 0,
+};
+
+/// Overflow-safe page-aligned `[start, start + len)` covering `[addr, addr + len)`.
+/// Returns `null` for null/empty ranges, non-power-of-two page sizes, or address overflow.
+pub fn pageAlignedMlockSpan(addr: usize, len: usize, page_size: usize) ?MlockSpan {
+    if (addr == 0 or len == 0 or page_size == 0 or !std.math.isPowerOfTwo(page_size)) return null;
+    const mask = page_size - 1;
+    const start = addr & ~mask;
+    const raw_end = std.math.add(usize, addr, len) catch return null;
+    const end = std.math.add(usize, raw_end, mask) catch return null;
+    const aligned_end = end & ~mask;
+    if (aligned_end <= start) return null;
+    return .{ .start = start, .len = aligned_end - start };
+}
+
+/// Canonical targeted `mlock(2)` helper for pinned host PLE, Engram, host_embed, and KV mirrors.
+/// Gracefully reports `RLIMIT_MEMLOCK` / permission / unsupported-OS status without failing startup.
+pub fn tryMlockRegion(ptr: ?*const anyopaque, len: usize) MlockResult {
+    const addr = if (ptr) |p| @intFromPtr(p) else return .{ .status = .skipped_null };
+    if (len == 0) return .{ .status = .skipped_empty };
+    const span = pageAlignedMlockSpan(addr, len, PAGE_4K_BYTES) orelse return .{ .status = .skipped_overflow };
+    if (comptime !is_linux) return .{ .status = .skipped_unsupported };
+    const rc = linux.syscall2(.mlock, span.start, span.len);
+    const e = linux.errno(rc);
+    if (e == .SUCCESS) {
+        return .{ .ok = true, .status = .locked, .locked_bytes = span.len };
+    }
+    const status: MlockStatus = switch (e) {
+        .PERM, .NOMEM => .denied_limit_or_perm,
+        else => .failed_errno,
+    };
+    return .{ .status = status, .err_code = @intCast(@backingInt(e)) };
+}
+
+/// Releases a region previously locked with `tryMlockRegion`.
+pub fn tryMunlockRegion(ptr: ?*const anyopaque, len: usize) void {
+    const addr = if (ptr) |p| @intFromPtr(p) else return;
+    const span = pageAlignedMlockSpan(addr, len, PAGE_4K_BYTES) orelse return;
+    if (comptime !is_linux) return;
+    _ = linux.syscall2(.munlock, span.start, span.len);
+}
+
+/// Formats a concise graceful warning when `tryMlockRegion` could not pin a host region.
+pub fn formatMlockWarning(buf: []u8, label: []const u8, res: MlockResult, rlimit_cur: u64) []const u8 {
+    if (res.ok) return "";
+    if (rlimit_cur == std.math.maxInt(u64)) {
+        return std.fmt.bufPrint(buf, "[WARN] {s} mlock skipped ({s}, errno={d}, RLIMIT_MEMLOCK=unlimited)", .{
+            label, @tagName(res.status), res.err_code,
+        }) catch "[WARN] mlock skipped";
+    }
+    return std.fmt.bufPrint(buf, "[WARN] {s} mlock skipped ({s}, errno={d}, RLIMIT_MEMLOCK={d}B)", .{
+        label, @tagName(res.status), res.err_code, rlimit_cur,
+    }) catch "[WARN] mlock skipped";
+}
+
 /// Attempts Linux `mlock(2)` on the exact page-aligned range `[ptr, ptr + len)`.
-/// Returns `true` on success; returns `false` on non-Linux or when denied (`EPERM`/`ENOMEM`).
+/// Thin wrapper over `tryMlockRegion`; returns `false` on non-Linux or when denied.
 pub fn tryMlockRange(ptr: [*]align(PAGE_4K_BYTES) u8, len: usize) bool {
-    if (comptime !is_linux) return false;
-    if (len == 0) return false;
-    const rc = linux.syscall2(.mlock, @intFromPtr(ptr), len);
-    return linux.errno(rc) == .SUCCESS;
+    return tryMlockRegion(ptr, len).ok;
 }
 
 /// Releases a range previously locked with `tryMlockRange`.
 pub fn tryMunlockRange(ptr: [*]align(PAGE_4K_BYTES) u8, len: usize) void {
-    if (comptime !is_linux) return;
-    if (len == 0) return;
-    _ = linux.syscall2(.munlock, @intFromPtr(ptr), len);
+    tryMunlockRegion(ptr, len);
 }
 
 pub fn alignUp(bytes: usize, alignment: usize) Error!usize {
@@ -525,4 +595,35 @@ test "tryMlockRange respects try_mlock flag and cleans up safely" {
         try std.testing.expect(!slab_try_lock.mlocked);
     }
     tryMunlockRange(slab_try_lock.ptr, 0);
+}
+
+test "pageAlignedMlockSpan and tryMlockRegion handle unaligned, overflow, and warning formatting" {
+    const t = std.testing;
+    // Unaligned interior range rounds down to page boundary and up to end page.
+    const sp = pageAlignedMlockSpan(0x1234, 0x2000, PAGE_4K_BYTES).?;
+    try t.expectEqual(@as(usize, 0x1000), sp.start);
+    try t.expectEqual(@as(usize, 0x3000), sp.len);
+
+    // Reject null, empty, non-power-of-two page sizes, and address overflow.
+    try t.expectEqual(@as(?MlockSpan, null), pageAlignedMlockSpan(0, 4096, PAGE_4K_BYTES));
+    try t.expectEqual(@as(?MlockSpan, null), pageAlignedMlockSpan(4096, 0, PAGE_4K_BYTES));
+    try t.expectEqual(@as(?MlockSpan, null), pageAlignedMlockSpan(4096, 4096, 3000));
+    try t.expectEqual(@as(?MlockSpan, null), pageAlignedMlockSpan(std.math.maxInt(usize) - 10, 4096, PAGE_4K_BYTES));
+    try t.expectEqual(@as(?MlockSpan, null), pageAlignedMlockSpan(std.math.maxInt(usize) - 4095, 4096, PAGE_4K_BYTES));
+
+    // tryMlockRegion fails cleanly without crashing on null/empty/non-Linux.
+    try t.expectEqual(MlockStatus.skipped_null, tryMlockRegion(null, 4096).status);
+    var byte: u8 = 0;
+    try t.expectEqual(MlockStatus.skipped_empty, tryMlockRegion(&byte, 0).status);
+    tryMunlockRegion(null, 4096);
+    tryMunlockRegion(&byte, 0);
+
+    var wbuf: [160]u8 = undefined;
+    try t.expectEqualStrings("", formatMlockWarning(&wbuf, "ple", .{ .ok = true, .status = .locked }, 0));
+    const msg = formatMlockWarning(&wbuf, "engram", .{ .status = .denied_limit_or_perm, .err_code = 12 }, 65536);
+    try t.expect(std.mem.indexOf(u8, msg, "engram") != null);
+    try t.expect(std.mem.indexOf(u8, msg, "denied_limit_or_perm") != null);
+    try t.expect(std.mem.indexOf(u8, msg, "RLIMIT_MEMLOCK=65536B") != null);
+    const unl = formatMlockWarning(&wbuf, "kv_mirror", .{ .status = .skipped_unsupported }, std.math.maxInt(u64));
+    try t.expect(std.mem.indexOf(u8, unl, "RLIMIT_MEMLOCK=unlimited") != null);
 }

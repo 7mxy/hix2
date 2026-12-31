@@ -1,6 +1,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
+const numa_pool = @import("../hal/numa_pool.zig");
+
+pub const MlockResult = numa_pool.MlockResult;
+pub const tryMlockRegion = numa_pool.tryMlockRegion;
+pub const tryMunlockRegion = numa_pool.tryMunlockRegion;
+pub const formatMlockWarning = numa_pool.formatMlockWarning;
 
 pub const BpfElfSummary = struct {
     valid_em_bpf: bool,
@@ -209,7 +215,7 @@ pub fn probeRingbufBpfSyscall() struct { ok: bool, errno_val: u16 } {
         _ = linux.close(fd);
         return .{ .ok = true, .errno_val = 0 };
     }
-    return .{ .ok = false, .errno_val = @intFromEnum(err) };
+    return .{ .ok = false, .errno_val = @backingInt(err) };
 }
 
 pub fn pinCurrentThreadToCpu(cpu: usize) bool {
@@ -230,27 +236,18 @@ pub fn tryMlockCurrentAndFuture() bool {
 }
 
 /// Attempts Linux `mlock(2)` on the page-aligned span covering `[addr, addr + len)`.
-/// Returns `true` on success; gracefully returns `false` on non-Linux or when denied.
+/// Delegates to canonical `numa_pool.tryMlockRegion` (overflow-safe, zero duplication).
 pub fn tryMlockRange(addr: u64, len: usize) bool {
-    if (comptime builtin.os.tag != .linux) return false;
     if (addr == 0 or len == 0) return false;
-    const page: u64 = 4096;
-    const start = addr & ~(page - 1);
-    const end = std.mem.alignForward(u64, addr +| @as(u64, len), page);
-    if (end <= start) return false;
-    const rc = linux.syscall2(.mlock, @intCast(start), @intCast(end - start));
-    return linux.errno(rc) == .SUCCESS;
+    const u_addr = std.math.cast(usize, addr) orelse return false;
+    return numa_pool.tryMlockRegion(@ptrFromInt(u_addr), len).ok;
 }
 
 /// Releases a range previously locked with `tryMlockRange`.
 pub fn tryMunlockRange(addr: u64, len: usize) void {
-    if (comptime builtin.os.tag != .linux) return;
     if (addr == 0 or len == 0) return;
-    const page: u64 = 4096;
-    const start = addr & ~(page - 1);
-    const end = std.mem.alignForward(u64, addr +| @as(u64, len), page);
-    if (end <= start) return;
-    _ = linux.syscall2(.munlock, @intCast(start), @intCast(end - start));
+    const u_addr = std.math.cast(usize, addr) orelse return;
+    numa_pool.tryMunlockRegion(@ptrFromInt(u_addr), len);
 }
 
 pub fn checkHostIntegrity(pin_cpu: ?usize, try_mlock: bool) HostIntegrity {

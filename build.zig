@@ -3677,6 +3677,9 @@ fn buildAllMetalModules(b: *std.Build, metal_step: *std.Build.Step, filter: *Hip
         .{ .src = "kernels/metal/deepseek41/dsv41_moe.metal", .stem = "dsv41_moe" },
         .{ .src = "kernels/metal/deepseek41/dsv41_engram_mtp.metal", .stem = "dsv41_engram_mtp" },
         .{ .src = "kernels/metal/deepseek41/dsv41_trellismx_metal.metal", .stem = "dsv41_trellismx" },
+        .{ .src = "kernels/metal/deepseek41/dspine_body.metal", .stem = "dspine_body" },
+        .{ .src = "kernels/metal/deepseek41/dspine_head.metal", .stem = "dspine_head" },
+        .{ .src = "kernels/metal/deepseek41/dspine_tail.metal", .stem = "dspine_tail" },
     };
     for (specs) |s| {
         if (!filter.matches(s.src, s.stem)) continue;

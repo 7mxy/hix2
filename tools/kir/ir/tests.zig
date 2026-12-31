@@ -12,6 +12,7 @@ const emit_metal = @import("emit_metal.zig");
 const emit_spirv = @import("emit_spirv.zig");
 const ops = @import("ops.zig");
 const tier1_ops = @import("tier1_ops.zig");
+const model_blocks = @import("model_blocks.zig");
 
 fn containsAny(haystack: []const u8, needles: []const []const u8) ?[]const u8 {
     for (needles) |n| {
@@ -2030,6 +2031,102 @@ test "Wave K3c Tier 1 ops validate and lower deterministically to HIP, standalon
     for (expected_msl) |tok| {
         if (std.mem.indexOf(u8, msl, tok) == null) {
             std.debug.print("Missing token in Wave K3c Metal: {s}\n", .{tok});
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    const spv_mod = try emit_spirv.emitModule(&kernels, allocator);
+    defer allocator.free(spv_mod);
+    try std.testing.expect(spv_mod.len >= 20);
+    try std.testing.expectEqual(@as(u32, 0x0723_0203), std.mem.readInt(u32, spv_mod[0..4], .little));
+}
+
+test "Wave K4a Qwen4 Tier 1 model blocks validate and lower deterministically to HIP, standalone HIP, Metal 4, and SPIR-V" {
+    const allocator = std.testing.allocator;
+    var kernels = try model_blocks.buildAllQwen4Tier1Blocks(allocator);
+    defer for (&kernels) |*k| k.deinit(allocator);
+
+    for (&kernels) |*k| {
+        try k.validate();
+        const spv_a = try emit_spirv.emitKernel(k, allocator);
+        defer allocator.free(spv_a);
+        const spv_b = try emit_spirv.emitKernel(k, allocator);
+        defer allocator.free(spv_b);
+        try std.testing.expectEqualSlices(u8, spv_a, spv_b);
+        try std.testing.expect(spv_a.len >= 20);
+        try std.testing.expectEqual(@as(u32, 0x0723_0203), std.mem.readInt(u32, spv_a[0..4], .little));
+    }
+
+    const hip = try emit_hip.emitModule(&kernels, allocator);
+    defer allocator.free(hip);
+    const hip_repeat = try emit_hip.emitModule(&kernels, allocator);
+    defer allocator.free(hip_repeat);
+    try std.testing.expectEqualStrings(hip, hip_repeat);
+
+    const hip_sa = try emit_hip.emitStandaloneModule(&kernels, allocator);
+    defer allocator.free(hip_sa);
+    const hip_sa_repeat = try emit_hip.emitStandaloneModule(&kernels, allocator);
+    defer allocator.free(hip_sa_repeat);
+    try std.testing.expectEqualStrings(hip_sa, hip_sa_repeat);
+
+    const msl = try emit_metal.emitModule(&kernels, allocator);
+    defer allocator.free(msl);
+    const msl_repeat = try emit_metal.emitModule(&kernels, allocator);
+    defer allocator.free(msl_repeat);
+    try std.testing.expectEqualStrings(msl, msl_repeat);
+
+    const forbidden = [_][]const u8{
+        "#ifdef",
+        "#ifndef",
+        "#if defined(",
+        "__gfx",
+        "HIX2_RDNA",
+        "flat_load_",
+        "flat_store_",
+        "v_movrel",
+    };
+    if (containsAny(hip, &forbidden)) |bad| {
+        std.debug.print("Forbidden token in emitted Wave K4a HIP: {s}\n", .{bad});
+        return error.TestUnexpectedResult;
+    }
+    if (containsAny(hip_sa, &forbidden)) |bad| {
+        std.debug.print("Forbidden token in emitted Wave K4a standalone HIP: {s}\n", .{bad});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(std.mem.indexOf(u8, hip_sa, "#include \"hix2_kir_") == null);
+
+    const expected_hip = [_][]const u8{
+        "void qwen4_hc_combine_f16(",
+        "void qwen4_hc_norm_mix_f16(",
+        "void qwen4_gdn_conv1d_silu_f16(",
+        "void qwen4_gdn_delta_rule_step_f16(",
+        "void qwen4_qsa_qk_norm_rope_f16(",
+        "void qwen4_ple_lookup_gate_f16(",
+        "hix2_kir::sigmoid_f32(",
+        "hix2_kir::silu_f32(",
+        "hix2_kir::wave_sum_f32(",
+    };
+    for (expected_hip) |tok| {
+        if (std.mem.indexOf(u8, hip, tok) == null) {
+            std.debug.print("Missing token in Wave K4a HIP: {s}\n", .{tok});
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    const expected_msl = [_][]const u8{
+        "kernel void qwen4_hc_combine_f16(",
+        "kernel void qwen4_hc_norm_mix_f16(",
+        "kernel void qwen4_gdn_conv1d_silu_f16(",
+        "kernel void qwen4_gdn_delta_rule_step_f16(",
+        "kernel void qwen4_qsa_qk_norm_rope_f16(",
+        "kernel void qwen4_ple_lookup_gate_f16(",
+        "kir_sigmoid_f32(",
+        "kir_silu_f32(",
+        "simd_sum(",
+    };
+    for (expected_msl) |tok| {
+        if (std.mem.indexOf(u8, msl, tok) == null) {
+            std.debug.print("Missing token in Wave K4a Metal: {s}\n", .{tok});
             return error.TestUnexpectedResult;
         }
     }

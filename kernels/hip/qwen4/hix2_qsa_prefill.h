@@ -593,7 +593,9 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
     const uint32_t lm = lane >> 3;   // 0..3 (4 queries/thread)
     const uint32_t ln = lane & 7u;   // 0..7 (8 contiguous blocks/thread)
     const uint32_t q_base = wm * 16u + lm * 4u;
-    const uint32_t b_base = wn * 64u + ln * 8u; // 8 contiguous blocks -> one 16B store
+    // Stride-4 layout (ln*4 and +32) uses all 32 LDS banks conflict-free (stride-8 had 2-way conflict).
+    const uint32_t b_base = wn * 64u + ln * 4u;
+    const uint32_t b_hi = b_base + 32u;
 
     // Packed 2xFP16 non-negative accumulators (16 VGPRs instead of 32) with idx_scale folded into qsc.
     uint32_t sum_pk[4][4];
@@ -639,24 +641,27 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
                 }
             }
         };
-        const uint32_t b_hi = b_base + 4u;
-        uint4 q4_a = *reinterpret_cast<const uint4*>(&sQ_i8[0][q_base]);
-        uint4 k0_a = *reinterpret_cast<const uint4*>(&sK_i8[0][b_base]);
-        uint4 k1_a = *reinterpret_cast<const uint4*>(&sK_i8[0][b_hi]);
         #pragma nounroll
-        for (uint32_t kp = 0u; kp < kK32; kp += 2u) {
-            const uint32_t sw_b = ((kp + 1u) >> 2) << 2;
-            uint4 q4_b = *reinterpret_cast<const uint4*>(&sQ_i8[kp + 1u][q_base ^ sw_b]);
-            uint4 k0_b = *reinterpret_cast<const uint4*>(&sK_i8[kp + 1u][b_base ^ sw_b]);
-            uint4 k1_b = *reinterpret_cast<const uint4*>(&sK_i8[kp + 1u][b_hi ^ sw_b]);
-            accum_4x8(q4_a, k0_a, k1_a);
-            if (kp + 2u < kK32) {
-                const uint32_t sw_a = ((kp + 2u) >> 2) << 2;
-                q4_a = *reinterpret_cast<const uint4*>(&sQ_i8[kp + 2u][q_base ^ sw_a]);
-                k0_a = *reinterpret_cast<const uint4*>(&sK_i8[kp + 2u][b_base ^ sw_a]);
-                k1_a = *reinterpret_cast<const uint4*>(&sK_i8[kp + 2u][b_hi ^ sw_a]);
-            }
-            accum_4x8(q4_b, k0_b, k1_b);
+        for (uint32_t kb = 0u; kb < kK32; kb += 4u) {
+            const uint32_t q_c = q_base ^ kb;
+            const uint32_t k0_c = b_base ^ kb;
+            const uint32_t k1_c = b_hi ^ kb;
+            uint4 qa = *reinterpret_cast<const uint4*>(&sQ_i8[kb + 0u][q_c]);
+            uint4 k0a = *reinterpret_cast<const uint4*>(&sK_i8[kb + 0u][k0_c]);
+            uint4 k1a = *reinterpret_cast<const uint4*>(&sK_i8[kb + 0u][k1_c]);
+            uint4 qb = *reinterpret_cast<const uint4*>(&sQ_i8[kb + 1u][q_c]);
+            uint4 k0b = *reinterpret_cast<const uint4*>(&sK_i8[kb + 1u][k0_c]);
+            uint4 k1b = *reinterpret_cast<const uint4*>(&sK_i8[kb + 1u][k1_c]);
+            accum_4x8(qa, k0a, k1a);
+            qa = *reinterpret_cast<const uint4*>(&sQ_i8[kb + 2u][q_c]);
+            k0a = *reinterpret_cast<const uint4*>(&sK_i8[kb + 2u][k0_c]);
+            k1a = *reinterpret_cast<const uint4*>(&sK_i8[kb + 2u][k1_c]);
+            accum_4x8(qb, k0b, k1b);
+            qb = *reinterpret_cast<const uint4*>(&sQ_i8[kb + 3u][q_c]);
+            k0b = *reinterpret_cast<const uint4*>(&sK_i8[kb + 3u][k0_c]);
+            k1b = *reinterpret_cast<const uint4*>(&sK_i8[kb + 3u][k1_c]);
+            accum_4x8(qa, k0a, k1a);
+            accum_4x8(qb, k0b, k1b);
         }
         const float4 qsc = *reinterpret_cast<const float4*>(&sQ_sc[q_base]);
         const float4 ksc0 = *reinterpret_cast<const float4*>(&sK_sc[b_base]);
@@ -669,9 +674,11 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
             for (int p2 = 0; p2 < 4; ++p2) {
                 float c0, c1;
                 hix2_unpack_h2_word(sum_pk[mi][p2], c0, c1);
-                c0 += fmaxf(static_cast<float>(id[mi][p2 * 2 + 0]) * (qsa[mi] * ksa[p2 * 2 + 0]), 0.0f);
-                c1 += fmaxf(static_cast<float>(id[mi][p2 * 2 + 1]) * (qsa[mi] * ksa[p2 * 2 + 1]), 0.0f);
-                sum_pk[mi][p2] = hix2_nonneg_f32x2_to_u32_pk(c0, c1);
+                const float d0 = static_cast<float>(id[mi][p2 * 2 + 0] > 0 ? id[mi][p2 * 2 + 0] : 0);
+                const float d1 = static_cast<float>(id[mi][p2 * 2 + 1] > 0 ? id[mi][p2 * 2 + 1] : 0);
+                c0 = fminf(fmaf(d0, qsa[mi] * ksa[p2 * 2 + 0], c0), 65504.0f);
+                c1 = fminf(fmaf(d1, qsa[mi] * ksa[p2 * 2 + 1], c1), 65504.0f);
+                sum_pk[mi][p2] = hix2_kir::pack_h2_bits_rtz(c0, c1);
             }
         }
         if (h + 1u < idx_n_heads) hix2_lds_barrier();
@@ -682,6 +689,9 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
     const uint32_t scratch_stride = hix2_qsa_u16_scratch_stride(seq_len_total, R);
     const uint32_t base_mod16 = static_cast<uint32_t>(reinterpret_cast<uint64_t>(scores_scratch_va) & 15ull);
     G_PTR(uint16_t) scores_base = reinterpret_cast<G_PTR(uint16_t)>(scores_scratch_va);
+    using qsa_v2u32 = uint32_t __attribute__((ext_vector_type(2)));
+    const bool align8 = (base_mod16 & 7u) == 0u;
+    const bool align4 = (base_mod16 & 3u) == 0u;
     #pragma unroll
     for (int mi = 0; mi < 4; ++mi) {
         const uint32_t tq = q_base + static_cast<uint32_t>(mi);
@@ -689,26 +699,25 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
             const uint32_t p = (bidir && seq_len_total > 0u) ? (seq_len_total - 1u) : (pos_start + t0 + tq);
             const uint32_t n_vis_q = r_pow2 ? ((p + 1u) >> r_shift) : ((p + 1u) / R);
             const uint32_t n_vis = (n_vis_q < n_vis_tot) ? n_vis_q : n_vis_tot;
-            const uint32_t b_start = b0 + b_base;
             G_PTR(uint16_t) row_scores = scores_base + static_cast<uint64_t>(t0 + tq) * scratch_stride;
-            if (b_start + 8u <= n_vis && base_mod16 == 0u) {
-                __builtin_nontemporal_store(
-                    v4u32{sum_pk[mi][0], sum_pk[mi][1], sum_pk[mi][2], sum_pk[mi][3]},
-                    reinterpret_cast<G_PTR(v4u32)>(row_scores + b_start));
-            } else if (b_start + 8u <= n_vis && (base_mod16 & 3u) == 0u) {
-                G_PTR(uint32_t) row_u32 = reinterpret_cast<G_PTR(uint32_t)>(row_scores + b_start);
-                row_u32[0] = sum_pk[mi][0];
-                row_u32[1] = sum_pk[mi][1];
-                row_u32[2] = sum_pk[mi][2];
-                row_u32[3] = sum_pk[mi][3];
-            } else {
-                #pragma unroll
-                for (int p2 = 0; p2 < 4; ++p2) {
-                    const uint32_t b = b_start + static_cast<uint32_t>(p2) * 2u;
-                    if (b < n_vis) row_scores[b] = static_cast<uint16_t>(sum_pk[mi][p2] & 0xFFFFu);
-                    if (b + 1u < n_vis) row_scores[b + 1u] = static_cast<uint16_t>(sum_pk[mi][p2] >> 16);
+            auto store4 = [&](uint32_t b_start, uint32_t pk0, uint32_t pk1) __attribute__((always_inline)) {
+                if (b_start + 4u <= n_vis && align8) {
+                    __builtin_nontemporal_store(
+                        qsa_v2u32{pk0, pk1},
+                        reinterpret_cast<G_PTR(qsa_v2u32)>(row_scores + b_start));
+                } else if (b_start + 4u <= n_vis && align4) {
+                    G_PTR(uint32_t) row_u32 = reinterpret_cast<G_PTR(uint32_t)>(row_scores + b_start);
+                    row_u32[0] = pk0;
+                    row_u32[1] = pk1;
+                } else {
+                    if (b_start < n_vis) row_scores[b_start] = static_cast<uint16_t>(pk0 & 0xFFFFu);
+                    if (b_start + 1u < n_vis) row_scores[b_start + 1u] = static_cast<uint16_t>(pk0 >> 16);
+                    if (b_start + 2u < n_vis) row_scores[b_start + 2u] = static_cast<uint16_t>(pk1 & 0xFFFFu);
+                    if (b_start + 3u < n_vis) row_scores[b_start + 3u] = static_cast<uint16_t>(pk1 >> 16);
                 }
-            }
+            };
+            store4(b0 + b_base, sum_pk[mi][0], sum_pk[mi][1]);
+            store4(b0 + b_hi, sum_pk[mi][2], sum_pk[mi][3]);
         }
     }
 #endif

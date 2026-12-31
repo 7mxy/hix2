@@ -53,6 +53,8 @@ const defaults = std.StaticStringMap([]const u8).initComptime(.{
     .{ "HIX2_DS41_FITQ2_KEEP_HOT", "1" },
     .{ "HIX2_DS41_FITQ2_PACK_HOT", "24" },
     .{ "HIX2_DS41_FITQ2_INDEX_SCRATCH", "1" },
+    .{ "HIX2_DS41_FITQ2_FUSE_ONESHOT", "1" },
+    .{ "HIX2_DS41_FITQ2_FUSE_WIDE", "1" },
 });
 
 pub fn fallback(mode: Mode, key: [*:0]const u8) ?[]const u8 {

@@ -1477,7 +1477,7 @@ extern "C" __global__ __launch_bounds__(256) void hix2_qwen4_hi2v7_moe_fwht_i8(
             for (uint32_t i = tid; i < rot_in; i += 256u) {
                 local_am = fmaxf(local_am, fabsf(s_rot512[i]));
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
     }
 
@@ -1519,7 +1519,7 @@ extern "C" __global__ __launch_bounds__(256) void hix2_qwen4_hi2v7_moe_fwht_i8(
                 q = (q < -127) ? -127 : ((q > 127) ? 127 : q);
                 out_i8[blk + i] = static_cast<int8_t>(q);
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
     }
 }
@@ -2032,7 +2032,7 @@ extern "C" __global__ __launch_bounds__(1024) void hix2_qwen4_hi2v7_moe_gemv_pai
         if (active_k && own_lane) {
             s_no_ur[k_wave][slot] = valid ? acc : 0.0f;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         if (k_wave == 0u && own_lane && r < r_total) {
             float sum = s_no_ur[0][slot];
             if (sk >= 2u) sum += s_no_ur[1][slot];
@@ -2050,7 +2050,7 @@ extern "C" __global__ __launch_bounds__(1024) void hix2_qwen4_hi2v7_moe_gemv_pai
     if (active_k && own_lane) {
         s_buf[k_wave][slot] = valid ? acc : 0.0f;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     if (wave == 0u) {
         const uint32_t i0 = lane * 4u;
@@ -2194,7 +2194,7 @@ extern "C" __global__ __launch_bounds__(1024, 2) void hix2_qwen4_hi2v7_moe_gemv_
     if (khalf == 0u) {
         s_buf[k_wave][slot] = (r < r_total) ? acc : 0.0f;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     if (k_wave == 0u && r_wave == 0u) {
         const uint32_t i0 = lane << 2;
@@ -2362,7 +2362,7 @@ __device__ __forceinline__ void v7_gemv_plain8_sk_run(Hix2Hi2V7MatmulArgs args) 
             #pragma unroll
             for (int mi = 0; mi < BM; ++mi) s_red[mi][wave][row_in] = acc[mi];
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         if (wave == 0u && half == 0u && r < r_total) {
             G_CPTR(float) row_sc = reinterpret_cast<G_CPTR(float)>(desc->row_scale_va);
             G_CPTR(float) x_sc = reinterpret_cast<G_CPTR(float)>(args.x_sc_va);
@@ -2649,7 +2649,7 @@ __device__ __forceinline__ void v7_moe_gemv_pair_sk4_run(Hix2Qwen4Hi2V7MoeGemvAr
 
     __shared__ float s_red[4][16];
     if (khalf == 0u) s_red[wave][row_in] = acc;
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     if (wave == 0u && khalf == 0u && r < r_total) {
         const float sum = s_red[0][row_in] + s_red[1][row_in] + s_red[2][row_in] + s_red[3][row_in];
@@ -2808,7 +2808,7 @@ __device__ __forceinline__ void v7_gemm_sdot4_bm64_bn64_run(Hix2Hi2V7MatmulArgs 
                 }
             }
 
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
 
             #pragma unroll 1
             for (int kk = 0; kk < 16; ++kk) {
@@ -2834,7 +2834,7 @@ __device__ __forceinline__ void v7_gemm_sdot4_bm64_bn64_run(Hix2Hi2V7MatmulArgs 
                 acc[3][3] = hix2_kir::kir_dot4_i8(b3, a3, acc[3][3]);
             }
 
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
     };
     struct Tag0 { enum { value = 0 }; };
@@ -2927,13 +2927,7 @@ __device__ __forceinline__ void v7_gemm_sdot4_bm64_bn64_run(Hix2Hi2V7MatmulArgs 
 
 // Workgroup LDS-only barrier without global/L0 cache invalidation (__syncthreads emits
 // buffer_gl0_inv + s_waitcnt_vscnt on RDNA1/2, stalling the plain8 K-loop every 64 K).
-__device__ __forceinline__ void v7_lds_barrier() {
-#if defined(__HIP_DEVICE_COMPILE__)
-    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-#else
-    __syncthreads();
-#endif
-}
+__device__ __forceinline__ void v7_lds_barrier() { hix2_kir::kir_lds_barrier(); }
 
 // Unified Wave32 SGPR-readlane plain8 dense GEMM (BN=64 -> 8x2, v=41; BN=128 -> 8x4, v=58, 16w/simd).
 // On L3-less RDNA1 (2 MiB L2), grouping 2 M-tiles across N keeps both X and W L2-hot (+6..18%).
@@ -3259,13 +3253,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_load_generic_ki(
 
 // LDS-only workgroup barrier without global L0 invalidate (__syncthreads emits
 // buffer_gl0_inv + s_waitcnt_vscnt on RDNA1/2, stalling every K-tile iteration).
-__device__ __forceinline__ void v7_bm32_lds_barrier() {
-#if defined(__HIP_DEVICE_COMPILE__)
-    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-#else
-    __syncthreads();
-#endif
-}
+__device__ __forceinline__ void v7_bm32_lds_barrier() { hix2_kir::kir_lds_barrier(); }
 
 template <bool FusedUnrot128, bool P3TriOnly = false>
 __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGemmArgs args) {
@@ -4222,7 +4210,7 @@ __device__ __forceinline__ void v7_gemm_plain8_wmma_128x128_impl(Hix2Hi2V7Matmul
 
     sA[0][ld_kt][ld_i] = *a_ld;
     sB[0][ld_kt][ld_i] = *b_ld;
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     v7_i32x8 acc[2][2];
     #pragma unroll
@@ -4278,7 +4266,7 @@ __device__ __forceinline__ void v7_gemm_plain8_wmma_128x128_impl(Hix2Hi2V7Matmul
         const uint32_t nxt = buf ^ 1u;
         sA[nxt][ld_kt][ld_i] = pa;
         sB[nxt][ld_kt][ld_i] = pb;
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         buf = nxt;
     }
     #pragma unroll
@@ -4439,7 +4427,7 @@ __device__ __forceinline__ void v7_gemv_plain8_wmma_m16_sk4_impl(Hix2Hi2V7Matmul
         const uint32_t mr = hi + (static_cast<uint32_t>(e) << 1);
         if (mr < m_cnt) s_red[wave][mr][l16] = acc[e];
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     if (wave == 0u) {
         const uint32_t r = (rt << 4) + l16;
@@ -4564,7 +4552,7 @@ __device__ __forceinline__ void v7_gemv_plain8_wmma_m16_sk8_impl(Hix2Hi2V7Matmul
         const uint32_t mr = hi + (static_cast<uint32_t>(e) << 1);
         if (mr < m_cnt) s_red[wave][mr][l16] = acc[e];
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     if (wave == 0u) {
         const uint32_t r = (rt << 4) + l16;
@@ -4801,7 +4789,7 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_run(Hix2Qwen4Hi2V7MoeGemmArgs
             }
             s_ur[m_in16][(wave << 4) + l16] = val;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         #pragma unroll
         for (uint32_t pass = 0u; pass < 2u; ++pass) {
@@ -4828,7 +4816,7 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_run(Hix2Qwen4Hi2V7MoeGemmArgs
                 }
             }
         }
-        if (mi + 1 < WM) __syncthreads();
+        if (mi + 1 < WM) hix2_kir::kir_lds_barrier();
     }
 }
 
@@ -4906,7 +4894,7 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm64_512t_run(Hix2Qwen4Hi2V7M
             ? ((args.x_src_div > 1u) ? (static_cast<uint32_t>(pid) / args.x_src_div) : static_cast<uint32_t>(pid))
             : 0u;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     const uint32_t a_ld_kk = tid >> 6;   // 0..1 (for tid < 128)
     const uint32_t a_ld_m  = tid & 63u;
@@ -4951,7 +4939,7 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm64_512t_run(Hix2Qwen4Hi2V7M
     auto run_loop = [&](int kind) __attribute__((always_inline)) {
         if (tid < 128u && a_ld_kk < n_kt) sA[0][a_ld_kk][a_ld_m] = a_ld_ptr[a_ld_kk];
         decode_b_stage_typed(0, wm, kind);
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         uint32_t buf = 0u;
         const bool b_in_nrt = (rt < n_rt);
         const bool is_c10_hi = (n_words > 32u && 32u + lane < n_words);
@@ -5008,7 +4996,7 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm64_512t_run(Hix2Qwen4Hi2V7M
                 }
                 if (lane < 16u) sB[nxt][wm][wn][l16] = bv;
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             buf = nxt;
         }
         const uint32_t tail_kt0 = (n_kt_pairs - 1u) << 1;
@@ -5055,7 +5043,7 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm64_512t_run(Hix2Qwen4Hi2V7M
     }
 
     // Fused FWHT-128 unrotation + OUTER_SVH post_unrot_scale: reuse smem as s_ur[32][128] (2 lockstep passes!).
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     float (*s_ur)[128] = smem.s_ur;
     G_CPTR(float) post_sc = reinterpret_cast<G_CPTR(float)>(entry->post_unrot_scale_va);
     const bool outer_svh = ((desc->flags & HIX2_HI2V7_FLAG_OUTER_SVH) != 0u);
@@ -5084,7 +5072,7 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm64_512t_run(Hix2Qwen4Hi2V7M
             }
             s_ur[ur_off + m_in16][(wn << 4) + l16] = val;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         #pragma unroll
         for (uint32_t h = 0u; h < 2u; ++h) {
@@ -5111,7 +5099,7 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm64_512t_run(Hix2Qwen4Hi2V7M
                 }
             }
         }
-        if (sub == 0 && 16u < ci_count) __syncthreads();
+        if (sub == 0 && 16u < ci_count) hix2_kir::kir_lds_barrier();
     }
 }
 
@@ -5189,7 +5177,7 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm128_512t_run(Hix2Qwen4Hi2V7
             ? ((args.x_src_div > 1u) ? (static_cast<uint32_t>(pid) / args.x_src_div) : static_cast<uint32_t>(pid))
             : 0u;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     const uint32_t a_ld_kk = tid >> 7;     // 0..1 (for tid < 256)
     const uint32_t a_ld_m  = tid & 127u;
@@ -5233,7 +5221,7 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm128_512t_run(Hix2Qwen4Hi2V7
     auto run_loop = [&](int kind) __attribute__((always_inline)) {
         if (tid < 256u && a_ld_kk < n_kt) sA[0][a_ld_kk][a_ld_m] = a_ld_ptr[a_ld_kk];
         decode_b_stage_typed(0, wm, kind);
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         uint32_t buf = 0u;
         const bool b_in_nrt = (rt < n_rt);
         const bool is_c10_hi = (n_words > 32u && 32u + lane < n_words);
@@ -5290,7 +5278,7 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm128_512t_run(Hix2Qwen4Hi2V7
                 }
                 if (lane < 16u) sB[nxt][wm][wn][l16] = bv;
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             buf = nxt;
         }
         const uint32_t tail_kt0 = (n_kt_pairs - 1u) << 1;
@@ -5338,7 +5326,7 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm128_512t_run(Hix2Qwen4Hi2V7
 
     // Fused FWHT-128 unrotation + OUTER_SVH post_unrot_scale: reuse sA+sB (16 KiB) as s_ur[32][128].
     // Both wm=0 and wm=1 write & unrotate in lockstep (7 barriers max vs 16, 100% wave utilization).
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     float (*s_ur)[128] = smem.s_ur;
     G_CPTR(float) post_sc = reinterpret_cast<G_CPTR(float)>(entry->post_unrot_scale_va);
     const bool outer_svh = ((desc->flags & HIX2_HI2V7_FLAG_OUTER_SVH) != 0u);
@@ -5367,7 +5355,7 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm128_512t_run(Hix2Qwen4Hi2V7
             }
             s_ur[ur_off + m_in16][(wn << 4) + l16] = val;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         #pragma unroll
         for (uint32_t h = 0u; h < 2u; ++h) {
@@ -5394,7 +5382,7 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm128_512t_run(Hix2Qwen4Hi2V7
                 }
             }
         }
-        if (mi < 3 && (m_base0 + 16u) < ci_count) __syncthreads();
+        if (mi < 3 && (m_base0 + 16u) < ci_count) hix2_kir::kir_lds_barrier();
     }
 }
 

@@ -2,6 +2,7 @@
 
 #include "hix2_abi.h"
 #include "hix2_common.h"
+#include "hix2_kir_sched.h"
 
 __device__ __forceinline__ uint32_t hix2_pw_sbit(uint32_t seed, uint32_t idx) {
     return ((seed ^ idx) * HIX2_HASH_MUL) & 0x80000000u;
@@ -187,7 +188,7 @@ __device__ __forceinline__ void hix2_fwht_rot_in_256_512(
         for (int i = 0; i < 4; ++i) {
             lds_fwht_flat[wave * 128u + lane * 4u + static_cast<uint32_t>(i)] = a[i];
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         const uint32_t p1 = wave ^ 1u;
         const bool hi1 = (wave & 1u) != 0u;
         #pragma unroll
@@ -197,12 +198,12 @@ __device__ __forceinline__ void hix2_fwht_rot_in_256_512(
         }
     }
     if (rot_in == 512u) {
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             lds_fwht_flat[wave * 128u + lane * 4u + static_cast<uint32_t>(i)] = a[i];
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         const uint32_t p2 = wave ^ 2u;
         const bool hi2 = (wave & 2u) != 0u;
         #pragma unroll
@@ -212,7 +213,7 @@ __device__ __forceinline__ void hix2_fwht_rot_in_256_512(
         }
     }
     if (rot_in >= 256u) {
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
     }
 }
 
@@ -233,7 +234,7 @@ __device__ __forceinline__ void hix2_fwht_rot_256_512_vec(
     if (rot_in >= 256u) {
         const uint32_t b0 = lds_buf;
         *reinterpret_cast<float4*>(&lds_fwht[b0][wave][lane * 4u]) = make_float4(a[0], a[1], a[2], a[3]);
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         const float4 pv4 = *reinterpret_cast<const float4*>(&lds_fwht[b0][wave ^ 1u][lane * 4u]);
         const float pv[4] = { pv4.x, pv4.y, pv4.z, pv4.w };
         const bool hi1 = (wave & 1u) != 0u;
@@ -244,7 +245,7 @@ __device__ __forceinline__ void hix2_fwht_rot_256_512_vec(
         if (rot_in == 512u) {
             const uint32_t b1 = b0 ^ 1u;
             *reinterpret_cast<float4*>(&lds_fwht[b1][wave][lane * 4u]) = make_float4(a[0], a[1], a[2], a[3]);
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             const float4 pv5 = *reinterpret_cast<const float4*>(&lds_fwht[b1][wave ^ 2u][lane * 4u]);
             const float pv2[4] = { pv5.x, pv5.y, pv5.z, pv5.w };
             const bool hi2 = (wave & 2u) != 0u;
@@ -262,7 +263,7 @@ __device__ __forceinline__ void hix2_fwht_rot_256_512_vec(
 // Precondition: 256 threads in CTA; rot_in divides chunk_elems.
 __device__ __forceinline__ void hix2_lds_fwht_chunk(
     float* lds_buf, uint32_t chunk_elems, uint32_t rot_in, uint32_t tid) {
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     const uint32_t max_rot = (rot_in <= chunk_elems) ? rot_in : chunk_elems;
     const uint32_t half_n = chunk_elems >> 1;
     for (uint32_t step = 1u; step < max_rot; step <<= 1u) {
@@ -276,11 +277,11 @@ __device__ __forceinline__ void hix2_lds_fwht_chunk(
             lds_buf[i0] = a + b;
             lds_buf[i1] = a - b;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
     }
     const float inv_sqrt = rsqrtf(static_cast<float>(max_rot));
     for (uint32_t i = tid; i < chunk_elems; i += 256u) {
         lds_buf[i] *= inv_sqrt;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 }

@@ -850,7 +850,7 @@ __device__ __forceinline__ void fitq_quant_a8_impl(const Hix2FitqQuantA8Args& ar
             for (uint32_t i = tid; i < chunk; i += 256u) {
                 amax_loc = fmaxf(amax_loc, fabsf(lds_buf[i]));
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
     }
 
@@ -885,7 +885,7 @@ __device__ __forceinline__ void fitq_quant_a8_impl(const Hix2FitqQuantA8Args& ar
             }
             hix2_lds_fwht_chunk(lds_buf, chunk, rot_in, tid);
             sum_loc += kir_quantize_lds_chunk(lds_buf, out_w, c0, chunk, inv, tid);
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
     }
 
@@ -1016,12 +1016,12 @@ __device__ __forceinline__ void fitq_swiglu_quant_a8_impl(const Hix2FitqSwigluQu
         if (w2_rot_in > 1u) {
             hix2_lds_fwht_chunk(lds_buf, chunk, w2_rot_in, tid);
         } else {
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
         for (uint32_t i = tid; i < chunk; i += 256u) {
             amax_loc = fmaxf(amax_loc, fabsf(lds_buf[i]));
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
     }
 
     const float amax = kir_block_reduce_amax<8u>(amax_loc, lds_red_f, tid);
@@ -1040,10 +1040,10 @@ __device__ __forceinline__ void fitq_swiglu_quant_a8_impl(const Hix2FitqSwigluQu
             if (w2_rot_in > 1u) {
                 hix2_lds_fwht_chunk(lds_buf, chunk, w2_rot_in, tid);
             } else {
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
             }
             sum_loc += kir_quantize_lds_chunk(lds_buf, out_w, c0, chunk, inv, tid);
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
     }
 
@@ -1502,7 +1502,7 @@ __device__ __forceinline__ void fitq_gemv_a8_single_body(
     if constexpr (CtaSk > 1u) {
         __shared__ int32_t lds_red[CtaSk - 1u][2][32];
         if (sk_part > 0u) lds_red[sk_part - 1u][half][lane] = acc;
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         if (sk_part == 0u && tile_valid && col < args.out_stride) {
             int32_t tot = acc;
             #pragma unroll
@@ -1600,7 +1600,7 @@ __device__ __forceinline__ void fitq_gemv_a8_grouped_body(
                 if (m < m_cnt) lds_red[m][sk_part - 1u][half][lane] = acc[m];
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         if (sk_part == 0u && tile_valid && col < args.out_stride) {
             #pragma unroll
             for (uint32_t m = 0u; m < 8u; ++m) {
@@ -1773,7 +1773,7 @@ __device__ __forceinline__ void fitq_gemm_a8_impl(const Hix2FitqGemmA8Args& args
         uint32_t st = 0u;
         if (kt_begin < kt_end) {
             stage_stage(0u, kt_begin);
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
         const uint32_t m_base_wave = wave * 8u;
         const uint32_t a_m_lane = m_base_wave + (lane & 7u);
@@ -1809,7 +1809,7 @@ __device__ __forceinline__ void fitq_gemm_a8_impl(const Hix2FitqGemmA8Args& args
             }
 
             if (next_kt0 < kt_end) {
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
                 st = next_st;
             }
         }
@@ -1936,7 +1936,7 @@ __device__ __forceinline__ void fitq_gemm_a8_impl(const Hix2FitqGemmA8Args& args
     uint32_t st = 0u;
     if (kt_begin < kt_end) {
         load_x_stage(0u, kt_begin);
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
     }
     for (uint32_t kt0 = kt_begin; kt0 < kt_end; kt0 += 4u) {
         const uint32_t n_kt_step = ((kt_end - kt0) < 4u) ? (kt_end - kt0) : 4u;
@@ -1978,7 +1978,7 @@ __device__ __forceinline__ void fitq_gemm_a8_impl(const Hix2FitqGemmA8Args& args
 #endif
         }
         if (next_kt0 < kt_end) {
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             st = next_st;
         }
     }
@@ -2079,7 +2079,7 @@ __device__ __forceinline__ void fitq2_gemv_cta_epilogue(
                 if (MCount == 1u || m < m_cnt) lds_red[m][sk_part - 1u][half][lane] = acc_f32[m];
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         if (sk_part == 0u && tile_valid && col < out_stride) {
             #pragma unroll
             for (uint32_t m = 0u; m < MCount; ++m) {
@@ -2690,7 +2690,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_grouped_impl(const Hix2FitqGemvA8G
             args, qdata_va, r_total, k_cols, unit, rt, c_cnt, xr_lo, xr_hi, sk_part, half, lane, dyn, lds_acc_ptr, acc_f32, eff_use_slc);
 
         if constexpr (CtaSk > 1u) {
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             if (sk_part == 0u && tile_valid && col < args.out_stride) {
                 const uint32_t op_lo = (m_off == 0u)
                     ? hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(grp->out_pid)[0])
@@ -2712,7 +2712,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_grouped_impl(const Hix2FitqGemvA8G
                     }
                 }
             }
-            if (m_off + MChunk < m_cnt) __syncthreads();
+            if (m_off + MChunk < m_cnt) hix2_kir::kir_lds_barrier();
         } else {
             const uint32_t op_lo = (m_off == 0u)
                 ? hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(grp->out_pid)[0])
@@ -2858,7 +2858,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                 src_row_lds[tid] = 0u;
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         const uint32_t wm = wave >> 2;
         const uint32_t wn = wave & 3u;
@@ -2912,7 +2912,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                 if (kt_base >= kt_e) break;
                 const uint32_t n_kt = ((kt_e - kt_base) < 4u) ? (kt_e - kt_base) : 4u;
 
-                if (kh > 0u || kb > kb_begin) __syncthreads();
+                if (kh > 0u || kb > kb_begin) hix2_kir::kir_lds_barrier();
 
                 if (kh == 0u && tid < 64u) {
                     if (tid < count) {
@@ -2971,7 +2971,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                     *reinterpret_cast<uint4*>(&smem.pipe.x[a_m][a_sw_off]) = xv;
                 }
 
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
 
                 {
                     KirSetPrioScope<1> prio_wmma;
@@ -3030,7 +3030,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
             if (((args.split_k & HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT) != 0u) &&
                 desc->rot_out == 128u && (desc->r_total & 127u) == 0u && (args.out_stride & 3u) == 0u) {
                 __builtin_amdgcn_sched_barrier(0);
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
                 G_CPTR(uint32_t) osig_ptr = (desc->out_signs_va != 0ull)
                     ? reinterpret_cast<G_CPTR(uint32_t)>(desc->out_signs_va)
                     : nullptr;
@@ -3067,11 +3067,11 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                             }
                         }
                     }
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                     fitq2_bm64_bn128_unrot128_wave_pass(
                         smem.unrot, out_pid_lds, args.out_va, osig_ptr,
                         m_start, m_hi, ucol, row_stride, eff_f32, wave, lane, uvalid, usig);
-                    if (m_start + 16u < count) __syncthreads();
+                    if (m_start + 16u < count) hix2_kir::kir_lds_barrier();
                 }
                 return;
             }
@@ -3114,7 +3114,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                 src_row_lds[tid] = 0u;
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         const uint32_t x_tm = tid >> 2;
         const uint32_t x_kw4 = (tid & 3u) * 4u;
@@ -3218,7 +3218,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                             }
                         }
                     }
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                 }
 
                 auto run_sdot_half = [&](auto mi_half_tag) __attribute__((always_inline)) {
@@ -3301,7 +3301,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                 run_sdot_half(MiTag0{});
                 __builtin_amdgcn_sched_barrier(0);
                 run_sdot_half(MiTag1{});
-                if (kb + 1u < kb_end) __syncthreads();
+                if (kb + 1u < kb_end) hix2_kir::kir_lds_barrier();
             }
         } else {
             const uint32_t a_m_lane = m_base_wave + (lane & 7u);
@@ -3364,7 +3364,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                 uint32_t st = 0u;
                 if (kt_b < kt_e) {
                     stage_stage(0u, kt_b, kt_e);
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                 }
                 #pragma unroll 1
                 for (uint32_t kt0 = kt_b; kt0 < kt_e; kt0 += 4u) {
@@ -3397,7 +3397,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                         }
                     }
                     if (next_kt0 < kt_e) {
-                        __syncthreads();
+                        hix2_kir::kir_lds_barrier();
                         st = next_st;
                     }
                 }
@@ -3415,7 +3415,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                     }
                     __builtin_amdgcn_sched_barrier(0);
                 }
-                if ((kt_e - kt_b) <= 4u && (kb + 1u < kb_end)) __syncthreads();
+                if ((kt_e - kt_b) <= 4u && (kb + 1u < kb_end)) hix2_kir::kir_lds_barrier();
             }
         }
 
@@ -3440,7 +3440,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
             if (((args.split_k & HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT) != 0u) &&
                 desc->rot_out == 128u && (desc->r_total & 127u) == 0u && (args.out_stride & 3u) == 0u) {
                 __builtin_amdgcn_sched_barrier(0);
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
                 G_CPTR(uint32_t) osig_ptr = (desc->out_signs_va != 0ull)
                     ? reinterpret_cast<G_CPTR(uint32_t)>(desc->out_signs_va)
                     : nullptr;
@@ -3467,11 +3467,11 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                             }
                         }
                     }
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                     fitq2_bm64_bn128_unrot128_wave_pass(
                         smem_bn128.unrot, out_pid_lds, args.out_va, osig_ptr,
                         m_start, m_hi, ucol, row_stride, eff_f32, wave, lane, uvalid, usig);
-                    if (half_m == 0u && count > 32u) __syncthreads();
+                    if (half_m == 0u && count > 32u) hix2_kir::kir_lds_barrier();
                 }
                 return;
             }
@@ -3516,7 +3516,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
             src_row_lds[tid] = 0u;
         }
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     const uint32_t wm = (BM == 16u) ? 0u : (wave >> 1);
     const uint32_t wn = (BM == 16u) ? wave : (wave & 1u);
@@ -3604,7 +3604,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
         uint32_t st = 0u;
         if (kt_b < kt_e) {
             load_x_stage(0u, kt_b, kt_e);
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
         for (uint32_t kt0 = kt_b; kt0 < kt_e; kt0 += 4u) {
             const uint32_t n_kt_step = ((kt_e - kt0) < 4u) ? (kt_e - kt0) : 4u;
@@ -3666,7 +3666,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
 #endif
             }
             if (next_kt0 < kt_e) {
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
                 st = next_st;
             }
         }
@@ -3694,7 +3694,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
             }
         }
 #endif
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
     }
 
     G_CPTR(float) eff_sc_ptr = reinterpret_cast<G_CPTR(float)>(desc->eff_scale_va);
@@ -3919,7 +3919,7 @@ __device__ __forceinline__ void fitq2_i8_gemm_a8_bm64_bn128_impl(const Hix2Fitq2
         const uint32_t n_kt0 = ((kt_e - kt_b) < 4u) ? (kt_e - kt_b) : 4u;
         if (n_kt0 > 0u) {
             stage_load_rdna3(0u, kt_b, n_kt0);
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
         #pragma unroll 1
         for (uint32_t kh = 0u; kh < 2u; ++kh) {
@@ -3952,7 +3952,7 @@ __device__ __forceinline__ void fitq2_i8_gemm_a8_bm64_bn128_impl(const Hix2Fitq2
                     kir_sched_group<kir_mma_sched_mask(), 4, 1>();
                 }
             }
-            if (has_next) __syncthreads();
+            if (has_next) hix2_kir::kir_lds_barrier();
         }
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -3964,7 +3964,7 @@ __device__ __forceinline__ void fitq2_i8_gemm_a8_bm64_bn128_impl(const Hix2Fitq2
             facc10[i] += (static_cast<float>(acc[1][0][i]) + xm1.y) * xm1.x;
             facc11[i] += (static_cast<float>(acc[1][1][i]) + xm1.y) * xm1.x;
         }
-        if (kb + 1u < kb_end) __syncthreads();
+        if (kb + 1u < kb_end) hix2_kir::kir_lds_barrier();
     }
 
     const uint32_t wmma_col_l = static_cast<uint32_t>(hix2_wmma_col(static_cast<int>(lane)));
@@ -3980,7 +3980,7 @@ __device__ __forceinline__ void fitq2_i8_gemm_a8_bm64_bn128_impl(const Hix2Fitq2
     if constexpr (!SplitK) {
         if (do_unrot) {
             __builtin_amdgcn_sched_barrier(0);
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             G_CPTR(uint32_t) osig_ptr = (args.out_signs_va != 0ull)
                 ? reinterpret_cast<G_CPTR(uint32_t)>(args.out_signs_va)
                 : nullptr;
@@ -4017,11 +4017,11 @@ __device__ __forceinline__ void fitq2_i8_gemm_a8_bm64_bn128_impl(const Hix2Fitq2
                         }
                     }
                 }
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
                 fitq2_bm64_bn128_unrot128_wave_pass(
                     smem.unrot, out_pid_lds, args.out_va, osig_ptr,
                     m_start, m_hi, ucol, row_stride, out_f32, wave, lane, uvalid, usig);
-                if (m_start + 16u < count) __syncthreads();
+                if (m_start + 16u < count) hix2_kir::kir_lds_barrier();
             }
             return;
         }
@@ -4113,7 +4113,7 @@ __device__ __forceinline__ void fitq2_i8_gemm_a8_bm64_bn128_impl(const Hix2Fitq2
             smem_bn128.pipe.lds_w[kw_off + p8_kw4 + 2u][p8_rr0 + 64u] = wv1.z;
             smem_bn128.pipe.lds_w[kw_off + p8_kw4 + 3u][p8_rr0 + 64u] = wv1.w;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         auto run_sdot_half = [&](auto mi_half_tag) __attribute__((always_inline)) {
             constexpr uint32_t MI_H = decltype(mi_half_tag)::value;
@@ -4189,7 +4189,7 @@ __device__ __forceinline__ void fitq2_i8_gemm_a8_bm64_bn128_impl(const Hix2Fitq2
         run_sdot_half(MiTag0{});
         __builtin_amdgcn_sched_barrier(0);
         run_sdot_half(MiTag1{});
-        if (kb + 1u < kb_end) __syncthreads();
+        if (kb + 1u < kb_end) hix2_kir::kir_lds_barrier();
     }
 
     const uint32_t col_base = rt * 128u + lane * 4u;
@@ -4204,7 +4204,7 @@ __device__ __forceinline__ void fitq2_i8_gemm_a8_bm64_bn128_impl(const Hix2Fitq2
     if constexpr (!SplitK) {
         if (do_unrot) {
             __builtin_amdgcn_sched_barrier(0);
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             G_CPTR(uint32_t) osig_ptr = (args.out_signs_va != 0ull)
                 ? reinterpret_cast<G_CPTR(uint32_t)>(args.out_signs_va)
                 : nullptr;
@@ -4230,11 +4230,11 @@ __device__ __forceinline__ void fitq2_i8_gemm_a8_bm64_bn128_impl(const Hix2Fitq2
                         }
                     }
                 }
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
                 fitq2_bm64_bn128_unrot128_wave_pass(
                     smem_bn128.unrot, out_pid_lds, args.out_va, osig_ptr,
                     m_start, m_hi, col_base, row_stride, out_f32, wave, lane, uvalid, usig);
-                if (half_m == 0u && count > 32u) __syncthreads();
+                if (half_m == 0u && count > 32u) hix2_kir::kir_lds_barrier();
             }
             return;
         }
@@ -4305,7 +4305,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_bm32_bn64_v4_impl(const Hix2FitqGe
             src_row_lds[tid] = 0u;
         }
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     const uint32_t hw = tid >> 4;
     const uint32_t dec_r = tid & 15u;
@@ -4374,7 +4374,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_bm32_bn64_v4_impl(const Hix2FitqGe
             lds_w[kw_off + dec_kw0 + 2u][dcl] = q[2];
             lds_w[kw_off + dec_kw0 + 3u][dcl] = q[3];
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         if (m_base_u < count_u) {
             const uint32_t kw_base_u = hix2_readfirst_u32(kt_b * 4u);
@@ -4433,7 +4433,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_bm32_bn64_v4_impl(const Hix2FitqGe
                 facc[mi][1] += fitq2_blk_contrib<CodeId>(acc[mi][1], unit, xsc, xsm, dyn.kShiftC);
             }
         }
-        if (kb + 1u < k_blk) __syncthreads();
+        if (kb + 1u < k_blk) hix2_kir::kir_lds_barrier();
     }
 
     const uint32_t col_base = rt * 64u + lane * 2u;

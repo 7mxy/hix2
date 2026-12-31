@@ -12,6 +12,7 @@
 #include "hix2_kir_mma.h"
 #include "hix2_kir_quant.h"
 #include "hix2_kir_reduce.h"
+#include "hix2_kir_sched.h"
 
 namespace hix2_kir {
 
@@ -23,14 +24,14 @@ __device__ __forceinline__ float kir_block_reduce_amax(float v, float* red, uint
     v = fmaxf(v, hix2_shfl_xor_f32<2>(v));
     v = fmaxf(v, hix2_shfl_xor_f32<1>(v));
     if ((tid & 31u) == 0u) red[tid >> 5] = v;
-    __syncthreads();
+    kir_lds_barrier();
     if (tid == 0u) {
         float m = red[0];
         #pragma unroll
         for (uint32_t w = 1u; w < NWaves; ++w) m = fmaxf(m, red[w]);
         red[0] = m;
     }
-    __syncthreads();
+    kir_lds_barrier();
     return red[0];
 }
 
@@ -42,14 +43,14 @@ __device__ __forceinline__ int32_t kir_block_reduce_i32(int32_t v, int32_t* red,
     v += hix2_shfl_xor_i32<2>(v);
     v += hix2_shfl_xor_i32<1>(v);
     if ((tid & 31u) == 0u) red[tid >> 5] = v;
-    __syncthreads();
+    kir_lds_barrier();
     if (tid == 0u) {
         int32_t s = red[0];
         #pragma unroll
         for (uint32_t w = 1u; w < NWaves; ++w) s += red[w];
         red[0] = s;
     }
-    __syncthreads();
+    kir_lds_barrier();
     return red[0];
 }
 
@@ -155,10 +156,10 @@ __device__ __forceinline__ void kir_fwht_quant_blk128_driver(
             if (do_fwht_small) {
                 hix2_lds_fwht_chunk(lds_buf, chunk, rot_in, tid);
             } else {
-                __syncthreads();
+                kir_lds_barrier();
             }
             kir_lds_quant_blk128_chunk(lds_buf, out_w, out_sc_row, out_sum_row, c0, chunk, k_cols, tid);
-            __syncthreads();
+            kir_lds_barrier();
         }
         return;
     }
@@ -190,7 +191,7 @@ __device__ __forceinline__ void kir_fwht_quant_blk128_driver(
             }
             hix2_lds_fwht_chunk(lds_buf, 4096u, 4096u, tid);
             kir_lds_quant_blk128_chunk(lds_buf, out_w, out_sc_row, out_sum_row, c0, 4096u, k_cols, tid);
-            __syncthreads();
+            kir_lds_barrier();
         }
     }
 }
@@ -244,7 +245,7 @@ __device__ __forceinline__ void kir_fwht_quant_blk128_wave_cross(
             *reinterpret_cast<float4*>(&cross_lds[wave][lane * 4u]) =
                 make_float4(v[0], v[1], v[2], v[3]);
         }
-        __syncthreads();
+        kir_lds_barrier();
         if (w_active) {
             if (rot_in == 256u) {
                 const float4 q = *reinterpret_cast<const float4*>(&cross_lds[wave ^ 1u][lane * 4u]);
@@ -271,7 +272,7 @@ __device__ __forceinline__ void kir_fwht_quant_blk128_wave_cross(
             }
             kir_quantize_blk128_wave32(v, out_w, out_sc_row, out_sum_row, kb, kb * 128u + lane * 4u, k_cols, lane);
         }
-        if (c0 + 1024u < k_cols) __syncthreads();
+        if (c0 + 1024u < k_cols) kir_lds_barrier();
     }
 }
 

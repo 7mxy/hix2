@@ -1722,3 +1722,9 @@ test "DeviceHAL grantHostBufferAccess gates MemKind and falls back cleanly" {
     try std.testing.expect(!dev_with.grantHostBufferAccess(host_buf, &.{ 0, 1 }));
     try std.testing.expectEqual(@as(usize, 3), mock.calls);
 }
+
+pub const ops_seam = @import("ops_seam.zig");
+
+test {
+    _ = ops_seam;
+}

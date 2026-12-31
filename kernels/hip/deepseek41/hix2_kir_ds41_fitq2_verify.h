@@ -24,7 +24,7 @@ __device__ __forceinline__ void ds41_verify_tile(const Hix2FitqGemvA8Args& args)
     const uint32_t k = d->k_cols;
     const uint32_t n = d->r_total;
     const uint32_t first_row = blockIdx.y * rows;
-    if (args.m_tokens < 4u || args.m_tokens > max_rows || first_row >= args.m_tokens || args.router_ids_va || d->code != CodeId ||
+    if (args.m_tokens == 0u || args.m_tokens > max_rows || first_row >= args.m_tokens || args.router_ids_va || d->code != CodeId ||
         (k & 127u) || (n & 31u) || blockIdx.x >= n / channels || args.out_stride < n) return;
 
     const uint32_t row = first_row + wave;
@@ -216,7 +216,7 @@ __device__ __forceinline__ void ds41_verify_plain8(const Hix2FitqGemvA8Args& arg
     const uint32_t n = d->r_total;
     const uint32_t k = d->k_cols;
     const uint32_t first_row = blockIdx.y * rows;
-    if (args.router_ids_va || args.m_tokens < 4u || args.m_tokens > max_rows ||
+    if (args.router_ids_va || args.m_tokens == 0u || args.m_tokens > max_rows ||
         args.m_tokens <= first_row || d->code != HIX2_FITQ_CODE_V2_PLAIN8 ||
         (k & 127u) || (n & 31u) || blockIdx.x >= n / 32u || args.out_stride < n) return;
     const uint32_t lane = threadIdx.x & 7u;

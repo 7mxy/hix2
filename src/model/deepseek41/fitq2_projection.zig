@@ -14,10 +14,10 @@ pub fn multiRowGemv(kernels: fitq.Fitq2CodeKernels, tokens: u32, enabled: bool) 
     return if (tokens <= 4) kernels.gemv_a8_m4 else kernels.gemv_a8_m8;
 }
 
-// A workgroup covers 32 output channels, four tokens and concurrent K blocks.
-// The scalar path remains available for windows shorter than four rows.
+// A workgroup covers 32 output channels, up to four tokens and concurrent K blocks.
+// The scalar path remains available for single-token decode (m=1).
 pub fn verifyTile(kernels: fitq.Fitq2CodeKernels, tokens: u32, cols: u32, rows: u32, enabled: bool) ?hal.KernelDesc {
-    if (!enabled or tokens < 4 or tokens > 24 or cols == 0 or cols % 128 != 0 or rows == 0 or rows % 32 != 0) return null;
+    if (!enabled or tokens < 2 or tokens > 24 or cols == 0 or cols % 128 != 0 or rows == 0 or rows % 32 != 0) return null;
     return kernels.verify_tile;
 }
 
@@ -587,7 +587,7 @@ pub const Projection = struct {
 // Keep the M4-M8 kernel contracts unchanged. Up to three contiguous launches
 // cover up to twenty-four rows with no partial launch smaller than four.
 pub fn firstTileRows(total: u32) u32 {
-    std.debug.assert(total >= 4 and total <= 24);
+    std.debug.assert(total >= 2 and total <= 24);
     return if (total <= 8) total else if (total <= 12) 4 else 8;
 }
 
@@ -598,7 +598,7 @@ pub fn reuseEnabled(requested: bool, ranks: usize, expanded: bool) bool {
 const TileLaunch = struct { threads: u32, groups: u32, single: bool };
 
 fn tileLaunch(m: u32, expanded: bool, reuse: bool, plain8: bool) TileLaunch {
-    std.debug.assert(m >= 4 and m <= 8);
+    std.debug.assert(m >= 2 and m <= 8);
     const single = reuse and !expanded and m > 4;
     return .{
         .threads = if (expanded or (single and !plain8)) 256 else 128,
@@ -630,7 +630,7 @@ test "FITQ2 batch reuse preserves TP8 and four row dispatch" {
 }
 
 pub fn useGrid24(enabled: bool, world: usize, tokens: u32, expanded: bool, reuse: bool) bool {
-    return enabled and world == 4 and tokens >= 4 and tokens <= 24 and !expanded and !reuse;
+    return enabled and world == 4 and tokens >= 2 and tokens <= 24 and !expanded and !reuse;
 }
 
 test "FITQ2 batch grid covers every output row once and excludes TP8" {
@@ -640,8 +640,8 @@ test "FITQ2 batch grid covers every output row once and excludes TP8" {
         try std.testing.expect(!useGrid24(false, 4, m, false, false));
         try std.testing.expect(!useGrid24(true, 4, m, true, false));
         try std.testing.expect(!useGrid24(true, 4, m, false, true));
-        try std.testing.expectEqual(n >= 4 and n <= 24, useGrid24(true, 4, m, false, false));
-        if (n < 4 or n > 24) continue;
+        try std.testing.expectEqual(n >= 2 and n <= 24, useGrid24(true, 4, m, false, false));
+        if (n < 2 or n > 24) continue;
         var seen: [24]u8 = @splat(0);
         for (0..(n + 3) / 4) |group| {
             for (0..4) |wave| {
@@ -655,7 +655,7 @@ test "FITQ2 batch grid covers every output row once and excludes TP8" {
 
 pub fn submitTiles(device: hal.DeviceHAL, queue: hal.QueueHandle, kernel: hal.KernelDesc, args: abi.Hix2FitqGemvA8Args, n: u32, k: u32, wide: bool, reuse: ?hal.KernelDesc, plain8: bool, grid24: ?hal.KernelDesc, opts: hal.DispatchOpts) !void {
     const total = args.m_tokens;
-    if (total < 4 or total > 24 or k % 128 != 0 or n % 32 != 0 or args.out_stride < n or args.out_f32 != 0)
+    if (total < 2 or (wide and total < 4) or total > 24 or k % 128 != 0 or n % 32 != 0 or args.out_stride < n or args.out_f32 != 0)
         return error.InvalidFitq2ProjectionShape;
     if (grid24) |grid| {
         if (!wide and reuse == null) {
@@ -696,7 +696,7 @@ test "FITQ2 batch split covers contiguous verification rows without scalar tails
 // Keep each quantizer's mutable bytes private until both multiplies finish.
 // Each plane is sliced separately because its block count and alignment differ.
 pub fn pairScratch(s: Scratch, tokens: u32, k: u32) ?Scratch {
-    if (tokens < 4 or tokens > 24 or k == 0 or k % 128 != 0) return null;
+    if (tokens < 2 or tokens > 24 or k == 0 or k % 128 != 0) return null;
     const bytes = @as(usize, tokens) * k;
     const sc = bytes / 128 * 4;
     return .{
@@ -736,7 +736,9 @@ test "FITQ2 batch pair scratch isolates all activation planes including ragged b
             try std.testing.expect(plane.va + q.size <= q.va and q.va + q.size <= plane.va + plane.size);
         }
     }
-    try std.testing.expect(pairScratch(s, 3, 5120) == null);
+    try std.testing.expect(pairScratch(s, 1, 5120) == null);
+    try std.testing.expect(pairScratch(s, 2, 5120) != null);
+    try std.testing.expect(pairScratch(s, 3, 5120) != null);
     try std.testing.expect(pairScratch(s, 25, 5120) == null);
     try std.testing.expect(pairScratch(s, 6, 5152) == null);
     s.sums.size = 1983;

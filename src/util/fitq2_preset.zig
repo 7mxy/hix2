@@ -134,7 +134,8 @@ pub fn requestDefaults(mode: Mode, s: anytype) void {
             s.hix2_fitq2_row_select = false;
             s.hix2_fitq2_shared_tail = true;
             s.hix2_fitq2_head24 = true;
-            s.hix2_fitq2_score_floor = 25;
+            s.hix2_fitq2_score_floor = 40;
+            s.hix2_fitq2_limit_gate = true;
             s.hix2_fitq2_group_index = true;
             s.hix2_fitq2_joint24 = true;
             s.hix2_fitq2_vary_depth = true;
@@ -152,7 +153,6 @@ pub fn requestDefaults(mode: Mode, s: anytype) void {
             s.hix2_fitq2_resident_first = false;
             s.hix2_fitq2_narrow_index = true;
             s.hix2_fitq2_gate_norm = false;
-            s.hix2_fitq2_limit_gate = false;
             s.hix2_fitq2_pf_fences = false;
         },
         .c2, .c4 => {
@@ -161,7 +161,8 @@ pub fn requestDefaults(mode: Mode, s: anytype) void {
             s.hix2_fitq2_row_select = false;
             s.hix2_fitq2_shared_tail = true;
             s.hix2_fitq2_head24 = true;
-            s.hix2_fitq2_score_floor = 25;
+            s.hix2_fitq2_score_floor = 40;
+            s.hix2_fitq2_limit_gate = true;
             s.hix2_fitq2_group_index = true;
             s.hix2_fitq2_joint24 = true;
             s.hix2_fitq2_vary_depth = true;
@@ -239,5 +240,7 @@ test "fitq2_preset symmetric_pcie overrides ASYM_PAIRS and c1 enables joint veri
     } = .{};
     requestDefaults(.c1, &opts);
     try std.testing.expect(opts.hix2_fitq2_joint and opts.hix2_fitq2_joint24 and opts.hix2_fitq2_narrow_index);
+    try std.testing.expectEqual(@as(u32, 40), opts.hix2_fitq2_score_floor);
+    try std.testing.expect(opts.hix2_fitq2_limit_gate);
     try std.testing.expect(!opts.hix2_fitq2_rope_batch and !opts.hix2_fitq2_drain);
 }

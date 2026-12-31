@@ -5956,7 +5956,7 @@ test "V620 preset normal requests, concurrency selection, opt-out and overrides"
     preset.active = .c4;
     var group = try api(alloc, "POST", url, "{" ++ msg, "mistral5", .mistral5);
     defer group.deinit();
-    try std.testing.expect(group.sampling.hix2_fitq2_joint and group.sampling.hix2_fitq2_score_floor == 25);
+    try std.testing.expect(group.sampling.hix2_fitq2_joint and group.sampling.hix2_fitq2_score_floor == 40 and group.sampling.hix2_fitq2_limit_gate);
     var single = try api(alloc, "POST", url, body, "mistral5", .mistral5);
     defer single.deinit();
     try std.testing.expect(single.sampling.hix2_fitq2_narrow_index and single.sampling.hix2_fitq2_joint);

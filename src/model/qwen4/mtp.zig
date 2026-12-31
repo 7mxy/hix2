@@ -3178,7 +3178,7 @@ pub const MtpRuntime = struct {
     /// and `rk.scratch.s` in VRAM across steps, saves final `last_s_mtp` (slot 0),
     /// and copies `n_steps` drafted tokens to `rr0.out_tok_host` (slot 5).
     fn ensureMtpMegaState(self: *MtpRuntime, engine: anytype) !bool {
-        if (self.no_mega) return false;
+        if (self.no_mega or KvPagerMod.isHi2Kv(engine.cfg.kv_mode)) return false;
         if (self.mega_inited) return self.mega_eligible;
         self.mega_inited = true;
         self.mega_eligible = false;

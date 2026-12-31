@@ -2211,21 +2211,54 @@ __device__ __forceinline__ void v7_gemv_plain8_sk_run(Hix2Hi2V7MatmulArgs args) 
     for (int mi = 0; mi < BM; ++mi) acc[mi] = 0;
 
     const size_t tile_stride_u4 = static_cast<size_t>(n_rt) * 16u;
-    for (uint32_t kt = (wave << 1) + half; kt < n_kt; kt += kStepKt) {
-        G_CPTR(hix2_kir::kir_u32x4) wp = codes_u4 + static_cast<size_t>(kt) * tile_stride_u4 + static_cast<size_t>(rt) * 16u + row_in;
-        const hix2_kir::kir_u32x4 wv = (use_slc != 0u)
-            ? hix2_kir::kir_load_u4_nt_view(wp, view, 1u)
-            : *wp;
-        #pragma unroll
-        for (int mi = 0; mi < BM; ++mi) {
-            const uint32_t m = m0 + static_cast<uint32_t>(mi);
-            if (m < args.m_tokens) {
-                const uint4 xv = x_u4[static_cast<size_t>(m) * x_row_u4 + kt];
-                int32_t d = hix2_kir::kir_dot4_i8(wv[0], xv.x, acc[mi]);
-                d = hix2_kir::kir_dot4_i8(wv[1], xv.y, d);
-                d = hix2_kir::kir_dot4_i8(wv[2], xv.z, d);
-                acc[mi] = hix2_kir::kir_dot4_i8(wv[3], xv.w, d);
+    const size_t w_step_u4 = static_cast<size_t>(kStepKt) * tile_stride_u4;
+    const uint32_t m_rem = args.m_tokens - m0;
+    const uint32_t m_last = args.m_tokens - 1u;
+    size_t x_off[BM];
+    #pragma unroll
+    for (int mi = 0; mi < BM; ++mi) {
+        const uint32_t m = (static_cast<uint32_t>(mi) < m_rem) ? (m0 + static_cast<uint32_t>(mi)) : m_last;
+        x_off[mi] = static_cast<size_t>(m) * x_row_u4;
+    }
+
+    auto load_wv = [&](G_CPTR(hix2_kir::kir_u32x4) wp) __attribute__((always_inline)) -> hix2_kir::kir_u32x4 {
+        return (use_slc != 0u) ? hix2_kir::kir_load_u4_nt_view(wp, view, 1u) : *wp;
+    };
+
+    const uint32_t kt0 = (wave << 1) + half;
+    if (kt0 < n_kt) {
+        G_CPTR(hix2_kir::kir_u32x4) wp = codes_u4 + static_cast<size_t>(kt0) * tile_stride_u4 + static_cast<size_t>(rt) * 16u + row_in;
+        hix2_kir::kir_u32x4 wv_cur = load_wv(wp);
+        #pragma unroll 1
+        for (uint32_t kt = kt0; kt < n_kt; kt += kStepKt) {
+            const bool has_nxt = (kt + kStepKt < n_kt);
+            wp += w_step_u4;
+            hix2_kir::kir_u32x4 wv_nxt = wv_cur;
+            if constexpr (BM >= 4) {
+                #pragma unroll
+                for (int mb = 0; mb < BM; mb += 2) {
+                    const uint4 x0 = x_u4[x_off[mb + 0] + kt];
+                    const uint4 x1 = x_u4[x_off[mb + 1] + kt];
+                    if (mb + 2 == BM && has_nxt) wv_nxt = load_wv(wp);
+                    int32_t d0 = hix2_kir::kir_dot4_i8(wv_cur[0], x0.x, acc[mb + 0]);
+                    int32_t d1 = hix2_kir::kir_dot4_i8(wv_cur[0], x1.x, acc[mb + 1]);
+                    d0 = hix2_kir::kir_dot4_i8(wv_cur[1], x0.y, d0);
+                    d1 = hix2_kir::kir_dot4_i8(wv_cur[1], x1.y, d1);
+                    d0 = hix2_kir::kir_dot4_i8(wv_cur[2], x0.z, d0);
+                    d1 = hix2_kir::kir_dot4_i8(wv_cur[2], x1.z, d1);
+                    acc[mb + 0] = hix2_kir::kir_dot4_i8(wv_cur[3], x0.w, d0);
+                    acc[mb + 1] = hix2_kir::kir_dot4_i8(wv_cur[3], x1.w, d1);
+                    if (mb + 2 < BM) __builtin_amdgcn_sched_barrier(0);
+                }
+            } else {
+                const uint4 xv = x_u4[x_off[0] + kt];
+                if (has_nxt) wv_nxt = load_wv(wp);
+                int32_t d = hix2_kir::kir_dot4_i8(wv_cur[0], xv.x, acc[0]);
+                d = hix2_kir::kir_dot4_i8(wv_cur[1], xv.y, d);
+                d = hix2_kir::kir_dot4_i8(wv_cur[2], xv.z, d);
+                acc[0] = hix2_kir::kir_dot4_i8(wv_cur[3], xv.w, d);
             }
+            wv_cur = wv_nxt;
         }
     }
 

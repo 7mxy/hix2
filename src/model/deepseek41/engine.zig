@@ -28,6 +28,7 @@ const mtp_mod = @import("mtp.zig");
 const ds41_weights = @import("weights.zig");
 const expert_profile_mod = @import("../../sched/expert_profile.zig");
 const ds41_runner = @import("runner.zig");
+const fitq2_experts = @import("fitq2_experts.zig");
 const qsa_kvstream = @import("../qwen4/qsa_kvstream.zig");
 
 const SPOTLIGHT_MLA_KV_FP16: u32 = 0;
@@ -1393,6 +1394,8 @@ pub const DeepSeek41Engine = struct {
     total_requests_completed: u64 = 0,
     total_requests_cancelled: u64 = 0,
     host_prefix_cache: HostPrefixCache = .{},
+    // Idle contexts to lend to the expert cache. 0 keeps the feature off.
+    kv_loan: usize = 0,
     prefill_ms_per_tok_ema: f64 = 0.0,
     expert_profile_rec: ?expert_profile_mod.ExpertProfile = null,
     expert_profile_save_path: ?[]const u8 = null,
@@ -1856,6 +1859,7 @@ pub const DeepSeek41Engine = struct {
             .spec_prior = .{},
             .disk_paths = disk_paths,
             .slots = slots,
+            .kv_loan = @min(fitq2_experts.KvLoan.configured(), n_slots - 1),
             .host_prefix_cache = .{
                 .max_bytes = if (cfg.fitq2_request_depth or prompt_tail != null or eff_kv_ring > 0) 0 else if (cfg.host_prefix_cache_max_bytes > 0) cfg.host_prefix_cache_max_bytes else autoHostPrefixCacheBudgetBytes(readEffectiveLinuxMemAvailableBytes()),
             },
@@ -2178,6 +2182,83 @@ pub const DeepSeek41Engine = struct {
         return false;
     }
 
+    /// Pick contexts to lend to the expert cache: empty ones first, then the
+    /// longest idle conversation. Keep `limit` at most, counting lent ones.
+    fn nextKvLoan(slots: []const Slot, limit: usize) ?usize {
+        var lent: usize = 0;
+        var best: ?usize = null;
+        var best_key: u64 = std.math.maxInt(u64);
+        for (slots, 0..) |*sl, i| {
+            if (i >= fitq2_experts.KvLoan.max_contexts) break;
+            if (sl.kv.lent) {
+                lent += 1;
+                continue;
+            }
+            if (sl.in_use) continue;
+            const key = if (sl.processed_pos == 0) 0 else sl.last_used;
+            if (key < best_key) {
+                best_key = key;
+                best = i;
+            }
+        }
+        return if (lent < limit) best else null;
+    }
+
+    /// Smallest key is admitted first. An empty context beats all others. If
+    /// the loan limit still leaves room for an idle conversation, take a lent
+    /// context before that conversation. Otherwise it would be forgotten soon
+    /// anyway, so reuse its context and leave the cached experts in place.
+    fn admissionKey(sl: *const Slot, keep_idle: bool) u64 {
+        if (sl.kv.lent) return if (keep_idle) 1 else std.math.maxInt(u64) - 1;
+        if (sl.processed_pos == 0) return 0;
+        return @min(sl.last_used +| 1, std.math.maxInt(u64) - 2);
+    }
+
+    test "deepseek41 FITQ2 KV loan takes idle contexts in order and keeps active ones" {
+        const t = std.testing;
+        var slots: [4]Slot = undefined;
+        for (&slots, 0..) |*sl, i| {
+            sl.in_use = i == 0;
+            sl.processed_pos = if (i == 3) 0 else 100;
+            sl.last_used = 10 - i;
+            sl.kv.lent = false;
+        }
+        try t.expectEqual(@as(?usize, null), nextKvLoan(&slots, 0));
+        for ([_]usize{ 3, 2, 1 }) |want| {
+            const i = nextKvLoan(&slots, 3).?;
+            try t.expectEqual(want, i);
+            slots[i].kv.lent = true;
+        }
+        try t.expectEqual(@as(?usize, null), nextKvLoan(&slots, 3));
+        // The active context is never offered, even with room left.
+        try t.expectEqual(@as(?usize, null), nextKvLoan(&slots, 4));
+        slots[3].kv.lent = false;
+        try t.expectEqual(@as(u64, 0), admissionKey(&slots[3], true));
+        slots[0].in_use = false;
+        try t.expect(admissionKey(&slots[1], true) < admissionKey(&slots[0], true));
+        try t.expect(admissionKey(&slots[1], false) > admissionKey(&slots[0], false));
+    }
+
+    fn lendIdleKv(self: *DeepSeek41Engine) void {
+        if (self.kv_loan == 0 or self.waiting.items.len != 0 or !self.hasReadyDecode()) return;
+        while (nextKvLoan(self.slots, self.kv_loan)) |i| {
+            const sl = &self.slots[i];
+            if (!self.rn.lendKv(&sl.kv, i)) {
+                std.debug.print("[fitq2-kv-loan] off: this model or layout cannot use idle contexts\n", .{});
+                self.kv_loan = 0;
+                return;
+            }
+            // The rows are gone, so this conversation can no longer be resumed.
+            sl.processed_pos = 0;
+            sl.steer_cache_salt = 0;
+            sl.mtp_window_valid_from = 0;
+            self.clearSlotPendingCkpts(sl);
+            sl.ngram.reset();
+            resetSlotMtpKv(sl);
+            sl.history.clearRetainingCapacity();
+        }
+    }
+
     fn admitWaiting(self: *DeepSeek41Engine) !void {
         while (self.waiting.items.len > 0) {
             const wr0 = self.waiting.items[0];
@@ -2210,9 +2291,12 @@ pub const DeepSeek41Engine = struct {
             var tgt: ?*Slot = if (use_snap) null else hit_slot;
             if (tgt == null) {
                 var best_lru: u64 = std.math.maxInt(u64);
+                var active: usize = 0;
+                for (self.slots) |*sl| active += @intFromBool(sl.in_use);
+                const keep_idle = self.slots.len - self.kv_loan > active + 1;
                 for (self.slots) |*sl| {
                     if (sl.in_use) continue;
-                    const key: u64 = if (sl.processed_pos == 0) 0 else sl.last_used;
+                    const key = admissionKey(sl, keep_idle);
                     if (key < best_lru) {
                         best_lru = key;
                         tgt = sl;
@@ -2220,6 +2304,7 @@ pub const DeepSeek41Engine = struct {
                 }
             }
             const sl = tgt orelse break;
+            if (sl.kv.lent) try self.rn.reclaimKv(&sl.kv, sl.slot_idx);
             const wr = self.waiting.orderedRemove(0);
             defer self.allocator.free(wr.prompt_tokens);
 
@@ -4338,6 +4423,7 @@ pub const DeepSeek41Engine = struct {
 
     pub fn step(self: *DeepSeek41Engine) !bool {
         try self.admitWaiting();
+        self.lendIdleKv();
 
         // Alternate prefill and decode turns when both exist so queued short requests
         // cannot starve active decode slots or other prefill slots.
@@ -4898,6 +4984,7 @@ pub const DeepSeek41Engine = struct {
         }
 
         const sl = &self.slots[0];
+        if (sl.kv.lent) try self.rn.reclaimKv(&sl.kv, 0);
         self.rn.spotlight = null;
         defer self.rn.spotlight = null;
         defer if (gpu_idle) {

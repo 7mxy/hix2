@@ -53,6 +53,41 @@ void hix2_ds41_fitq2_decode_loan_copy_down(Hix2Ds41Fitq2DecodeLoanArgs args) {
     hix2_kir::copy_fitq2_loan<false, 2>(args);
 }
 
+// Same cache with extra pages in KV contexts that no conversation uses.
+extern "C" __global__ __launch_bounds__(128)
+void hix2_ds41_fitq2_kv_loan_prepare(Hix2Ds41Fitq2KvLoanArgs args) {
+    hix2_kir::prepare_fitq2_decode<true, true, false, 128, true>(args.loan.stage, args.loan, &args);
+}
+
+extern "C" __global__ __launch_bounds__(160)
+void hix2_ds41_fitq2_kv_loan_prepare24(Hix2Ds41Fitq2KvLoanArgs args) {
+    hix2_kir::prepare_fitq2_decode<true, true, false, 160, true>(args.loan.stage, args.loan, &args);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_fitq2_kv_loan_copy(Hix2Ds41Fitq2KvLoanArgs args) {
+    hix2_kir::copy_fitq2_kv_loan(args);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_fitq2_kv_loan_copy_gate(Hix2Ds41Fitq2KvLoanArgs args) {
+    hix2_kir::copy_fitq2_kv_loan<1>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_fitq2_kv_loan_copy_down(Hix2Ds41Fitq2KvLoanArgs args) {
+    hix2_kir::copy_fitq2_kv_loan<2>(args);
+}
+
+// A reclaimed context starts from zeros, as after allocation.
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_zero(Hix2Ds41ZeroArgs args) {
+    G_PTR(uint4) dst = reinterpret_cast<G_PTR(uint4)>(args.dst_va);
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < args.vectors; i += stride)
+        dst[i] = make_uint4(0u, 0u, 0u, 0u);
+}
+
 // Keep the router's original pair index. This preserves the final top-k
 // reduction order and lets the two passes write disjoint rows of one buffer.
 extern "C" __global__ __launch_bounds__(128)

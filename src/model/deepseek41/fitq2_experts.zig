@@ -322,6 +322,144 @@ pub const PackedLoan = struct {
     }
 };
 
+/// Extra adaptive pages in the KV memory of contexts without a conversation.
+/// Every context has the same layout, so one plan per rank covers them all.
+pub const KvLoan = struct {
+    pub const max_contexts = abi.HIX2_DS41_FITQ2_KV_LOAN_CONTEXTS;
+    pub const max_pages = abi.HIX2_DS41_FITQ2_KV_LOAN_PER_CONTEXT;
+    pub const max_slots = abi.HIX2_DS41_FITQ2_KV_LOAN_SLOTS;
+
+    /// Pages of each layer in one context, and where they start.
+    pub const Plan = struct {
+        pages: [40]u8 = @splat(0),
+        offsets: [40]u64 = @splat(0),
+        used: u64 = 0,
+        total: u32 = 0,
+
+        /// One page count per layer. Never exceed the default footprint.
+        pub fn custom(strides: *const [40]u32, limit: u64, digits: []const u8) ?Plan {
+            if (digits.len != 40) return null;
+            var out: Plan = .{};
+            for (strides, digits, 0..) |stride, c, l| {
+                if (stride == 0 or stride % 256 != 0 or c < '0' or c > '0' + max_pages) return null;
+                const n = c - '0';
+                out.pages[l] = n;
+                out.offsets[l] = out.used;
+                out.used += @as(u64, stride) * n;
+                if (out.used > limit) return null;
+                out.total += n;
+            }
+            return if (out.total == 0) null else out;
+        }
+
+        /// Give every layer one page per round until the space runs out.
+        /// A layer that no longer fits is skipped, smaller ones can still fit.
+        pub fn init(strides: *const [40]u32, bytes: u64) Plan {
+            var out: Plan = .{};
+            for (strides) |stride| if (stride == 0 or stride % 256 != 0) return .{};
+            for (0..max_pages) |_| {
+                for (strides, &out.pages) |stride, *n| {
+                    if (stride > bytes - out.used) continue;
+                    n.* += 1;
+                    out.used += stride;
+                    out.total += 1;
+                }
+            }
+            var cursor: u64 = 0;
+            for (strides, out.pages, &out.offsets) |stride, n, *offset| {
+                offset.* = cursor;
+                cursor += @as(u64, stride) * n;
+            }
+            std.debug.assert(cursor == out.used);
+            return out;
+        }
+    };
+
+    /// Contexts lent for the current turn. The generation only grows, so an
+    /// expert copied before a context was reclaimed can never look valid.
+    pub const Leases = struct {
+        base: [max_contexts]u64 = @splat(0),
+        generation: [max_contexts]u64 = @splat(0),
+
+        pub fn any(self: *const Leases) bool {
+            for (self.base) |va| if (va != 0) return true;
+            return false;
+        }
+
+        pub fn lend(self: *Leases, context: usize, va: u64) void {
+            std.debug.assert(va != 0 and self.base[context] == 0);
+            self.generation[context] += 1;
+            self.base[context] = va;
+        }
+
+        pub fn reclaim(self: *Leases, context: usize) void {
+            self.base[context] = 0;
+        }
+    };
+
+    /// Contexts to lend, 0 to 3. Zero keeps the feature off.
+    pub fn parse(raw: ?[]const u8) usize {
+        const n = std.fmt.parseInt(usize, raw orelse return 0, 10) catch return 0;
+        return if (n < max_contexts) n else 0;
+    }
+
+    pub fn configured() usize {
+        return parse(util.env.getSlice(util.env.Names.ds41_fitq2_kv_loan));
+    }
+};
+
+test "KV loan per-rank plan bounds and offsets" {
+    const strides: [40]u32 = @splat(512);
+    const p = KvLoan.Plan.custom(&strides, 20480, "4020000240200002402000024020000240200002").?;
+    try std.testing.expectEqual(@as(u64, 20480), p.used);
+    try std.testing.expectEqual(@as(u64, 2048), p.offsets[2]);
+    for ([_][]const u8{ "4", "0000000000000000000000000000000000000000", "5555555555555555555555555555555555555555", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "2222222222222222222222222222222222222222" }) |bad| {
+        try std.testing.expect(KvLoan.Plan.custom(&strides, 20480, bad) == null);
+    }
+}
+
+test "deepseek41 FITQ2 KV loan pages stay inside one context and never overlap" {
+    const t = std.testing;
+    var strides: [40]u32 = undefined;
+    for (&strides, 0..) |*s, i| s.* = @intCast(256 * (24000 + (i * 7919) % 9000));
+    var sum: u64 = 0;
+    for (strides) |s| sum += s;
+    for ([_]u64{ 0, 255, strides[0], sum - 1, sum, 2 * sum + sum / 2, 4 * sum, 9 * sum }) |bytes| {
+        const plan = KvLoan.Plan.init(&strides, bytes);
+        var cursor: u64 = 0;
+        var total: u32 = 0;
+        for (plan.pages, plan.offsets, strides) |n, offset, stride| {
+            try t.expect(n <= KvLoan.max_pages and offset % 256 == 0);
+            try t.expectEqual(cursor, offset);
+            cursor += @as(u64, n) * stride;
+            total += n;
+        }
+        try t.expect(cursor <= bytes);
+        try t.expectEqual(cursor, plan.used);
+        try t.expectEqual(total, plan.total);
+        if (bytes >= sum) for (plan.pages) |n| try t.expect(n >= 1);
+        if (bytes >= 4 * sum) for (plan.pages) |n| try t.expectEqual(@as(u8, KvLoan.max_pages), n);
+    }
+    strides[3] = 100;
+    try t.expectEqual(@as(u32, 0), KvLoan.Plan.init(&strides, sum).total);
+}
+
+test "deepseek41 FITQ2 KV loan never reuses a generation after reclaiming" {
+    const t = std.testing;
+    var leases: KvLoan.Leases = .{};
+    try t.expect(!leases.any());
+    leases.lend(2, 4096);
+    const first = leases.generation[2];
+    try t.expect(leases.any() and leases.base[0] == 0);
+    leases.reclaim(2);
+    try t.expect(!leases.any());
+    leases.lend(2, 4096);
+    try t.expect(leases.generation[2] > first);
+    try t.expectEqual(@as(usize, 0), KvLoan.parse(null));
+    try t.expectEqual(@as(usize, 3), KvLoan.parse("3"));
+    for ([_][]const u8{ "4", "-1", "on", "" }) |bad| try t.expectEqual(@as(usize, 0), KvLoan.parse(bad));
+}
+
 test "deepseek41 FITQ2 TP4 packed bank never overlaps transient writes or preceding layers" {
     var pages: [40]usize = undefined;
     var layout: [40]PackedLoan = undefined;
@@ -591,7 +729,35 @@ pub const DecodeStage = struct {
         tag_stride: usize,
         tags_va: u64,
         layers: usize,
+        kv: ?KvKernels = null,
     };
+    const KvKernels = struct {
+        prepare: hal.KernelDesc,
+        prepare24: hal.KernelDesc,
+        copy: hal.KernelDesc,
+        gate_copy: hal.KernelDesc,
+        down_copy: hal.KernelDesc,
+        zero: hal.KernelDesc,
+        tags_va: u64,
+
+        const tag_bytes = KvLoan.max_slots * @sizeOf(u64);
+    };
+
+    /// Layer view of the lent contexts for one submission.
+    pub const KvPages = struct { va: [KvLoan.max_contexts]u64, generation: [KvLoan.max_contexts]u64, pages: u32 };
+
+    pub fn canLendKv(self: DecodeStage) bool {
+        const cache = self.loan_cache orelse return false;
+        return cache.kv != null;
+    }
+
+    /// Clear a reclaimed context before a conversation can use it.
+    pub fn zero(self: DecodeStage, device: hal.DeviceHAL, q: hal.QueueHandle, va: u64, bytes: u64) !void {
+        const kv = self.loan_cache.?.kv.?;
+        std.debug.assert(va % 256 == 0 and bytes % 16 == 0);
+        const args: abi.Hix2Ds41ZeroArgs = .{ .dst_va = va, .vectors = bytes / 16 };
+        try device.submitKernelEx(q, kv.zero, .{ 512, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+    }
 
     prepare_kernel: hal.KernelDesc,
     copy_kernel: hal.KernelDesc,
@@ -629,7 +795,8 @@ pub const DecodeStage = struct {
     }
 
     pub fn scratchBytes(experts: usize, layers: usize) usize {
-        const cache_bytes = if (hotLoanEnabled()) layers * tagStride(experts) * @sizeOf(u64) + 64 else 0;
+        const kv_bytes = if (KvLoan.configured() != 0) layers * KvKernels.tag_bytes + 64 else 0;
+        const cache_bytes = if (hotLoanEnabled()) layers * tagStride(experts) * @sizeOf(u64) + 64 + kv_bytes else 0;
         return 2 * experts * @sizeOf(abi.Hix2FitqDesc) +
             copy_list_words * @sizeOf(u32) + 3 * 64 + cache_bytes;
     }
@@ -661,6 +828,20 @@ pub const DecodeStage = struct {
                 .tag_stride = tag_stride,
                 .tags_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(tags), 64)).va,
                 .layers = layers,
+                .kv = if (KvLoan.configured() != 0 and device.gfxTarget(dev_idx) == hal.parseGfxTarget("gfx1030")) kv: {
+                    const kv_tags = try allocator.alloc(u64, layers * KvLoan.max_slots);
+                    defer allocator.free(kv_tags);
+                    @memset(kv_tags, 0);
+                    break :kv .{
+                        .prepare = try device.getKernel(module, "hix2_ds41_fitq2_kv_loan_prepare"),
+                        .prepare24 = try device.getKernel(module, "hix2_ds41_fitq2_kv_loan_prepare24"),
+                        .copy = try device.getKernel(module, "hix2_ds41_fitq2_kv_loan_copy"),
+                        .gate_copy = try device.getKernel(module, "hix2_ds41_fitq2_kv_loan_copy_gate"),
+                        .down_copy = try device.getKernel(module, "hix2_ds41_fitq2_kv_loan_copy_down"),
+                        .zero = try device.getKernel(module, "hix2_ds41_zero"),
+                        .tags_va = (try arena.allocUpload(device, std.mem.sliceAsBytes(kv_tags), 64)).va,
+                    };
+                } else null,
             };
         } else null;
         return .{
@@ -804,6 +985,34 @@ pub const DecodeStage = struct {
                 cache.copy_kernel;
             if (options.adaptive_loan and bank.n_experts_local > 512) return error.InvalidFitq2ExpertPlacement;
             if (options.frequency and !options.adaptive_loan) return error.InvalidFitq2ExpertPlacement;
+            // Extra pages in idle KV contexts. Only the plain adaptive LRU path
+            // knows them. Every other path keeps using the bank slots alone.
+            const kv_pages: ?KvPages = if (cache.kv != null and bank.packed_loan != null and options.adaptive_loan and
+                !options.frequency and !options.pipelined_copy and args.stage_slots == 16) options.kv_pages else null;
+            if (kv_pages) |pages| {
+                const kv = cache.kv.?;
+                const kv_args: abi.Hix2Ds41Fitq2KvLoanArgs = .{
+                    .loan = cache_args,
+                    .kv_tags_va = kv.tags_va + @as(u64, bank.loan_cache_layer) * KvKernels.tag_bytes,
+                    .kv_va = pages.va,
+                    .kv_generation = pages.generation,
+                    .kv_pages = pages.pages,
+                    .pad0 = 0,
+                };
+                const slots = args.stage_slots + n_hot + KvLoan.max_slots;
+                try device.submitKernelEx(q, if (wide) kv.prepare24 else kv.prepare, .{ 1, 1, 1 }, .{ if (wide) 160 else max_pairs, 1, 1 }, 0, std.mem.asBytes(&kv_args), null, opts);
+                if (profile) |p| try device.submitBarrierEx(q, &.{}, p.copy_start, .{ .flush_doorbell = false });
+                split = options.gate_first and fences != null;
+                if (split) {
+                    const gate_blocks: u32 = if (!options.verify_pipe) blocks else if (options.limit_gate) 4 else 16;
+                    try device.submitKernelEx(q, kv.gate_copy, .{ slots, gate_blocks, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&kv_args), null, opts);
+                    try device.submitBarrier(q, &.{}, &fences.?.gate_ready);
+                    try device.submitKernelEx(q, kv.down_copy, .{ slots, blocks, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&kv_args), null, opts);
+                } else {
+                    try device.submitKernelEx(q, kv.copy, .{ slots, blocks, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&kv_args), null, opts);
+                }
+                return self.stagedBank(bank, split, options.verify_pipe, fences);
+            }
             const prepare_kernel = if (wide) self.prepare24_kernel.? else if (options.frequency and cache.frequency_kernel != null)
                 cache.frequency_kernel.?
             else if (options.adaptive_loan)
@@ -829,9 +1038,13 @@ pub const DecodeStage = struct {
             try device.submitKernelEx(q, self.prepare_kernel, .{ 1, 1, 1 }, .{ max_pairs, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
             try device.submitKernelEx(q, self.copy_kernel, .{ args.stage_slots, 16, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
         }
+        return self.stagedBank(bank, split, options.verify_pipe, fences);
+    }
+
+    fn stagedBank(self: DecodeStage, bank: Bank, split: bool, verify_pipe: bool, fences: ?*DecodeStageOverlap.Fences) Bank {
         var result = bank;
         if (split) {
-            result.deferred_gate = options.verify_pipe;
+            result.deferred_gate = verify_pipe;
             result.gate_ready = fences.?.gate_ready;
             result.down_ready = fences.?.weights_ready;
         }
@@ -929,6 +1142,7 @@ pub const DecodeStageOverlap = struct {
         adaptive_loan: bool = false,
         preserve_hot: bool = false,
         frequency: bool = false,
+        kv_pages: ?DecodeStage.KvPages = null,
     };
     const Fences = struct { routes_ready: hal.Signal, gate_ready: hal.Signal, weights_ready: hal.Signal };
     const LayerProfile = struct {
@@ -1080,6 +1294,9 @@ pub const DecodeStageOverlap = struct {
         const dispatch_profile: ?DecodeStage.ProfileDispatch = if (self.profile) |profile| blk: {
             const record = &profile.layers[layer];
             record.hot = if (bank.packed_loan) |item| item.hot else hotLoanSlots(bank.ep_rank);
+            // Same condition as the submission below. The extra admissions follow the bank's.
+            if (options.kv_pages != null and bank.packed_loan != null and options.adaptive_loan and !options.frequency and
+                !options.pipelined_copy and stage.canLendKv()) record.hot += KvLoan.max_slots;
             record.active = options.sample and (pairs <= DecodeStage.max_pairs or (stage.prepare24_kernel != null and options.adaptive_loan and !options.frequency)) and stage.loan_cache != null and
                 (bank.packed_loan != null or stage.loan_cache.?.layers * hotLoanSlots(bank.ep_rank) + @min(decodeStageSlots(), loan.slots) <= 2 * loan.slots);
             break :blk if (record.active)
@@ -1130,7 +1347,7 @@ pub const DecodeStageOverlap = struct {
             // First 16 entries are transient, then live admissions. Unused
             // admission slots carry the skip sentinel. Log only expert IDs.
             if (emit_ids and list[0] <= 16) {
-                var ids: [40]u32 = undefined;
+                var ids: [40 + KvLoan.max_slots]u32 = undefined;
                 const count = list[0];
                 @memcpy(ids[0..count], list[1..][0..count]);
                 var total: usize = count;

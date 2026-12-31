@@ -6,12 +6,12 @@ Hardware scope: **AMD RDNA1 (`gfx1011`)**, **RDNA2 (`gfx1030`)**, **RDNA3 (`gfx1
 
 | Document | Purpose |
 | --- | --- |
-| [MANUAL.md](MANUAL.md) | Operator manual: CLI subcommands (`serve`, `pack`, `test`, `bench`, `quality`, `init-config`), flags, HTTP APIs, media, profiling, troubleshooting |
+| [MANUAL.md](MANUAL.md) | Operator manual: CLI subcommands (`serve`, `pack`, `test`, `bench`, `quality`, `tune-experts`, `init-config`), flags, HTTP APIs, media, LFM3-Omni notes, profiling, troubleshooting |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Engine architecture: `DeviceHAL` (`/dev/kfd` AQL, Metal 4/NAX, CPU SIMD), `hix2-kir`, memory/offload/prefix caching, `KirKvO1`, media pipelines, model families, repo layout |
 | [BENCHMARKS.md](BENCHMARKS.md) | Verified hardware receipts, post-`v0.6.0` milestone numbers, parity gates, and concurrency/vision/CPU results |
 | [TESTED_MODELS.md](TESTED_MODELS.md) | Matrix of exact HuggingFace checkpoints, formats, links, and hardware tested across RDNA1/2/3, Metal 4, and CPU SIMD |
 | [ENV_VARS.md](ENV_VARS.md) | Complete `HIX2_*` and external (`HF_*`, `HOME`) environment variable inventory |
-| [OMP_AND_FREEHAND.md](OMP_AND_FREEHAND.md) | Integrating `hix2` with OMP (`19.8.12`) and Microsoft FreeHand (`freehand-ai`), plus 6-family native tool/reasoning syntax |
+| [HARNESSES.md](HARNESSES.md) | Integrating `hix2` with coding and agentic harnesses (OpenAI, Anthropic, Spotlight, Decisions), `hix2 init-config`, and 6-family native tool/reasoning syntax |
 
 ## Guides (`docs/guides/`)
 
@@ -32,12 +32,11 @@ Hardware scope: **AMD RDNA1 (`gfx1011`)**, **RDNA2 (`gfx1030`)**, **RDNA3 (`gfx1
 | Document | Purpose |
 | --- | --- |
 | [specs/kir.md](specs/kir.md) | HIX2-KIR Micro-IR, solver invariants, `dense_gemm` LOC/ISA results, migration map, `KernelBundle` pilot, and Lean 4 / static verifier overview |
+| [specs/hi2-kv-multimode.md](specs/hi2-kv-multimode.md) | `HI2-KV` multimode rotated KV cache (`hi2-8b/6b/5b/4b`, `hi4-kv`, `S4+W32` across all 6 families: `DeepSeek-V4.1`, `Qwen4`, `Mistral-5`, `Inkling-2`, `Muse-Glimmer-1.5`, `LFM3-Omni-2B` via `#662`–`#685`) |
 | [KIR_GLP_V3_V4_SPEC.md](KIR_GLP_V3_V4_SPEC.md) | GLP v1–v4 normative contract + §7 shipped GLP v5 (`set`/`basis`) and native Activation-Space Programming (ASP) *(path pinned by `formal/lean/Hix2Formal/GlpVerifyProof.lean`)* |
 | [kir_formal_verification.md](kir_formal_verification.md) | AMDGCN Wave32 formal verification & CompileIQ schedule-search blueprint *(path pinned by `formal/lean/Hix2Formal/Wave32Model.lean`)* |
-| [specs/hi2-v6.md](specs/hi2-v6.md) | HI2 v6.0 / v6.1 (`HI2BLOB3`) normative tile-codec and binary layout specification *(HI2 v7.0 `HI2BLOB7` currently lives in `abi/common/hix2_hi2_v7_abi.h` and `src/quant/hi2_v7.zig`)* |
-| [specs/lfm3-omni.md](specs/lfm3-omni.md) | LFM3-Omni-2B architecture, HI4 export, and multimodal stack design |
-| [specs/lfm3-audio-in.md](specs/lfm3-audio-in.md) | LFM3-Omni-2B log-mel, downsampler, 17-layer audio encoder, and projector specification |
-| [specs/lfm3-speech-out.md](specs/lfm3-speech-out.md) | LFM3-Omni-2B Depthformer/MaskGIT, feedback embeddings, and LiquidCodec vocoder specification |
+
+Canonical quantization format specs live in **`BlivionIaG/hi2`**: [`hi2-v7.md`](https://github.com/BlivionIaG/hi2/blob/main/docs/specs/hi2-v7.md) · [`hi4.md`](https://github.com/BlivionIaG/hi2/blob/main/docs/specs/hi4.md).
 
 ## ISA Quick References ([`docs/isa/`](isa/README.md))
 

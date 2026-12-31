@@ -3601,6 +3601,26 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         return;
     }
 
+    // Best-effort exact-range mlock() across distinct rank host_embed arenas outside the banner log callback.
+    for (eng.w_ranks, 0..) |*rk_w, ri| {
+        if (!rk_w.host_embed) continue;
+        const ea = rk_w.embed_host_arena orelse continue;
+        const hp = ea.buf.host_ptr orelse continue;
+        const addr = @intFromPtr(hp);
+        var dup = false;
+        for (eng.w_ranks[0..ri]) |prev_w| {
+            if (prev_w.embed_host_arena) |pea| {
+                if (pea.buf.host_ptr) |php| {
+                    if (@intFromPtr(php) == addr) {
+                        dup = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!dup) rk_w.host_embed_mlocked = ebpf_monitor.tryMlockRange(addr, ea.buf.size);
+    }
+
     try serveHttpWithModel(
         c,
         eng,
@@ -3609,9 +3629,18 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         null,
         struct {
             fn log(cmn: CommonServeOpts, eng_ptr: *ds41_engine.DeepSeek41Engine, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
+                const integ = ebpf_monitor.checkHostIntegrity(null, false);
+                const vm_t = ebpf_monitor.snapshotTelemetry(cmn.io, cmn.allocator);
+                var he_mlocked = false;
+                for (eng_ptr.w_ranks) |rk_w| {
+                    if (rk_w.host_embed_mlocked) {
+                        he_mlocked = true;
+                        break;
+                    }
+                }
                 const steer_mode_s: []const u8 = if (eng_ptr.rn.steer) |*st| @tagName(st.plan.mode) else if (eng_ptr.rn.act_prog != null) "asp" else "off";
                 try w.print(
-                    "[hix2-serve] arch=deepseek41 model={s} quant={s} tp={d} layers={d} engram={s} mtp={s} kv={s} max_seq_len={d} chunk={d} span={d} max_seqs={d} host_cache={d}MiB host_embed={} offload_vram={d}MiB resident={d:.2}GiB steer={s}",
+                    "[hix2-serve] arch=deepseek41 model={s} quant={s} tp={d} layers={d} engram={s} mtp={s} kv={s} max_seq_len={d} chunk={d} span={d} max_seqs={d} host_cache={d}MiB host_embed={} host_embed_mlocked={} offload_vram={d}MiB resident={d:.2}GiB steer={s} memlock_unlimited={} compact_unevictable={} evicted_ms={d}",
                     .{
                         cmn.served_model_name,
                         @tagName(eng_ptr.w.mc.quant_format),
@@ -3626,13 +3655,22 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                         eng_ptr.slots.len,
                         eng_ptr.host_prefix_cache.max_bytes / (1024 * 1024),
                         eng_ptr.w.host_embed,
+                        he_mlocked,
                         eng_ptr.cfg.moe_offload_vram_mb,
                         @as(f64, @floatFromInt(eng_ptr.w.total_vram_bytes)) / (1024.0 * 1024.0 * 1024.0),
                         steer_mode_s,
+                        integ.memlock_unlimited,
+                        integ.compact_unevictable_allowed,
+                        vm_t.evicted_ms,
                     },
                 );
                 try writeAutotuneBannerInfo(at, w);
                 try w.writeAll("\n");
+                if (eng_ptr.w.host_embed and !he_mlocked and !integ.memlock_unlimited) {
+                    try w.print("[WARN] host_embed mlock() skipped/denied (memlock_unlimited={} compact_unevictable={})\n", .{
+                        integ.memlock_unlimited, integ.compact_unevictable_allowed,
+                    });
+                }
             }
         }.log,
         out,

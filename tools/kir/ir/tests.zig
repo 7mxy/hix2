@@ -1834,3 +1834,108 @@ test "Wave K3a Tier 1 ops validate and lower deterministically to HIP, standalon
         }
     }
 }
+
+test "Wave K3b Tier 1 ops validate and lower deterministically to HIP, standalone HIP, Metal 4, and SPIR-V" {
+    const allocator = std.testing.allocator;
+    var kernels = try tier1_ops.buildAllTier1K3bOps(allocator);
+    defer for (&kernels) |*k| k.deinit(allocator);
+
+    for (&kernels) |*k| {
+        try k.validate();
+        const spv_a = try emit_spirv.emitKernel(k, allocator);
+        defer allocator.free(spv_a);
+        const spv_b = try emit_spirv.emitKernel(k, allocator);
+        defer allocator.free(spv_b);
+        try std.testing.expectEqualSlices(u8, spv_a, spv_b);
+        try std.testing.expect(spv_a.len >= 20);
+        try std.testing.expectEqual(@as(u32, 0x0723_0203), std.mem.readInt(u32, spv_a[0..4], .little));
+    }
+
+    const hip = try emit_hip.emitModule(&kernels, allocator);
+    defer allocator.free(hip);
+    const hip_repeat = try emit_hip.emitModule(&kernels, allocator);
+    defer allocator.free(hip_repeat);
+    try std.testing.expectEqualStrings(hip, hip_repeat);
+
+    const hip_sa = try emit_hip.emitStandaloneModule(&kernels, allocator);
+    defer allocator.free(hip_sa);
+    const hip_sa_repeat = try emit_hip.emitStandaloneModule(&kernels, allocator);
+    defer allocator.free(hip_sa_repeat);
+    try std.testing.expectEqualStrings(hip_sa, hip_sa_repeat);
+
+    const msl = try emit_metal.emitModule(&kernels, allocator);
+    defer allocator.free(msl);
+    const msl_repeat = try emit_metal.emitModule(&kernels, allocator);
+    defer allocator.free(msl_repeat);
+    try std.testing.expectEqualStrings(msl, msl_repeat);
+
+    const forbidden = [_][]const u8{
+        "#ifdef",
+        "#ifndef",
+        "#if defined(",
+        "__gfx",
+        "HIX2_RDNA",
+        "flat_load_",
+        "flat_store_",
+        "v_movrel",
+    };
+    if (containsAny(hip, &forbidden)) |bad| {
+        std.debug.print("Forbidden token in emitted Wave K3b HIP: {s}\n", .{bad});
+        return error.TestUnexpectedResult;
+    }
+    if (containsAny(hip_sa, &forbidden)) |bad| {
+        std.debug.print("Forbidden token in emitted Wave K3b standalone HIP: {s}\n", .{bad});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(std.mem.indexOf(u8, hip_sa, "#include \"hix2_kir_") == null);
+
+    const expected_hip = [_][]const u8{
+        "void rms_norm_residual_add_f16(",
+        "void preprocess_absmax_i8_quant_row_f16(",
+        "void moe_sort_histogram_u32(",
+        "void moe_sort_prefix_sum_u32(",
+        "void moe_sort_scatter_u32(",
+        "void fitq2_dot4_gemv_f16(",
+        "void kv_o1_write_f16(",
+        "void attn_scale_softmax_row_f16(",
+        "hix2_kir::kir_dot4_i8(",
+        "hix2_kir::wave_max_f32(",
+        "hix2_kir::wave_sum_f32(",
+        "atomicAdd(",
+        "2155905152u", // 0x80808080u
+    };
+    for (expected_hip) |tok| {
+        if (std.mem.indexOf(u8, hip, tok) == null) {
+            std.debug.print("Missing token in Wave K3b HIP: {s}\n", .{tok});
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    const expected_msl = [_][]const u8{
+        "kernel void rms_norm_residual_add_f16(",
+        "kernel void preprocess_absmax_i8_quant_row_f16(",
+        "kernel void moe_sort_histogram_u32(",
+        "kernel void moe_sort_prefix_sum_u32(",
+        "kernel void moe_sort_scatter_u32(",
+        "kernel void fitq2_dot4_gemv_f16(",
+        "kernel void kv_o1_write_f16(",
+        "kernel void attn_scale_softmax_row_f16(",
+        "kir_dot4_i8(",
+        "simd_max(",
+        "simd_sum(",
+        "atomic_fetch_add_explicit(",
+        "2155905152u", // 0x80808080u
+    };
+    for (expected_msl) |tok| {
+        if (std.mem.indexOf(u8, msl, tok) == null) {
+            std.debug.print("Missing token in Wave K3b Metal: {s}\n", .{tok});
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // Also validate combined module emission in SPIR-V 1.6.
+    const spv_mod = try emit_spirv.emitModule(&kernels, allocator);
+    defer allocator.free(spv_mod);
+    try std.testing.expect(spv_mod.len >= 20);
+    try std.testing.expectEqual(@as(u32, 0x0723_0203), std.mem.readInt(u32, spv_mod[0..4], .little));
+}

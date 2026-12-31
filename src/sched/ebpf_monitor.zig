@@ -229,6 +229,30 @@ pub fn tryMlockCurrentAndFuture() bool {
     return linux.errno(rc) == .SUCCESS;
 }
 
+/// Attempts Linux `mlock(2)` on the page-aligned span covering `[addr, addr + len)`.
+/// Returns `true` on success; gracefully returns `false` on non-Linux or when denied.
+pub fn tryMlockRange(addr: u64, len: usize) bool {
+    if (comptime builtin.os.tag != .linux) return false;
+    if (addr == 0 or len == 0) return false;
+    const page: u64 = 4096;
+    const start = addr & ~(page - 1);
+    const end = std.mem.alignForward(u64, addr +| @as(u64, len), page);
+    if (end <= start) return false;
+    const rc = linux.syscall2(.mlock, @intCast(start), @intCast(end - start));
+    return linux.errno(rc) == .SUCCESS;
+}
+
+/// Releases a range previously locked with `tryMlockRange`.
+pub fn tryMunlockRange(addr: u64, len: usize) void {
+    if (comptime builtin.os.tag != .linux) return;
+    if (addr == 0 or len == 0) return;
+    const page: u64 = 4096;
+    const start = addr & ~(page - 1);
+    const end = std.mem.alignForward(u64, addr +| @as(u64, len), page);
+    if (end <= start) return;
+    _ = linux.syscall2(.munlock, @intCast(start), @intCast(end - start));
+}
+
 pub fn checkHostIntegrity(pin_cpu: ?usize, try_mlock: bool) HostIntegrity {
     if (comptime builtin.os.tag != .linux) {
         return .{
@@ -417,4 +441,11 @@ test "validateBpfElf detects extended amdgpu, io_uring, and ttm/kfd sections" {
     try std.testing.expect(s.has_maps_section);
     try std.testing.expectEqual(@as(u32, 4), s.probe_sections);
     try std.testing.expect(s.has_amdgpu_bo_tp and s.has_io_uring_tp and s.has_ttm_kfd_kp);
+}
+
+test "tryMlockRange rejects empty/null ranges cleanly" {
+    try std.testing.expect(!tryMlockRange(0, 4096));
+    try std.testing.expect(!tryMlockRange(4096, 0));
+    tryMunlockRange(0, 4096);
+    tryMunlockRange(4096, 0);
 }

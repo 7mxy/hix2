@@ -60,6 +60,29 @@ struct Hix2Ds41Fitq2DecodeLoanArgs {
     uint32_t hot_slots;
 };
 
+/* Extra adaptive pages in KV contexts that no conversation is using.
+ * Each context owns the same slot numbers for its whole life, so lending or
+ * reclaiming one never moves another one's pages. */
+enum {
+    HIX2_DS41_FITQ2_KV_LOAN_CONTEXTS = 4,
+    HIX2_DS41_FITQ2_KV_LOAN_PER_CONTEXT = 4,
+    HIX2_DS41_FITQ2_KV_LOAN_SLOTS = HIX2_DS41_FITQ2_KV_LOAN_CONTEXTS * HIX2_DS41_FITQ2_KV_LOAN_PER_CONTEXT
+};
+
+struct Hix2Ds41Fitq2KvLoanArgs {
+    struct Hix2Ds41Fitq2DecodeLoanArgs loan;
+    uint64_t kv_tags_va;                                        /* uint64_t[KV_LOAN_SLOTS] for this layer */
+    uint64_t kv_va[HIX2_DS41_FITQ2_KV_LOAN_CONTEXTS];           /* this layer's first page, 0 when not lent */
+    uint64_t kv_generation[HIX2_DS41_FITQ2_KV_LOAN_CONTEXTS];   /* changes each time a context is lent */
+    uint32_t kv_pages;                                          /* pages of this layer per context */
+    uint32_t pad0;
+};
+
+struct Hix2Ds41ZeroArgs {
+    uint64_t dst_va;
+    uint64_t vectors; /* 16-byte units */
+};
+
 struct Hix2Ds41EmbedArgs {
     uint64_t ids_va;       /* uint32_t[m_tokens] */
     uint64_t embed_va;     /* uint16_t[vocab, hidden] (f16 or bf16) */
@@ -1158,6 +1181,9 @@ static_assert(sizeof(struct Hix2Ds41Fitq2DecodePage) == 16, "Hix2Ds41Fitq2Decode
 static_assert(sizeof(struct Hix2Ds41Fitq2PartitionArgs) == 40, "Hix2Ds41Fitq2PartitionArgs size");
 static_assert(sizeof(struct Hix2Ds41Fitq2DecodeStageArgs) == 80, "Hix2Ds41Fitq2DecodeStageArgs size");
 static_assert(sizeof(struct Hix2Ds41Fitq2DecodeLoanArgs) == 208, "Hix2Ds41Fitq2DecodeLoanArgs size");
+static_assert(sizeof(struct Hix2Ds41Fitq2KvLoanArgs) == 288, "Hix2Ds41Fitq2KvLoanArgs size");
+static_assert(sizeof(struct Hix2Ds41ZeroArgs) == 16, "Hix2Ds41ZeroArgs size");
+static_assert(1 + 16 + HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS + HIX2_DS41_FITQ2_KV_LOAN_SLOTS <= HIX2_DS41_FITQ2_STAGE_PROFILE_BYTES_INDEX, "KV loan admissions must not reach the profile word");
 static_assert(sizeof(struct Hix2Ds41TrellisDesc) == 88, "Hix2Ds41TrellisDesc size");
 static_assert(sizeof(struct Hix2Ds41TrellisInputArgs) == 40, "Hix2Ds41TrellisInputArgs size");
 static_assert(sizeof(struct Hix2Ds41TrellisInterArgs) == 88, "Hix2Ds41TrellisInterArgs size");

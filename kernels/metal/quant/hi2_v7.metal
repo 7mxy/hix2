@@ -2019,7 +2019,7 @@ static inline float hix2_v7_gemv_dot_aos_fast_impl(
     const uint32_t kt_step4 = kt_step * 4u;
     uint32_t kt = kt_start;
 
-    if (use_f32 && CID != 6u) {
+    if (use_f32) {
         float4 acc_f0 = float4(0.0f);
         float4 acc_f1 = float4(0.0f);
         for (; kt + kt_step * 3u < n_kt; kt += kt_step4) {
@@ -4844,8 +4844,103 @@ kernel void hix2_v7_gemv_dense_sk8(
     hix2_v7_store_out_elem(args.out_va, uint64_t(m) * out_stride + r, val, out_f32);
 }
 
+// Multi-wave Split-K=16 dense SoA GEMV with specialized CID=5/6/17 decoders, float4 FMA,
+// and hoisted micro-exponent row pointer (Glimmer down_proj: 1.59x vs SK8 i8-dot, 120 dB exact).
+// Grid: (n_rt, m_tokens, 1), Block: (512, 1, 1)
+kernel void hix2_v7_gemv_dense_sk16_soa_fma(
+    constant Hix2Hi2V7MatmulArgs& args [[buffer(0)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint32_t rt = tg_id.x;
+    const uint32_t m = tg_id.y;
+    device const Hix2Hi2V7Desc* desc = reinterpret_cast<device const Hix2Hi2V7Desc*>(args.desc_va);
+    const uint32_t n_rt = desc->r_total >> 4;
+    if (rt >= n_rt || m >= args.m_tokens) return;
+    const uint32_t cid_rt = static_cast<uint32_t>(desc->uniform_cid);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t k_cols = desc->k_cols;
+    const uint32_t n_kt = k_cols >> 4;
+    const uint32_t row_in = lane >> 1;
+    const uint32_t khalf = lane & 1u;
+    const uint32_t r = (rt << 4) + row_in;
+    const uint32_t x_stride = (args.x_stride != 0u) ? args.x_stride : k_cols;
+    const uint32_t x_raw_stride = (args.x_raw_stride != 0u) ? args.x_raw_stride : k_cols;
+    const uint32_t out_stride = (args.out_stride != 0u) ? args.out_stride : desc->r_total;
+    const bool out_f32 = ((args.flags & HIX2_HI2V7_OUT_F32_BIT) != 0u);
+    const bool x_raw_f32 = ((args.flags & HIX2_HI2V7_X_RAW_F32_BIT) != 0u);
+    device const uint32_t* x_u32 = reinterpret_cast<device const uint32_t*>(args.x_i8_va) + uint64_t(m) * (x_stride >> 2);
+    device const uint32_t* codes = reinterpret_cast<device const uint32_t*>(desc->codes_va);
+    device const uint8_t* exp_u4 = reinterpret_cast<device const uint8_t*>(desc->exp_u4_va);
+    const uint32_t blk_k = desc->blk_k;
+    const uint32_t shift = (blk_k == 32u) ? 5u : 6u;
+    const uint64_t exp_rb = uint64_t(k_cols >> (shift + 1u));
+    device const uint8_t* exp_row = (blk_k != 0u && exp_u4 != nullptr && r < desc->r_total)
+        ? (exp_u4 + uint64_t(r) * exp_rb)
+        : nullptr;
+    const uint32_t n_words = desc->n_words;
+    const uint32_t k0 = khalf ? kHix2V6U24K0[2] : kHix2V6U24K0[0];
+    const uint32_t k1 = khalf ? kHix2V6U24K0[3] : kHix2V6U24K0[1];
+    const uint32_t f_src_t6 = 14u + (lane >> 2);
+    const uint32_t f_src_t8 = 16u + (lane >> 2);
+    const uint32_t f_src_t9 = 18u + (lane >> 2);
+    const uint32_t f_sh_t6 = (lane & 3u) * 2u;
+
+    float4 acc_f = float4(0.0f);
+    for (uint32_t kt = wave; kt < n_kt; kt += 16u) {
+        const uint32_t w_lo = hix2_v7_load_word(codes, true, n_words, kt, rt, n_rt, lane);
+        uint32_t q03 = 0u, q47 = 0u;
+        if (cid_rt == 5u) {
+            uint32_t x0 = 0u, x1 = 0u;
+            hix2_v6_extract_ksc7_pair(w_lo, lane, x0, x1);
+            const uint32_t f_sh = hix2_v6_shfl_u32(w_lo, f_src_t6) >> f_sh_t6;
+            q03 = hix2_v6_decode_tri_f1_k(x0, f_sh & 0x01010101u, k0, 4u);
+            q47 = hix2_v6_decode_tri_f1_k(x1, (f_sh >> 1) & 0x01010101u, k1, 4u);
+        } else if (cid_rt == 6u) {
+            uint32_t x0 = 0u, x1 = 0u;
+            hix2_v6_extract_ksc8_pair(w_lo, lane, x0, x1);
+            const uint32_t f_sh = hix2_v6_shfl_u32(w_lo, f_src_t8) >> f_sh_t6;
+            q03 = hix2_v6_decode_tri_f1_k(x0, f_sh & 0x01010101u, k0, 3u);
+            q47 = hix2_v6_decode_tri_f1_k(x1, (f_sh >> 1) & 0x01010101u, k1, 3u);
+        } else {
+            uint32_t x0 = 0u, x1 = 0u;
+            hix2_v6_extract_ksc9_pair(w_lo, lane, x0, x1);
+            const uint32_t f_sh = hix2_v6_shfl_u32(w_lo, f_src_t9) >> f_sh_t6;
+            q03 = hix2_v6_decode_p3_f1_k(x0, f_sh & 0x01010101u, k0, 16u);
+            q47 = hix2_v6_decode_p3_f1_k(x1, (f_sh >> 1) & 0x01010101u, k1, 16u);
+        }
+        float p2 = 1.0f;
+        if (exp_row != nullptr) {
+            const uint32_t bi = (kt << 4) >> shift;
+            const uint8_t eb = exp_row[bi >> 1];
+            const uint32_t delta = ((bi & 1u) == 0u) ? (eb & 0x0Fu) : (eb >> 4);
+            p2 = as_type<float>((127u - delta) << 23);
+        }
+        const uint2 xv = *reinterpret_cast<device const uint2*>(x_u32 + (kt << 2) + (khalf << 1));
+        acc_f = fma(float4(as_type<char4>(q03)) * p2, float4(as_type<char4>(xv.x)), acc_f);
+        acc_f = fma(float4(as_type<char4>(q47)) * p2, float4(as_type<char4>(xv.y)), acc_f);
+    }
+    float acc = (acc_f.x + acc_f.y) + (acc_f.z + acc_f.w);
+    acc += hix2_metal::kir_metal_shfl_xor_f32<1>(acc);
+
+    threadgroup float s_sk[16][16];
+    if (khalf == 0u && r < desc->r_total) s_sk[wave][row_in] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (wave != 0u || khalf != 0u || r >= desc->r_total) return;
+
+    float tot = 0.0f;
+    #pragma unroll
+    for (uint32_t s = 0u; s < 16u; ++s) tot += s_sk[s][row_in];
+
+    device const float* x_sc = reinterpret_cast<device const float*>(args.x_sc_va);
+    device const float* row_sc = reinterpret_cast<device const float*>(desc->row_scale_va);
+    float val = tot * x_sc[m] * ((row_sc != nullptr) ? row_sc[r] : 1.0f) * hix2_v7_qad_scale_mult(desc, r);
+    val += hix2_v7_outlier_dot_f32(desc, args.x_raw_va, m, r, x_raw_stride, x_raw_f32);
+    hix2_v7_store_out_elem(args.out_va, uint64_t(m) * out_stride + r, val, out_f32);
+}
+
 #if HIX2_METAL_HAS_NAX
-template <uint32_t BK>
+template <uint32_t BK, uint32_t NTHREADS = 256u>
 static inline void hix2_v7_dense_stage_a_64xBK(
     device const int8_t* x_i8,
     threadgroup int8_t* tg_a,
@@ -4856,7 +4951,7 @@ static inline void hix2_v7_dense_stage_a_64xBK(
     uint32_t tid) {
     constexpr uint32_t VEC_PER_ROW = BK >> 4;
     constexpr uint32_t TOT_VEC = 64u * VEC_PER_ROW;
-    for (uint32_t idx = tid; idx < TOT_VEC; idx += 128u) {
+    for (uint32_t idx = tid; idx < TOT_VEC; idx += NTHREADS) {
         const uint32_t row = idx / VEC_PER_ROW;
         const uint32_t col4 = idx % VEC_PER_ROW;
         const uint32_t gm = m0 + row;
@@ -4886,16 +4981,16 @@ static inline void hix2_v7_dense_nax_bk128_loop(
     uint32_t tid,
     uint32_t wave,
     uint32_t lane,
-    thread typename hix2_metal::KirMetalNaxGemmI8<64, BN, 128, 4, 1>::op_type& op128,
+    thread typename hix2_metal::KirMetalNaxGemmI8<64, BN, 128, 8, 1>::op_type& op128,
     thread decltype(op128.template get_destination_cooperative_tensor<
-        typename hix2_metal::KirMetalNaxGemmI8<64, BN, 128, 4, 1>::tg_tensor_a,
-        typename hix2_metal::KirMetalNaxGemmI8<64, BN, 128, 4, 1>::tg_tensor_b,
+        typename hix2_metal::KirMetalNaxGemmI8<64, BN, 128, 8, 1>::tg_tensor_a,
+        typename hix2_metal::KirMetalNaxGemmI8<64, BN, 128, 8, 1>::tg_tensor_b,
         int32_t>())& cT) {
-    using Gemm128 = hix2_metal::KirMetalNaxGemmI8<64, BN, 128, 4, 1>;
+    using Gemm128 = hix2_metal::KirMetalNaxGemmI8<64, BN, 128, 8, 1>;
     const uint32_t n_ch128 = k_cols >> 7;
     for (uint32_t ch = 0u; ch < n_ch128; ++ch) {
-        hix2_v7_dense_stage_a_64xBK<128u>(x_i8, tg_a, m0, m_tokens, x_stride, ch << 7, tid);
-        hix2_v7_moe_stage_b_BNxBK<BN, 128u, 4u, CID>(desc, codes, is_soa, cid_rt, r0, n_rt, ch << 3, wave, lane, tg_b);
+        hix2_v7_dense_stage_a_64xBK<128u, 256u>(x_i8, tg_a, m0, m_tokens, x_stride, ch << 7, tid);
+        hix2_v7_moe_stage_b_BNxBK<BN, 128u, 8u, CID>(desc, codes, is_soa, cid_rt, r0, n_rt, ch << 3, wave, lane, tg_b);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         Gemm128::run_tg(op128, tg_a, tg_b, cT);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4929,7 +5024,7 @@ static inline void hix2_v7_gemm_dense_nax_BN_bk128_impl(
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
 
-    using Gemm128 = hix2_metal::KirMetalNaxGemmI8<64, BN, 128, 4, 1>;
+    using Gemm128 = hix2_metal::KirMetalNaxGemmI8<64, BN, 128, 8, 1>;
     typename Gemm128::op_type op128;
     auto cT = op128.template get_destination_cooperative_tensor<
         typename Gemm128::tg_tensor_a,
@@ -4937,6 +5032,8 @@ static inline void hix2_v7_gemm_dense_nax_BN_bk128_impl(
         int32_t>();
     Gemm128::zero_coop_tensor(cT);
     switch (cid_rt) {
+        case 5u:  hix2_v7_dense_nax_bk128_loop<BN, 5u>(desc, codes, is_soa, cid_rt, x_i8, tg_a, tg_b, m0, args.m_tokens, x_stride, r0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
+        case 6u:  hix2_v7_dense_nax_bk128_loop<BN, 6u>(desc, codes, is_soa, cid_rt, x_i8, tg_a, tg_b, m0, args.m_tokens, x_stride, r0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
         case 9u:  hix2_v7_dense_nax_bk128_loop<BN, 9u>(desc, codes, is_soa, cid_rt, x_i8, tg_a, tg_b, m0, args.m_tokens, x_stride, r0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
         case 10u: hix2_v7_dense_nax_bk128_loop<BN, 10u>(desc, codes, is_soa, cid_rt, x_i8, tg_a, tg_b, m0, args.m_tokens, x_stride, r0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
         case 17u: hix2_v7_dense_nax_bk128_loop<BN, 17u>(desc, codes, is_soa, cid_rt, x_i8, tg_a, tg_b, m0, args.m_tokens, x_stride, r0, n_rt, k_cols, tid, wave, lane, op128, cT); break;
@@ -4947,7 +5044,7 @@ static inline void hix2_v7_gemm_dense_nax_BN_bk128_impl(
 
     device const float* row_sc = reinterpret_cast<device const float*>(desc->row_scale_va);
     device const float* x_sc = reinterpret_cast<device const float*>(args.x_sc_va);
-    constexpr uint32_t CAP = (64u * BN) / 128u;
+    constexpr uint32_t CAP = (64u * BN) / 256u;
     #pragma unroll
     for (uint16_t i = 0u; i < CAP; ++i) {
         if (!cT.is_valid_element(i)) continue;
@@ -5003,14 +5100,14 @@ kernel void hix2_v7_gemm_dense_nax_64x64_bk64_exp(
     threadgroup int8_t tg_a[64 * 64];
     threadgroup int8_t tg_b[64 * 64];
 
-    using Gemm64 = hix2_metal::KirMetalNaxGemmI8<64, 64, 64, 4, 1>;
+    using Gemm64 = hix2_metal::KirMetalNaxGemmI8<64, 64, 64, 8, 1>;
     typename Gemm64::op_type op64;
     auto cT = op64.template get_destination_cooperative_tensor<
         typename Gemm64::tg_tensor_a,
         typename Gemm64::tg_tensor_b,
         int32_t>();
 
-    constexpr uint32_t CAP = (64u * 64u) / 128u;
+    constexpr uint32_t CAP = (64u * 64u) / 256u;
     float acc_e[CAP];
     uint32_t gr_arr[CAP];
     #pragma unroll
@@ -5021,12 +5118,12 @@ kernel void hix2_v7_gemm_dense_nax_64x64_bk64_exp(
 
     const uint32_t n_ch64 = k_cols >> 6;
     for (uint32_t ch = 0u; ch < n_ch64; ++ch) {
-        hix2_v7_dense_stage_a_64xBK<64u>(x_i8, tg_a, m0, args.m_tokens, x_stride, ch << 6, tid);
+        hix2_v7_dense_stage_a_64xBK<64u, 256u>(x_i8, tg_a, m0, args.m_tokens, x_stride, ch << 6, tid);
         switch (cid_rt) {
-            case 5u:  hix2_v7_moe_stage_b_BNxBK<64u, 64u, 4u, 5u>(desc, codes, is_soa, cid_rt, r0, n_rt, ch << 2, wave, lane, tg_b); break;
-            case 6u:  hix2_v7_moe_stage_b_BNxBK<64u, 64u, 4u, 6u>(desc, codes, is_soa, cid_rt, r0, n_rt, ch << 2, wave, lane, tg_b); break;
-            case 17u: hix2_v7_moe_stage_b_BNxBK<64u, 64u, 4u, 17u>(desc, codes, is_soa, cid_rt, r0, n_rt, ch << 2, wave, lane, tg_b); break;
-            default:  hix2_v7_moe_stage_b_BNxBK<64u, 64u, 4u, 0xFFu>(desc, codes, is_soa, cid_rt, r0, n_rt, ch << 2, wave, lane, tg_b); break;
+            case 5u:  hix2_v7_moe_stage_b_BNxBK<64u, 64u, 8u, 5u>(desc, codes, is_soa, cid_rt, r0, n_rt, ch << 2, wave, lane, tg_b); break;
+            case 6u:  hix2_v7_moe_stage_b_BNxBK<64u, 64u, 8u, 6u>(desc, codes, is_soa, cid_rt, r0, n_rt, ch << 2, wave, lane, tg_b); break;
+            case 17u: hix2_v7_moe_stage_b_BNxBK<64u, 64u, 8u, 17u>(desc, codes, is_soa, cid_rt, r0, n_rt, ch << 2, wave, lane, tg_b); break;
+            default:  hix2_v7_moe_stage_b_BNxBK<64u, 64u, 8u, 0xFFu>(desc, codes, is_soa, cid_rt, r0, n_rt, ch << 2, wave, lane, tg_b); break;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         Gemm64::zero_coop_tensor(cT);

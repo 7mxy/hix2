@@ -121,6 +121,7 @@ pub const Hi2V7Kernels = struct {
     gemm_plain8_nax_32x64: ?hal.KernelDesc = null,
     gemm_plain8_nax_64x64: ?hal.KernelDesc = null,
     gemv_dense_sk8: ?hal.KernelDesc = null,
+    gemv_dense_sk16_soa_fma: ?hal.KernelDesc = null,
     gemm_dense_nax_64x64_bk128: ?hal.KernelDesc = null,
     gemm_dense_nax_64x64_bk64_exp: ?hal.KernelDesc = null,
     apply_epilogue: hal.KernelDesc,
@@ -274,6 +275,7 @@ pub const Hi2V7Kernels = struct {
         const gemm_plain8_nax_32x64 = if (is_metal) device.getKernel(v7_mod, "hix2_v7_gemm_plain8_nax_32x64") catch null else null;
         const gemm_plain8_nax_64x64 = if (is_metal) device.getKernel(v7_mod, "hix2_v7_gemm_plain8_nax_64x64") catch null else null;
         const gemv_dense_sk8 = if (is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_dense_sk8") catch null else null;
+        const gemv_dense_sk16_soa_fma = if (is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_dense_sk16_soa_fma") catch null else null;
         const gemm_dense_nax_64x64_bk128 = if (is_metal) device.getKernel(v7_mod, "hix2_v7_gemm_dense_nax_64x64_bk128") catch null else null;
         const gemm_dense_nax_64x64_bk64_exp = if (is_metal) device.getKernel(v7_mod, "hix2_v7_gemm_dense_nax_64x64_bk64_exp") catch null else null;
         return .{
@@ -303,6 +305,7 @@ pub const Hi2V7Kernels = struct {
             .gemm_plain8_nax_32x64 = gemm_plain8_nax_32x64,
             .gemm_plain8_nax_64x64 = gemm_plain8_nax_64x64,
             .gemv_dense_sk8 = gemv_dense_sk8,
+            .gemv_dense_sk16_soa_fma = gemv_dense_sk16_soa_fma,
             .gemm_dense_nax_64x64_bk128 = gemm_dense_nax_64x64_bk128,
             .gemm_dense_nax_64x64_bk64_exp = gemm_dense_nax_64x64_bk64_exp,
             .apply_epilogue = try device.getKernel(v7_mod, "hix2_v7_apply_epilogue"),
@@ -1294,6 +1297,11 @@ pub fn launchMatmulWithScratch(
             const is_v6_dense_cid = (mat.uniform_cid == 2 or mat.uniform_cid == 5 or mat.uniform_cid == 6 or
                 mat.uniform_cid == 9 or mat.uniform_cid == 10 or
                 mat.uniform_cid == 17 or mat.uniform_cid == 18 or mat.uniform_cid == 38);
+            const use_dense_sk16_soa = use_gemv and k.is_metal and is_soa and
+                (mat.uniform_cid == 5 or mat.uniform_cid == 6 or mat.uniform_cid == 17) and
+                k.gemv_dense_sk16_soa_fma != null and
+                (mat.blk_k == 0 or mat.blk_k == 32 or mat.blk_k == 64) and
+                (mat.rows & 15) == 0 and (mat.cols & 15) == 0;
             const use_dense_sk8 = use_gemv and k.is_metal and is_v6_dense_cid and
                 k.gemv_dense_sk8 != null and
                 (mat.blk_k == 0 or mat.blk_k == 32 or mat.blk_k == 64) and
@@ -1322,7 +1330,9 @@ pub fn launchMatmulWithScratch(
                 k.gemm_plain8_nax_64x64 != null and
                 mc >= 64 and
                 (mat.cols & 127) == 0;
-            kd = if (use_dense_sk8)
+            kd = if (use_dense_sk16_soa)
+                k.gemv_dense_sk16_soa_fma.?
+            else if (use_dense_sk8)
                 k.gemv_dense_sk8.?
             else if (use_gemv) switch (mat.uniform_cid) {
                 2, 5, 6, 9, 10 => k.gemv_v6_tri,
@@ -1351,7 +1361,10 @@ pub fn launchMatmulWithScratch(
                 else => return error.UnsupportedHi2V7Codec,
             };
 
-            if (use_dense_sk8) {
+            if (use_dense_sk16_soa) {
+                grid = .{ mat.rows / 16, mc, 1 };
+                block = .{ 512, 1, 1 };
+            } else if (use_dense_sk8) {
                 grid = .{ mat.rows / 16, mc, 1 };
                 block = .{ 256, 1, 1 };
             } else if (use_gemv) {
@@ -1360,7 +1373,10 @@ pub fn launchMatmulWithScratch(
                     .{ if (mat.rows >= 8192) 64 else if (mat.rows >= 4096 or mat.cols >= 6144) 128 else 256, 1, 1 }
                 else
                     .{ 32, 1, 1 };
-            } else if (use_nax_dense_bk128 or use_nax_dense_bk64_exp or use_nax_64) {
+            } else if (use_nax_dense_bk128 or use_nax_dense_bk64_exp) {
+                grid = .{ (mat.rows + 63) / 64, (mc + 63) / 64, 1 };
+                block = .{ 256, 1, 1 };
+            } else if (use_nax_64) {
                 grid = .{ (mat.rows + 63) / 64, (mc + 63) / 64, 1 };
                 block = .{ 128, 1, 1 };
             } else if (use_nax_p8) {

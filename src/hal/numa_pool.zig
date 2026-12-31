@@ -75,6 +75,10 @@ pub const AllocOpts = struct {
     interleave_nodemask: u64 = 0,
     /// Number of bits valid in `interleave_nodemask` / `preferred_node` mask (1..64).
     max_nodes: u16 = MAX_NUMA_NODES,
+    /// Attempt exact-range `mlock(2)` on non-hugetlb Linux mappings so reclaim/compaction
+    /// cannot trigger KFD queue eviction bursts. Fails gracefully (`mlocked = false`) when
+    /// `RLIMIT_MEMLOCK` or seccomp denies locking.
+    try_mlock: bool = true,
 };
 
 pub const Error = error{
@@ -94,6 +98,8 @@ pub const NumaSlab = struct {
     backing: BackingTier,
     bind_policy: BindPolicy,
     bound_node: ?u16,
+    /// True iff `mlock(2)` succeeded on `[ptr, ptr + mapped_len)` (or always false on non-Linux / hugetlb).
+    mlocked: bool = false,
     /// Non-null only for `.portable_aligned` allocations backed by a Zig allocator.
     allocator: ?std.mem.Allocator = null,
 
@@ -118,13 +124,31 @@ pub const NumaSlab = struct {
         if (self.allocator) |a| {
             a.free(self.ptr[0..self.mapped_len]);
         } else if (comptime is_linux) {
+            if (self.mlocked) tryMunlockRange(self.ptr, self.mapped_len);
             _ = linux.munmap(self.ptr, self.mapped_len);
         }
         self.len = 0;
         self.mapped_len = 0;
+        self.mlocked = false;
         self.allocator = null;
     }
 };
+
+/// Attempts Linux `mlock(2)` on the exact page-aligned range `[ptr, ptr + len)`.
+/// Returns `true` on success; returns `false` on non-Linux or when denied (`EPERM`/`ENOMEM`).
+pub fn tryMlockRange(ptr: [*]align(PAGE_4K_BYTES) u8, len: usize) bool {
+    if (comptime !is_linux) return false;
+    if (len == 0) return false;
+    const rc = linux.syscall2(.mlock, @intFromPtr(ptr), len);
+    return linux.errno(rc) == .SUCCESS;
+}
+
+/// Releases a range previously locked with `tryMlockRange`.
+pub fn tryMunlockRange(ptr: [*]align(PAGE_4K_BYTES) u8, len: usize) void {
+    if (comptime !is_linux) return;
+    if (len == 0) return;
+    _ = linux.syscall2(.munlock, @intFromPtr(ptr), len);
+}
 
 pub fn alignUp(bytes: usize, alignment: usize) Error!usize {
     if (bytes == 0) return error.InvalidSize;
@@ -258,6 +282,8 @@ pub fn allocWithOpts(
         errdefer _ = linux.munmap(ptr, mapped_len);
 
         const bind_res = applyLinuxNumaBind(ptr, mapped_len, plan, fallback_interleave, opts);
+        // `MAP_HUGETLB` pages are already unswappable/uncompactable; lock exact range on THP/4K slabs.
+        const mlocked = opts.try_mlock and backing != .hugetlb_2m and tryMlockRange(ptr, mapped_len);
 
         return .{
             .ptr = ptr,
@@ -266,6 +292,7 @@ pub fn allocWithOpts(
             .backing = backing,
             .bind_policy = bind_res.policy,
             .bound_node = bind_res.bound_node,
+            .mlocked = mlocked,
             .allocator = null,
         };
     }
@@ -478,4 +505,24 @@ test "buildNodeMaskBuf sizes backing words to cover maxnode without out-of-bound
     try std.testing.expectEqual(@as(c_ulong, 3), clipped.maxnode);
     try std.testing.expectEqual(@as(c_ulong, 0b0011), clipped.words[0]);
     try std.testing.expectEqual(@as(c_ulong, 0), clipped.words[NODEMASK_WORDS - 1]);
+}
+
+test "tryMlockRange respects try_mlock flag and cleans up safely" {
+    var slab_no_lock = try allocWithOpts(std.testing.allocator, null, false, 64 * 1024, .{
+        .try_hugetlb = false,
+        .try_mlock = false,
+    });
+    defer slab_no_lock.deinit();
+    try std.testing.expect(!slab_no_lock.mlocked);
+    try std.testing.expect(!tryMlockRange(slab_no_lock.ptr, 0));
+
+    var slab_try_lock = try allocWithOpts(std.testing.allocator, null, false, 64 * 1024, .{
+        .try_hugetlb = false,
+        .try_mlock = true,
+    });
+    defer slab_try_lock.deinit();
+    if (comptime !is_linux) {
+        try std.testing.expect(!slab_try_lock.mlocked);
+    }
+    tryMunlockRange(slab_try_lock.ptr, 0);
 }

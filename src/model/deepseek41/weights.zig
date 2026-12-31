@@ -21,6 +21,7 @@ const hi2_blob = @import("../../loader/hi2_blob.zig");
 const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const model_config = @import("../../loader/model_config.zig");
 const expert_profile_mod = @import("../../sched/expert_profile.zig");
+const ebpf_monitor = @import("../../sched/ebpf_monitor.zig");
 const spec = @import("../../spec/spec.zig");
 const tokenizer_mod = @import("../../loader/tokenizer.zig");
 const ds41_cfg = @import("config.zig");
@@ -1252,6 +1253,7 @@ pub const DeepSeek41Weights = struct {
     globals_arena: VramArena,
     embed_host_arena: ?VramArena = null,
     host_embed: bool = false,
+    host_embed_mlocked: bool = false,
     embed_va: u64,
     embed_is_bf16: bool,
     head_va: u64,
@@ -1295,7 +1297,13 @@ pub const DeepSeek41Weights = struct {
             lay.arena.deinit(self.device);
         }
         self.allocator.free(self.layers);
-        if (self.embed_host_arena) |*eha| eha.deinit(self.device);
+        if (self.embed_host_arena) |*eha| {
+            if (self.host_embed_mlocked) {
+                if (eha.buf.host_ptr) |hp| ebpf_monitor.tryMunlockRange(@intFromPtr(hp), eha.buf.size);
+                self.host_embed_mlocked = false;
+            }
+            eha.deinit(self.device);
+        }
         self.globals_arena.deinit(self.device);
     }
 };

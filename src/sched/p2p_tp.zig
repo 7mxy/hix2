@@ -15,6 +15,10 @@ comptime {
     if (@sizeOf(abi.Hix2P2pArgmaxArgs) != 48) @compileError("Hix2P2pArgmaxArgs size mismatch");
 }
 
+/// Minimum collective payload size (bytes) before engaging 2-level hierarchical P2P all-reduce.
+/// Smaller payloads stay on flat 1-shot push to avoid cross-island hop overhead on tiny c=1 decode.
+pub const HIER_MIN_BYTES: usize = 20 * 1024;
+
 pub fn pickBlocks(staged_bytes: usize, world: u32) u32 {
     _ = world;
     if (staged_bytes <= 16384) return 4;
@@ -1047,8 +1051,9 @@ pub const TpGroup = struct {
     }
 
     fn hierWireModeIfActive(self: *const TpGroup, dtype: policy.Dtype, chunk: usize) ?u32 {
+        const min_elems = HIER_MIN_BYTES / dtype.elemBytes();
         if (dtype != .f16 or self.host_mailbox or self.has_asymmetric_shards or
-            self.ar_hier_f16[0] == null or chunk < 4096)
+            self.ar_hier_f16[0] == null or chunk < min_elems)
         {
             return null;
         }
@@ -4199,4 +4204,30 @@ test "autotune quiesces queues before freeing scratch, propagates non-OOM, and h
         try std.testing.expectEqual(true, fb.hmb);
         try std.testing.expectEqual(policy.CodedMode.auto, fb.coded);
     }
+}
+
+test "HIER_MIN_BYTES enforces 20 KiB flat-1-shot floor on FP16 hierWireModeIfActive" {
+    var grp: TpGroup = undefined;
+    grp.host_mailbox = false;
+    grp.has_asymmetric_shards = false;
+    grp.ar_hier_f16 = @splat(null);
+    grp.ar_hier_f16[0] = .{
+        .symbol_ptr = 1,
+        .module_idx = 0,
+        .kernarg_size = 0,
+        .group_segment_size = 0,
+        .private_segment_size = 0,
+        .hidden_offset = 0,
+    };
+    grp.hier_mode = .on;
+    grp.hier_group_size = 2;
+    grp.world = 4;
+    grp.hier_prefill_mode = .auto;
+    grp.coded_mode = .off;
+    grp.max_bytes = 64 * 1024 * 1024;
+
+    try std.testing.expectEqual(@as(usize, 20 * 1024), HIER_MIN_BYTES);
+    try std.testing.expectEqual(@as(?u32, null), grp.hierWireModeIfActive(.f16, 4096)); // 8 KiB
+    try std.testing.expectEqual(@as(?u32, null), grp.hierWireModeIfActive(.f16, 10239)); // < 20 KiB
+    try std.testing.expect(grp.hierWireModeIfActive(.f16, 10240) != null); // exact 20 KiB
 }

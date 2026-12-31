@@ -717,7 +717,7 @@ __device__ __forceinline__ void p2p_allreduce_impl(Hix2P2pAllReduceArgs args) {
     G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(args.p2p_state_va);
     const uint32_t n = args.n_elems;
     const uint32_t world = ps->world;
-    if (world > 2u && n >= 32768u && ps->pace == 0u) {
+    if (world >= 2u && n >= 32768u && ps->pace == 0u) {
         p2p_allreduce_rs_ag_impl<T>(args);
         return;
     }

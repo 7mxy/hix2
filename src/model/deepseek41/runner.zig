@@ -9203,7 +9203,7 @@ pub const Runner = struct {
         if (decode_profile) self.prof_decode_remaining -= 1;
         const all_ranks_prefill = span_mode == .full and self.prof_other_rank_sigs.len > 0 and self.prof_prefill and
             parity_graph == null and ((self.fitq2_pf_detail and m_tokens >= 16) or
-            (!self.prof_prefill_all_ranks_sampled and start_pos == 0 and m_tokens == self.rcfg.max_chunk));
+            (!self.prof_prefill_all_ranks_sampled and m_tokens >= 256));
         if (all_ranks_prefill) self.prof_prefill_all_ranks_sampled = true;
         const all_ranks = all_ranks_prefill or (decode_profile and self.prof_other_rank_sigs.len > 0);
         const do_prof = span_mode == .full and ((decode_profile and self.fitq_trace == null) or (self.prof_phases and (parity_graph == null) and (m_tokens <= 8 or m_tokens >= 256)) or
@@ -12038,11 +12038,12 @@ pub const Runner = struct {
                     if (manage_cold_stage and fitq2_stage and (tail_step == null or tail_step.?.lane == 0)) try rk.w.fitq2_pager.?.waitPrefillColdStage(li, rk.q);
                     if (mark_waits) try self.device.submitBarrierEx(rk.q, &.{}, PrefillCopies.waitMark(self, ri, li, true), .{ .flush_doorbell = false });
                     try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, mc.swiglu_limit, rids_va, n_exp_arg, pairs, fitq2_stage, staged_banks[ri]);
-                    if (do_prof and ri == 0) {
-                        const fitq2_pcie_direct = (!fitq2_stage and lay.experts == .fitq2 and (lay.experts.fitq2.host_experts != 0 or lay.experts.fitq2.cold_pages_va != 0));
-                        try profTick.tick(self, &p_acc, if (fitq2_pcie_direct) 10 else 9, &t_ph, use_gpu_ts, all_ranks, &ts_len);
-                    }
                     if (manage_cold_stage and fitq2_stage and (tail_step == null or tail_step.?.last)) try rk.w.fitq2_pager.?.releasePrefillColdStage(li, rk.q);
+                }
+                if (do_prof) {
+                    const lay0_moe = &self.ranks[0].w.layers[li];
+                    const fitq2_pcie_direct = (!fitq2_stage and lay0_moe.experts == .fitq2 and (lay0_moe.experts.fitq2.host_experts != 0 or lay0_moe.experts.fitq2.cold_pages_va != 0));
+                    try profTick.tick(self, &p_acc, if (fitq2_pcie_direct) 10 else 9, &t_ph, use_gpu_ts, all_ranks, &ts_len);
                 }
             } else {
                 // Offloaded or EP wave-partitioned dispatch across ranks.

@@ -1902,6 +1902,195 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_i8_impl(Hix2P2pAllReduceArgs
     }
 }
 
+// 3-kernel device_cached per-32 INT8 TP=4 all-reduce (uses inter-kernel AQL .system barriers
+// so GL2 is hardware-invalidated on architectures without intra-kernel buffer_wbl2, allowing
+// write-combined PCIe TX at ~32 GB/s instead of MTYPE_UC ~7.25 GB/s on RDNA1).
+__device__ __forceinline__ void p2p_ti8_quant16(const float (&v)[16], uint4& q_out, uint16_t& sc_h) {
+    float amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) amax = fmaxf(amax, fabsf(v[i]));
+    amax = fmaxf(amax, hix2_shfl_xor_f32<1>(amax));
+    const float sc_raw = (isfinite(amax) && amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+    sc_h = hix2_f2h_bits(sc_raw);
+    const float sc = hix2_h_bits2f(sc_h);
+    const float inv = (sc > 0.0f && isfinite(sc)) ? (1.0f / sc) : 0.0f;
+    q_out.x = hix2_pack_i8x4_from_f(v[0], v[1], v[2], v[3], inv);
+    q_out.y = hix2_pack_i8x4_from_f(v[4], v[5], v[6], v[7], inv);
+    q_out.z = hix2_pack_i8x4_from_f(v[8], v[9], v[10], v[11], inv);
+    q_out.w = hix2_pack_i8x4_from_f(v[12], v[13], v[14], v[15], inv);
+}
+
+__device__ __forceinline__ void p2p_ti8_store16_f16(G_PTR(uint4) dst_c4, const float (&v)[16]) {
+    uint4 o0, o1;
+    o0.x = hix2_pack_h2_bits(v[0], v[1]);
+    o0.y = hix2_pack_h2_bits(v[2], v[3]);
+    o0.z = hix2_pack_h2_bits(v[4], v[5]);
+    o0.w = hix2_pack_h2_bits(v[6], v[7]);
+    o1.x = hix2_pack_h2_bits(v[8], v[9]);
+    o1.y = hix2_pack_h2_bits(v[10], v[11]);
+    o1.z = hix2_pack_h2_bits(v[12], v[13]);
+    o1.w = hix2_pack_h2_bits(v[14], v[15]);
+    dst_c4[0] = o0;
+    dst_c4[1] = o1;
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_p2p_ti8_rs_f16(Hix2P2pTi8PhaseArgs args) {
+    __shared__ __attribute__((aligned(16))) uint4 s_sc4[16];
+    uint16_t* s_sc = reinterpret_cast<uint16_t*>(s_sc4);
+    const uint32_t t = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t pair = t >> 1;
+    const uint32_t sub = t & 1u;
+    const uint32_t sg = args.sg;
+    const uint32_t gpb = (((sg + static_cast<uint32_t>(gridDim.x) - 1u) / static_cast<uint32_t>(gridDim.x)) + 7u) & ~7u;
+    const uint32_t gA = (static_cast<uint32_t>(blockIdx.x) * gpb < sg) ? (static_cast<uint32_t>(blockIdx.x) * gpb) : sg;
+    const uint32_t gB = (gA + gpb < sg) ? (gA + gpb) : sg;
+    G_CPTR(uint16_t) in_p = reinterpret_cast<G_CPTR(uint16_t)>(args.in_va);
+    for (uint32_t s = 0u; s < 3u; ++s) {
+        const uint32_t owner = args.rank ^ (s + 1u);
+        G_PTR(uint8_t) dst = reinterpret_cast<G_PTR(uint8_t)>(args.buf_va[s]);
+        G_PTR(v4u32) dc4 = reinterpret_cast<G_PTR(v4u32)>(dst);
+        G_PTR(v4u32) dsc4 = reinterpret_cast<G_PTR(v4u32)>(dst + args.sc_off_b);
+        G_CPTR(uint4) src_c4 = reinterpret_cast<G_CPTR(uint4)>(in_p + static_cast<uint64_t>(owner) * sg * 32ull);
+        for (uint32_t g0 = gA; g0 < gB; g0 += 128u) {
+            const uint32_t cnt = (gB - g0 < 128u) ? (gB - g0) : 128u;
+            if (pair < cnt) {
+                const uint32_t g = g0 + pair;
+                const uint64_t bu4 = (static_cast<uint64_t>(g) * 2u + sub) * 2u;
+                const uint4 r0 = src_c4[bu4 + 0u];
+                const uint4 r1 = src_c4[bu4 + 1u];
+                float v[16];
+                hix2_unpack_h2_word(r0.x, v[0], v[1]);
+                hix2_unpack_h2_word(r0.y, v[2], v[3]);
+                hix2_unpack_h2_word(r0.z, v[4], v[5]);
+                hix2_unpack_h2_word(r0.w, v[6], v[7]);
+                hix2_unpack_h2_word(r1.x, v[8], v[9]);
+                hix2_unpack_h2_word(r1.y, v[10], v[11]);
+                hix2_unpack_h2_word(r1.z, v[12], v[13]);
+                hix2_unpack_h2_word(r1.w, v[14], v[15]);
+                uint4 q;
+                uint16_t sc_h;
+                p2p_ti8_quant16(v, q, sc_h);
+                __builtin_nontemporal_store(v4u32{q.x, q.y, q.z, q.w}, dc4 + static_cast<uint64_t>(g) * 2u + sub);
+                if (sub == 0u) s_sc[pair] = sc_h;
+            }
+            __syncthreads();
+            const uint32_t n_sc4 = (cnt + 7u) >> 3;
+            if (t < n_sc4) {
+                const uint4 sv = s_sc4[t];
+                __builtin_nontemporal_store(v4u32{sv.x, sv.y, sv.z, sv.w}, dsc4 + (g0 >> 3) + t);
+            }
+            if (g0 + 128u < gB || s + 1u < 3u) __syncthreads();
+        }
+    }
+    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_p2p_ti8_ag_f16(Hix2P2pTi8PhaseArgs args) {
+    __shared__ __attribute__((aligned(16))) uint4 s_c4[256];
+    __shared__ __attribute__((aligned(16))) uint4 s_sc4[16];
+    uint16_t* s_sc = reinterpret_cast<uint16_t*>(s_sc4);
+    const uint32_t t = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t pair = t >> 1;
+    const uint32_t sub = t & 1u;
+    const uint32_t sg = args.sg;
+    const uint32_t gpb = (((sg + static_cast<uint32_t>(gridDim.x) - 1u) / static_cast<uint32_t>(gridDim.x)) + 7u) & ~7u;
+    const uint32_t gA = (static_cast<uint32_t>(blockIdx.x) * gpb < sg) ? (static_cast<uint32_t>(blockIdx.x) * gpb) : sg;
+    const uint32_t gB = (gA + gpb < sg) ? (gA + gpb) : sg;
+    G_CPTR(uint16_t) in_p = reinterpret_cast<G_CPTR(uint16_t)>(args.in_va);
+    G_PTR(uint16_t) out_p = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
+    G_CPTR(uint4) my_in = reinterpret_cast<G_CPTR(uint4)>(in_p + static_cast<uint64_t>(args.rank) * sg * 32ull);
+    G_PTR(uint4) my_out = reinterpret_cast<G_PTR(uint4)>(out_p + static_cast<uint64_t>(args.rank) * sg * 32ull);
+    for (uint32_t g0 = gA; g0 < gB; g0 += 128u) {
+        const uint32_t cnt = (gB - g0 < 128u) ? (gB - g0) : 128u;
+        if (pair < cnt) {
+            const uint32_t g = g0 + pair;
+            const uint64_t bu4 = (static_cast<uint64_t>(g) * 2u + sub) * 2u;
+            const uint4 r0 = my_in[bu4 + 0u];
+            const uint4 r1 = my_in[bu4 + 1u];
+            float acc[16];
+            hix2_unpack_h2_word(r0.x, acc[0], acc[1]);
+            hix2_unpack_h2_word(r0.y, acc[2], acc[3]);
+            hix2_unpack_h2_word(r0.z, acc[4], acc[5]);
+            hix2_unpack_h2_word(r0.w, acc[6], acc[7]);
+            hix2_unpack_h2_word(r1.x, acc[8], acc[9]);
+            hix2_unpack_h2_word(r1.y, acc[10], acc[11]);
+            hix2_unpack_h2_word(r1.z, acc[12], acc[13]);
+            hix2_unpack_h2_word(r1.w, acc[14], acc[15]);
+            #pragma unroll
+            for (uint32_t p = 0u; p < 3u; ++p) {
+                G_CPTR(uint8_t) pb = reinterpret_cast<G_CPTR(uint8_t)>(args.buf_va[p]);
+                const uint4 q = reinterpret_cast<G_CPTR(uint4)>(pb)[static_cast<uint64_t>(g) * 2u + sub];
+                const float sc = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(pb + args.sc_off_b)[g]);
+                const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const uint32_t ww = qw[w];
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        acc[w * 4 + k] = fmaf(static_cast<float>(static_cast<int8_t>((ww >> (k * 8)) & 0xFFu)), sc, acc[w * 4 + k]);
+                    }
+                }
+            }
+            uint4 q2;
+            uint16_t sc2;
+            p2p_ti8_quant16(acc, q2, sc2);
+            s_c4[pair * 2u + sub] = q2;
+            if (sub == 0u) s_sc[pair] = sc2;
+            p2p_ti8_store16_f16(my_out + bu4, acc);
+        }
+        __syncthreads();
+        const uint32_t n_c4 = cnt * 2u;
+        const uint32_t n_sc4 = (cnt + 7u) >> 3;
+        for (uint32_t p = 0u; p < 3u; ++p) {
+            G_PTR(uint8_t) dst = reinterpret_cast<G_PTR(uint8_t)>(args.aux_va[p]);
+            G_PTR(v4u32) dc4 = reinterpret_cast<G_PTR(v4u32)>(dst);
+            G_PTR(v4u32) dsc4 = reinterpret_cast<G_PTR(v4u32)>(dst + args.sc_off_b);
+            if (t < n_c4) {
+                const uint4 cv = s_c4[t];
+                __builtin_nontemporal_store(v4u32{cv.x, cv.y, cv.z, cv.w}, dc4 + static_cast<uint64_t>(g0) * 2u + t);
+            }
+            if (t < n_sc4) {
+                const uint4 sv = s_sc4[t];
+                __builtin_nontemporal_store(v4u32{sv.x, sv.y, sv.z, sv.w}, dsc4 + (g0 >> 3) + t);
+            }
+        }
+        if (g0 + 128u < gB) __syncthreads();
+    }
+    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_p2p_ti8_unp_f16(Hix2P2pTi8PhaseArgs args) {
+    const uint32_t tid = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+    const uint32_t pstride = (static_cast<uint32_t>(gridDim.x) * 256u) >> 1;
+    const uint32_t pair = tid >> 1;
+    const uint32_t sub = tid & 1u;
+    const uint32_t sg = args.sg;
+    G_PTR(uint16_t) out_p = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
+    for (uint32_t s = 0u; s < 3u; ++s) {
+        const uint32_t owner = args.rank ^ (s + 1u);
+        G_CPTR(uint8_t) pb = reinterpret_cast<G_CPTR(uint8_t)>(args.buf_va[s]);
+        G_PTR(uint4) dst_c4 = reinterpret_cast<G_PTR(uint4)>(out_p + static_cast<uint64_t>(owner) * sg * 32ull);
+        for (uint32_t g = pair; g < sg; g += pstride) {
+            const uint4 q = reinterpret_cast<G_CPTR(uint4)>(pb)[static_cast<uint64_t>(g) * 2u + sub];
+            const float sc = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(pb + args.sc_off_b)[g]);
+            const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
+            float v[16];
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t ww = qw[w];
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    v[w * 4 + k] = static_cast<float>(static_cast<int8_t>((ww >> (k * 8)) & 0xFFu)) * sc;
+                }
+            }
+            p2p_ti8_store16_f16(dst_c4 + (static_cast<uint64_t>(g) * 2u + sub) * 2u, v);
+        }
+    }
+}
+
 extern "C" __global__ __launch_bounds__(256)
 void hix2_p2p_allreduce_ti8_f16(Hix2P2pAllReduceArgs args) {
     G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(args.p2p_state_va);

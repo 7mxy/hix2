@@ -7,10 +7,14 @@ pub const policy = @import("tp_policy.zig");
 
 const nowNs = util.common.nowNs;
 const HANDOFF_RING_LEN: usize = 32;
+const TI8_3K_RING_LEN: usize = 4;
+const TI8_3K_SLOT_BYTES: usize = 1024 * 1024;
+const TI8_3K_MIN_BYTES: usize = 512 * 1024;
 
 comptime {
     if (@sizeOf(abi.Hix2P2pState) != 200) @compileError("Hix2P2pState size mismatch");
     if (@sizeOf(abi.Hix2P2pAllReduceArgs) != 40) @compileError("Hix2P2pAllReduceArgs size mismatch");
+    if (@sizeOf(abi.Hix2P2pTi8PhaseArgs) != 80) @compileError("Hix2P2pTi8PhaseArgs size mismatch");
     if (@sizeOf(abi.Hix2P2pAllReducePipeArgs) != 88) @compileError("Hix2P2pAllReducePipeArgs size mismatch");
     if (@sizeOf(abi.Hix2P2pArgmaxArgs) != 48) @compileError("Hix2P2pArgmaxArgs size mismatch");
 }
@@ -249,6 +253,7 @@ pub const AutotuneOpts = struct {
 pub const TpInitOpts = struct {
     autotune: ?AutotuneOpts = null,
     p2p_mode: ?policy.P2pMode = null,
+    p2p_cached_mode: ?policy.P2pMode = null,
     shards_raw: ?[]const u8 = null,
     piecewise_mode: ?policy.PiecewiseMode = null,
     coded_mode: ?policy.CodedMode = null,
@@ -282,6 +287,14 @@ fn toPolicyCodedMode(m: util.env.CodedMode) policy.CodedMode {
     };
 }
 
+pub fn shouldUseTi8ThreeKernel(gfx_target: u32, mode: policy.P2pMode) bool {
+    return switch (mode) {
+        .on => true,
+        .off => false,
+        .auto => (gfx_target >= 100100 and gfx_target < 100200),
+    };
+}
+
 pub const TpGroup = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -293,6 +306,9 @@ pub const TpGroup = struct {
     sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal,
     ar_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ar_ti8_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
+    ar_ti8_rs: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
+    ar_ti8_ag: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
+    ar_ti8_unp: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
     ar_f32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ar_pipe_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ar_pipe_f32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
@@ -338,6 +354,14 @@ pub const TpGroup = struct {
     handoff_seq: usize = 0,
     p2p_stage_kind: hal.MemKind = .device_cached,
     max_ar_blocks: u32 = 72,
+    ti8_3k_ok: bool = false,
+    ti8_3k_stage_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined,
+    ti8_3k_sig_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined,
+    ti8_3k_p1_sigs: [abi.HIX2_TP_MAX_WORLD][TI8_3K_RING_LEN]hal.Signal = undefined,
+    ti8_3k_p2_sigs: [abi.HIX2_TP_MAX_WORLD][TI8_3K_RING_LEN]hal.Signal = undefined,
+    ti8_3k_p3_sigs: [abi.HIX2_TP_MAX_WORLD][TI8_3K_RING_LEN]hal.Signal = undefined,
+    ti8_3k_armed: [abi.HIX2_TP_MAX_WORLD][TI8_3K_RING_LEN]bool = @splat(@splat(false)),
+    ti8_3k_seq: usize = 0,
     stage_valid: bool = false,
     queues_valid: bool = false,
 
@@ -398,6 +422,7 @@ pub const TpGroup = struct {
 
         const use_ti8 = util.env.getP2pUseTi8();
         const p2p_mode = init_opts.p2p_mode orelse toPolicyP2pMode(util.env.getP2pMode());
+        const p2p_cached_mode = init_opts.p2p_cached_mode orelse toPolicyP2pMode(util.env.getP2pCachedMode());
         const shards_raw = init_opts.shards_raw orelse util.env.getP2pShardsRaw();
         const piecewise_mode = init_opts.piecewise_mode orelse toPolicyPiecewiseMode(util.env.getP2pPiecewiseMode());
         const coded_mode = init_opts.coded_mode orelse toPolicyCodedMode(util.env.getP2pCodedMode());
@@ -453,10 +478,12 @@ pub const TpGroup = struct {
         var pcie_buses: [abi.HIX2_TP_MAX_WORLD]u32 = @splat(0);
         var pcie_switch_ids: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         var max_ar_blocks: u32 = 72;
+        var all_use_ti8_3k = true;
         for (gpu_list, 0..) |gi, r| {
             self.gpu_indices[r] = gi;
             const info = device.gpuInfo(@intCast(r));
             max_ar_blocks = @min(max_ar_blocks, pickBlocksForTarget(std.math.maxInt(usize), w, info.gfx_target));
+            all_use_ti8_3k = all_use_ti8_3k and shouldUseTi8ThreeKernel(info.gfx_target, p2p_cached_mode);
             pcie_buses[r] = (info.location_id >> 8) & 0xFF;
             if (info.drm_render_minor > 0) {
                 const probed = policy.probeSysfsGpuInfo(allocator, io, info.drm_render_minor);
@@ -494,6 +521,7 @@ pub const TpGroup = struct {
         self.allow_wide_mailbox_mhc = util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_fuse_wide) orelse "0");
         const oneshot_mhc = w == 4 and util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_fuse_oneshot) orelse "0");
         const q_prio: hal.QueuePriority = if (prio_queue) .high else .normal;
+        const load_ti8_3k = all_use_ti8_3k and w == 4 and topo.backend == .kfd_aql and !self.host_mailbox;
         for (0..w) |r| {
             const dev: u32 = @intCast(r);
             self.queues[r] = try device.createQueue(dev, q_prio);
@@ -502,6 +530,11 @@ pub const TpGroup = struct {
             if (oneshot_mhc) self.ar_oneshot_mhc[r] = try device.getKernel(mod, "hix2_p2p_tp4_oneshot_mhc_f16");
             self.ar_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_f16");
             self.ar_ti8_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_ti8_f16");
+            if (load_ti8_3k) {
+                self.ar_ti8_rs[r] = device.getKernel(mod, "hix2_p2p_ti8_rs_f16") catch null;
+                self.ar_ti8_ag[r] = device.getKernel(mod, "hix2_p2p_ti8_ag_f16") catch null;
+                self.ar_ti8_unp[r] = device.getKernel(mod, "hix2_p2p_ti8_unp_f16") catch null;
+            }
             self.ar_f32[r] = try device.getKernel(mod, "hix2_p2p_allreduce_f32");
             self.ar_pipe_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_pipe_f16");
             self.ar_pipe_f32[r] = try device.getKernel(mod, "hix2_p2p_allreduce_pipe_f32");
@@ -530,6 +563,44 @@ pub const TpGroup = struct {
 
         self.p2p_stage_kind = if (topo.backend == .kfd_aql) .device_uncached else .device_cached;
         try self.setupStage();
+
+        // Allocate small device_cached staging pool for 3-kernel ti8_f16 prefill all-reduce
+        // when enabled (--p2p-cached auto: RDNA1 only; on: any kfd_aql TP=4 GPU; off: never).
+        if (load_ti8_3k and
+            self.ar_ti8_rs[0] != null and self.ar_ti8_ag[0] != null and self.ar_ti8_unp[0] != null)
+        {
+            const pool_bytes = TI8_3K_RING_LEN * 2 * 4 * TI8_3K_SLOT_BYTES;
+            if (allocAndMapStage(device, w, pool_bytes, .device_cached, &self.ti8_3k_stage_bufs)) {
+                if (allocAndMapStage(device, w, 4096, .host_pinned, &self.ti8_3k_sig_bufs)) {
+                    for (0..w) |r| {
+                        const hp = self.ti8_3k_sig_bufs[r].host_ptr.?;
+                        @memset(hp[0..4096], 0);
+                        for (0..TI8_3K_RING_LEN) |s| {
+                            inline for (.{ 0, 1, 2 }) |ph| {
+                                const idx = s * 3 + ph;
+                                const off = idx * 64;
+                                const sig_p: [*]i64 = @ptrCast(@alignCast(hp + off));
+                                sig_p[0] = 1; // AMD_SIGNAL_KIND_USER
+                                sig_p[1] = 1; // value = 1
+                                const sig = hal.Signal{
+                                    .handle_va = self.ti8_3k_sig_bufs[r].va + off,
+                                    .host_ptr = @ptrCast(&sig_p[1]),
+                                };
+                                switch (ph) {
+                                    0 => self.ti8_3k_p1_sigs[r][s] = sig,
+                                    1 => self.ti8_3k_p2_sigs[r][s] = sig,
+                                    2 => self.ti8_3k_p3_sigs[r][s] = sig,
+                                    else => unreachable,
+                                }
+                            }
+                        }
+                    }
+                    self.ti8_3k_ok = true;
+                } else |_| {
+                    for (0..w) |r| device.freeMem(self.ti8_3k_stage_bufs[r]);
+                }
+            } else |_| {}
+        }
 
         if (prio_queue_handoff and w > 1) {
             const h_ring = try allocator.alloc([HANDOFF_RING_LEN]hal.Signal, w);
@@ -886,6 +957,13 @@ pub const TpGroup = struct {
         for (0..self.world) |r| {
             self.device.freeSignal(@intCast(r), self.sigs[r]);
         }
+        if (self.ti8_3k_ok) {
+            for (0..self.world) |r| {
+                self.device.freeMem(self.ti8_3k_sig_bufs[r]);
+                self.device.freeMem(self.ti8_3k_stage_bufs[r]);
+            }
+            self.ti8_3k_ok = false;
+        }
         // Free peer-mapped stage_bufs while all devices remain initialized.
         for (0..self.world) |r| {
             self.device.freeMem(self.state_bufs[r]);
@@ -1127,6 +1205,147 @@ pub const TpGroup = struct {
 
             const hier_wire_opt = self.hierWireModeIfActive(dtype, chunk);
             const use_hier = (hier_wire_opt != null);
+
+            if (!use_hier and self.ti8_3k_ok and dtype == .f16 and plan.kernel == .legacy_ti8 and
+                chunk * elem_bytes >= TI8_3K_MIN_BYTES and (chunk & 127) == 0)
+            {
+                const sg: u32 = @intCast((chunk >> 5) / 4);
+                const sc_off_b: u64 = (@as(u64, sg) * 32 + 15) & ~@as(u64, 15);
+                const need_b: usize = @intCast(sc_off_b + @as(u64, sg) * 2);
+                const capturing = blk: {
+                    for (0..4) |r| {
+                        const q = if (ext_queues) |qs| qs[r] else self.queues[r];
+                        if (self.device.isCapturingQueue(q)) break :blk true;
+                    }
+                    break :blk false;
+                };
+                if (!capturing and need_b <= TI8_3K_SLOT_BYTES) {
+                    const rs_slot = self.ti8_3k_seq % TI8_3K_RING_LEN;
+                    self.ti8_3k_seq +%= 1;
+                    const nb3k: u32 = 72;
+                    const slot_stride: u64 = 4 * TI8_3K_SLOT_BYTES;
+                    const bank_off1: u64 = @as(u64, rs_slot) * 2 * slot_stride;
+                    const bank_off2: u64 = bank_off1 + slot_stride;
+                    for (0..4) |r| {
+                        const q = if (ext_queues) |qs| qs[r] else self.queues[r];
+                        if (self.ti8_3k_armed[r][rs_slot]) {
+                            if (!self.device.pollSignal(&self.ti8_3k_p3_sigs[r][rs_slot])) {
+                                try self.device.waitSignal(q, &self.ti8_3k_p3_sigs[r][rs_slot], 65_000_000_000);
+                            }
+                            self.ti8_3k_armed[r][rs_slot] = false;
+                        }
+                    }
+                    // Phase 1: Reduce-scatter push into peer cached staging bank 1.
+                    for (0..4) |r| {
+                        const q = if (ext_queues) |qs| qs[r] else self.queues[r];
+                        const args1 = abi.Hix2P2pTi8PhaseArgs{
+                            .in_va = in_vas[r] + off * elem_bytes,
+                            .out_va = out_vas[r] + off * elem_bytes,
+                            .buf_va = .{
+                                self.ti8_3k_stage_bufs[r ^ 1].va + bank_off1 + @as(u64, r) * TI8_3K_SLOT_BYTES,
+                                self.ti8_3k_stage_bufs[r ^ 2].va + bank_off1 + @as(u64, r) * TI8_3K_SLOT_BYTES,
+                                self.ti8_3k_stage_bufs[r ^ 3].va + bank_off1 + @as(u64, r) * TI8_3K_SLOT_BYTES,
+                            },
+                            .aux_va = .{ 0, 0, 0 },
+                            .rank = @intCast(r),
+                            .sg = sg,
+                            .sc_off_b = sc_off_b,
+                        };
+                        try self.device.submitKernelEx(q, self.ar_ti8_rs[r].?, .{ nb3k, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args1), &self.ti8_3k_p1_sigs[r][rs_slot], .{
+                            .barrier = true,
+                            .acquire = .agent,
+                            .release = .system,
+                            .flush_doorbell = true,
+                        });
+                    }
+                    // Phase 2: Hardware .system barrier (invalidates GL2) -> reduce, write my_out, push bank 2.
+                    for (0..4) |r| {
+                        const q = if (ext_queues) |qs| qs[r] else self.queues[r];
+                        const deps1 = [_]hal.Signal{
+                            self.ti8_3k_p1_sigs[r ^ 1][rs_slot],
+                            self.ti8_3k_p1_sigs[r ^ 2][rs_slot],
+                            self.ti8_3k_p1_sigs[r ^ 3][rs_slot],
+                        };
+                        try self.device.submitBarrierEx(q, &deps1, null, .{
+                            .barrier = true,
+                            .acquire = .system,
+                            .release = .none,
+                            .flush_doorbell = false,
+                        });
+                        const args2 = abi.Hix2P2pTi8PhaseArgs{
+                            .in_va = in_vas[r] + off * elem_bytes,
+                            .out_va = out_vas[r] + off * elem_bytes,
+                            .buf_va = .{
+                                self.ti8_3k_stage_bufs[r].va + bank_off1 + @as(u64, r ^ 1) * TI8_3K_SLOT_BYTES,
+                                self.ti8_3k_stage_bufs[r].va + bank_off1 + @as(u64, r ^ 2) * TI8_3K_SLOT_BYTES,
+                                self.ti8_3k_stage_bufs[r].va + bank_off1 + @as(u64, r ^ 3) * TI8_3K_SLOT_BYTES,
+                            },
+                            .aux_va = .{
+                                self.ti8_3k_stage_bufs[r ^ 1].va + bank_off2 + @as(u64, r) * TI8_3K_SLOT_BYTES,
+                                self.ti8_3k_stage_bufs[r ^ 2].va + bank_off2 + @as(u64, r) * TI8_3K_SLOT_BYTES,
+                                self.ti8_3k_stage_bufs[r ^ 3].va + bank_off2 + @as(u64, r) * TI8_3K_SLOT_BYTES,
+                            },
+                            .rank = @intCast(r),
+                            .sg = sg,
+                            .sc_off_b = sc_off_b,
+                        };
+                        try self.device.submitKernelEx(q, self.ar_ti8_ag[r].?, .{ nb3k, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args2), &self.ti8_3k_p2_sigs[r][rs_slot], .{
+                            .barrier = true,
+                            .acquire = .system,
+                            .release = .system,
+                            .flush_doorbell = true,
+                        });
+                    }
+                    // Phase 3: Hardware .system barrier (invalidates GL2) -> unpack peer shards from bank 2.
+                    for (0..4) |r| {
+                        const q = if (ext_queues) |qs| qs[r] else self.queues[r];
+                        const deps2 = [_]hal.Signal{
+                            self.ti8_3k_p2_sigs[r ^ 1][rs_slot],
+                            self.ti8_3k_p2_sigs[r ^ 2][rs_slot],
+                            self.ti8_3k_p2_sigs[r ^ 3][rs_slot],
+                        };
+                        try self.device.submitBarrierEx(q, &deps2, null, .{
+                            .barrier = true,
+                            .acquire = .system,
+                            .release = .none,
+                            .flush_doorbell = false,
+                        });
+                        const args3 = abi.Hix2P2pTi8PhaseArgs{
+                            .in_va = in_vas[r] + off * elem_bytes,
+                            .out_va = out_vas[r] + off * elem_bytes,
+                            .buf_va = .{
+                                self.ti8_3k_stage_bufs[r].va + bank_off2 + @as(u64, r ^ 1) * TI8_3K_SLOT_BYTES,
+                                self.ti8_3k_stage_bufs[r].va + bank_off2 + @as(u64, r ^ 2) * TI8_3K_SLOT_BYTES,
+                                self.ti8_3k_stage_bufs[r].va + bank_off2 + @as(u64, r ^ 3) * TI8_3K_SLOT_BYTES,
+                            },
+                            .aux_va = .{ 0, 0, 0 },
+                            .rank = @intCast(r),
+                            .sg = sg,
+                            .sc_off_b = sc_off_b,
+                        };
+                        try self.device.submitKernelEx(q, self.ar_ti8_unp[r].?, .{ nb3k, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args3), &self.ti8_3k_p3_sigs[r][rs_slot], .{
+                            .barrier = true,
+                            .acquire = .system,
+                            .release = .system,
+                            .flush_doorbell = true,
+                        });
+                        self.ti8_3k_armed[r][rs_slot] = true;
+                        if (ext_sigs) |ss| {
+                            try self.device.submitBarrierEx(q, &.{self.ti8_3k_p3_sigs[r][rs_slot]}, &ss[r], .{
+                                .barrier = true,
+                                .acquire = .agent,
+                                .release = .system,
+                                .flush_doorbell = true,
+                            });
+                        } else if (sync_host) {
+                            try self.device.waitSignal(q, &self.ti8_3k_p3_sigs[r][rs_slot], 65_000_000_000);
+                            self.ti8_3k_armed[r][rs_slot] = false;
+                        }
+                    }
+                    off += chunk;
+                    continue;
+                }
+            }
 
             var wait_qs: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined;
             for (0..self.world) |r| {
@@ -4246,4 +4465,18 @@ test "HIER_MIN_BYTES enforces 20 KiB flat-1-shot floor on FP16 hierWireModeIfAct
     try std.testing.expectEqual(@as(?u32, null), grp.hierWireModeIfActive(.f16, 4096)); // 8 KiB
     try std.testing.expectEqual(@as(?u32, null), grp.hierWireModeIfActive(.f16, 10239)); // < 20 KiB
     try std.testing.expect(grp.hierWireModeIfActive(.f16, 10240) != null); // exact 20 KiB
+}
+
+test "shouldUseTi8ThreeKernel handles auto/on/off across RDNA1/2/3" {
+    try std.testing.expectEqual(true, shouldUseTi8ThreeKernel(100101, .auto));
+    try std.testing.expectEqual(false, shouldUseTi8ThreeKernel(100300, .auto));
+    try std.testing.expectEqual(false, shouldUseTi8ThreeKernel(110000, .auto));
+
+    try std.testing.expectEqual(true, shouldUseTi8ThreeKernel(100101, .on));
+    try std.testing.expectEqual(true, shouldUseTi8ThreeKernel(100300, .on));
+    try std.testing.expectEqual(true, shouldUseTi8ThreeKernel(110000, .on));
+
+    try std.testing.expectEqual(false, shouldUseTi8ThreeKernel(100101, .off));
+    try std.testing.expectEqual(false, shouldUseTi8ThreeKernel(100300, .off));
+    try std.testing.expectEqual(false, shouldUseTi8ThreeKernel(110000, .off));
 }

@@ -336,6 +336,7 @@ pub fn main(init: std.process.Init) !void {
     _ = arg_it.next(); // argv[0]
     try cli_args.applyArgs(&cli, &arg_it, out);
     util_mod.env.setP2pModeOverride(cli.p2p_mode_opt);
+    util_mod.env.setP2pCachedModeOverride(cli.p2p_cached_mode);
     if (cli.prof_mode != .off) {
         @import("sched/prof.zig").setCliProfMode(cli.prof_mode);
     }

@@ -380,9 +380,23 @@ pub const CodedMode = enum(u8) {
 };
 
 var cli_p2p_mode_override: std.atomic.Value(u8) = std.atomic.Value(u8).init(0);
+var cli_p2p_cached_mode_override: std.atomic.Value(u8) = std.atomic.Value(u8).init(0);
 
 pub fn setP2pModeOverride(mode: ?P2pMode) void {
     cli_p2p_mode_override.store(if (mode) |m| @backingInt(m) else 0, .release);
+}
+
+pub fn setP2pCachedModeOverride(mode: P2pMode) void {
+    cli_p2p_cached_mode_override.store(@backingInt(mode), .release);
+}
+
+pub fn getP2pCachedMode() P2pMode {
+    return switch (cli_p2p_cached_mode_override.load(.acquire)) {
+        1 => .auto,
+        2 => .on,
+        3 => .off,
+        else => .auto,
+    };
 }
 
 pub fn parseP2pMode(s: []const u8) ?P2pMode {

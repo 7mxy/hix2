@@ -252,6 +252,16 @@ struct Hix2P2pAllReduceArgs {
     uint32_t pad;
 };
 
+struct Hix2P2pTi8PhaseArgs {
+    uint64_t in_va;
+    uint64_t out_va;
+    uint64_t buf_va[3];   /* dst peer stages (p1) or local src peer stages (p2/p3) */
+    uint64_t aux_va[3];   /* dst peer stages (p2 only) */
+    uint32_t rank;
+    uint32_t sg;          /* n_groups / 4 (n_elems must be multiple of 128) */
+    uint64_t sc_off_b;    /* 16B-aligned offset of fp16 scales inside each slot */
+}; /* 80 bytes */
+
 struct Hix2P2pAllReduceMhcArgs {
     uint64_t p2p_state_va;
     uint64_t in_va;      /* uint16_t[n_elems] local partial delta (f16) */

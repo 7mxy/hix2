@@ -71,6 +71,7 @@ pub const CliConfig = struct {
     sdma_explicit: bool = false,
     decode_qos_mode: DecodeQosMode = .off,
     p2p_mode_opt: ?util_mod.env.P2pMode = null,
+    p2p_cached_mode: util_mod.env.P2pMode = .auto,
     wmma_mode: util_mod.common.WmmaMode = .auto,
 
     // Unified model & HF Hub
@@ -421,42 +422,43 @@ fn isKnownOption(s: []const u8) bool {
     const sp = splitFlagEq(s);
     if (std.mem.eql(u8, sp.flag, "--preset")) return true;
     const known = [_][]const u8{
-        "-h",                       "--help",                      "--model",
-        "--revision",               "--cache-dir",                 "--hf-token",
-        "--offline",                "--tokenizer",                 "--gpus",
-        "--tp",                     "--pp",                        "--pp-splits",
-        "--arch",                   "--backend",                   "--cpu-isa",
-        "--cpu-threads",            "--hsaco-dir",                 "--sdma",
-        "--no-sdma",                "--decode-qos",                "--p2p",
-        "--wmma",                   "--no-wmma",                   "--host",
-        "--port",                   "--served-model-name",         "--max-seq-len",
-        "--max-active-seqs",        "--kv-cache",                  "--moe-act",
-        "--kv-resident",            "--kv-host-tokens",            "--kv-o1",
-        "--kv-o1-budget",           "--gpu-memory-utilization",    "--ram-budget-mb",
-        "--moe-offload-pct",        "--spill-dir",                 "--moe-ssd-cache",
-        "--nvme-offload",           "--speculator",                "--spec-suffix",
-        "--mtp-steps",              "--no-vision",                 "--lm-head-i8",
-        "--spotlight",              "--spotlight-head",            "--allow-no-engram",
-        "--mtp-model",              "--dflash2-model",             "--solospec-adapter",
-        "--solospec-lossy-topk",    "--solospec-litetree",         "--solospec-block",
-        "--prune-safetensors",      "--iters",                     "--ref",
-        "--prefill-len",            "--prefill-chunk",             "--prefill-span",
-        "--approx-prefill",         "--golden-dir",                "--vision-golden-dir",
-        "--video-golden-dir",       "--audio-golden-dir",          "--speech-golden-dir",
-        "--profile",                "--autotune",                  "--tune-cache-dir",
-        "--base",                   "--quant",                     "--text",
-        "--max-tokens",             "--out",                       "--target-bpw",
-        "--activation",             "--gate-tier",                 "--bootstrap",
-        "--min-tokens",             "--steer-file",                "--steer-alpha",
-        "--steer-layers",           "--steer-allow-hook-mismatch", "--capture-resid-dir",
-        "--host-embed",             "--no-host-embed",             "--host-vision",
-        "--no-host-vision",         "--expert-profile",            "--expert-profile-save",
-        "--no-expert-profile-save", "--corpus",                    "--moe-topk",
-        "--moe-token-alpha",        "--moe-adaptive-skip",         "--url",
-        "--spotlight-url",          "--write",                     "--force",
-        "--prompt",                 "--duration",                  "--steps",
-        "--guidance",               "--seed",                      "--scheduler",
-        "--format",                 "--codec",                     "--encode-backend",
+        "-h",                    "--help",                   "--model",
+        "--revision",            "--cache-dir",              "--hf-token",
+        "--offline",             "--tokenizer",              "--gpus",
+        "--tp",                  "--pp",                     "--pp-splits",
+        "--arch",                "--backend",                "--cpu-isa",
+        "--cpu-threads",         "--hsaco-dir",              "--sdma",
+        "--no-sdma",             "--decode-qos",             "--p2p",
+        "--p2p-cached",          "--wmma",                   "--no-wmma",
+        "--host",                "--port",                   "--served-model-name",
+        "--max-seq-len",         "--max-active-seqs",        "--kv-cache",
+        "--moe-act",             "--kv-resident",            "--kv-host-tokens",
+        "--kv-o1",               "--kv-o1-budget",           "--gpu-memory-utilization",
+        "--ram-budget-mb",       "--moe-offload-pct",        "--spill-dir",
+        "--moe-ssd-cache",       "--nvme-offload",           "--speculator",
+        "--spec-suffix",         "--mtp-steps",              "--no-vision",
+        "--lm-head-i8",          "--spotlight",              "--spotlight-head",
+        "--allow-no-engram",     "--mtp-model",              "--dflash2-model",
+        "--solospec-adapter",    "--solospec-lossy-topk",    "--solospec-litetree",
+        "--solospec-block",      "--prune-safetensors",      "--iters",
+        "--ref",                 "--prefill-len",            "--prefill-chunk",
+        "--prefill-span",        "--approx-prefill",         "--golden-dir",
+        "--vision-golden-dir",   "--video-golden-dir",       "--audio-golden-dir",
+        "--speech-golden-dir",   "--profile",                "--autotune",
+        "--tune-cache-dir",      "--base",                   "--quant",
+        "--text",                "--max-tokens",             "--out",
+        "--target-bpw",          "--activation",             "--gate-tier",
+        "--bootstrap",           "--min-tokens",             "--steer-file",
+        "--steer-alpha",         "--steer-layers",           "--steer-allow-hook-mismatch",
+        "--capture-resid-dir",   "--host-embed",             "--no-host-embed",
+        "--host-vision",         "--no-host-vision",         "--expert-profile",
+        "--expert-profile-save", "--no-expert-profile-save", "--corpus",
+        "--moe-topk",            "--moe-token-alpha",        "--moe-adaptive-skip",
+        "--url",                 "--spotlight-url",          "--write",
+        "--force",               "--prompt",                 "--duration",
+        "--steps",               "--guidance",               "--seed",
+        "--scheduler",           "--format",                 "--codec",
+        "--encode-backend",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -780,6 +782,18 @@ fn parseCommonOption(c: *CliConfig, arg: []const u8, arg_it: anytype, cli_model_
             try out.print("Error: unknown --p2p '{s}' (expected auto, on, or off)\n", .{raw_p2p});
             return error.InvalidArgs;
         };
+    } else if (std.mem.eql(u8, sp.flag, "--p2p-cached")) {
+        const raw_p2p_cached = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        if (std.ascii.eqlIgnoreCase(raw_p2p_cached, "auto")) {
+            c.p2p_cached_mode = .auto;
+        } else if (std.ascii.eqlIgnoreCase(raw_p2p_cached, "on")) {
+            c.p2p_cached_mode = .on;
+        } else if (std.ascii.eqlIgnoreCase(raw_p2p_cached, "off")) {
+            c.p2p_cached_mode = .off;
+        } else {
+            try out.print("Error: unknown --p2p-cached '{s}' (expected auto, on, or off)\n", .{raw_p2p_cached});
+            return error.InvalidArgs;
+        }
     } else if (std.mem.eql(u8, sp.flag, "--wmma")) {
         const raw_wmma = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.wmma_mode = util_mod.common.parseWmmaMode(raw_wmma) orelse {
@@ -1663,6 +1677,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --sdma | --no-sdma                Enable/disable KFD SDMA DMA queues (env: HIX2_SDMA=1|0, default: off)
             \\  --decode-qos <auto|on|off>        Multi-ACE realtime decode QoS & auto CU mask (default: off; serve queue split pending)
             \\  --p2p <auto|on|off>               P2P transport or host-mailbox fallback (env: HIX2_P2P, default: auto)
+            \\  --p2p-cached <auto|on|off>        3-kernel cached ti8_f16 TP=4 all-reduce (auto: RDNA1 only, default: auto)
             \\  --wmma <auto|on|off> | --no-wmma  Toggle RDNA3 WMMA kernels vs Wave32 dot2/sdot4 fallback (default: auto)
             \\
             \\Memory & Capacity (all optimization paths auto-selected):
@@ -2913,6 +2928,41 @@ test "applyArgs and applyEnv parse --moe-topk and --moe-token-alpha with CLI ove
     {
         var c = CliConfig{};
         const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--p2p", "bogus" };
+        var it = SliceArgIter{ .items = &argv };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
+    }
+    // --p2p-cached flag defaults to auto, parses auto|on|off (including =form), and rejects invalid values
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(util_mod.env.P2pMode.auto, c.p2p_cached_mode);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--p2p-cached", "on" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(util_mod.env.P2pMode.on, c.p2p_cached_mode);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--p2p-cached", "off" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(util_mod.env.P2pMode.off, c.p2p_cached_mode);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "test", "p2p", "--gpus", "0,1,2,3", "--p2p-cached=on" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(util_mod.env.P2pMode.on, c.p2p_cached_mode);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--p2p-cached", "bogus" };
         var it = SliceArgIter{ .items = &argv };
         try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
     }

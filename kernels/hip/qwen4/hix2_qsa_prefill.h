@@ -4675,6 +4675,28 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_impl(
     if constexpr (kMaxPasses == 1u) {
         if (kv_mode == HIX2_KV_MODE_FP16) {
             hix2_qsa_prefill_bm16_rdna2_p1<IsSplit, true, 8u>(s_lds, s_lds.params);
+        } else if ((use_sparse & HIX2_QSA_ATTN_SPARSE_BIT) != 0u && (num_q_heads / num_kv_heads) <= 4u) {
+            #pragma unroll 1
+            for (uint32_t sub = 0u; sub < 2u; ++sub) {
+                if (sub > 0u) {
+                    hix2_lds_barrier();
+                    if (s_lds.params.t0 + 4u >= s_lds.params.m_tokens) break;
+                    if (static_cast<uint32_t>(threadIdx.x) == 0u) {
+                        const uint32_t t_sub = s_lds.params.t0 + 4u;
+                        const uint32_t cr = (s_lds.params.compress_ratio > 0u) ? s_lds.params.compress_ratio : 1u;
+                        const uint32_t sl = s_lds.params.seq_len_total;
+                        const uint32_t nv_tot = sl / cr;
+                        const bool bidir = (s_lds.params.use_sparse & HIX2_QSA_ATTN_BIDIR_BIT) != 0u;
+                        const uint32_t p_next = (bidir && sl > 0u) ? (sl - 1u) : (s_lds.params.pos_start + t_sub);
+                        const uint32_t nv_next_q = (p_next + 1u) / cr;
+                        const uint32_t nv_next = (nv_next_q < nv_tot) ? nv_next_q : nv_tot;
+                        s_lds.params.t0 = t_sub;
+                        s_lds.sp_st = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, nv_next * cr, 0ull };
+                    }
+                    hix2_lds_barrier();
+                }
+                hix2_qsa_prefill_bm16_rdna2_p1<IsSplit, false, 4u>(s_lds, s_lds.params);
+            }
         } else {
             hix2_qsa_prefill_bm16_rdna2_p1<IsSplit, false, 8u>(s_lds, s_lds.params);
         }

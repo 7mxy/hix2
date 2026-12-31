@@ -1282,7 +1282,14 @@ const JsonScanner = struct {
         return error.InvalidFitqJson;
     }
 
-    fn scanValue(self: *JsonScanner, depth: usize, ctx: ScanCtx) anyerror!void {
+    const JsonScanError = error{
+        InvalidFitqJson,
+        DuplicateFitqJsonKey,
+        InvalidFitqSignature,
+        OutOfMemory,
+    };
+
+    fn scanValue(self: *JsonScanner, depth: usize, ctx: ScanCtx) JsonScanError!void {
         if (depth > MAX_JSON_DEPTH) return error.InvalidFitqJson;
         self.skipWs();
         if (self.pos >= self.src.len) return error.InvalidFitqJson;

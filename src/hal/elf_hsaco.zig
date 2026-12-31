@@ -93,14 +93,19 @@ const MpVal = union(enum) {
     }
 };
 
-fn mpReadStr(b: []const u8, pos: *usize, n: usize) !MpVal {
+const MsgPackError = error{
+    InvalidElf,
+    OutOfMemory,
+};
+
+fn mpReadStr(b: []const u8, pos: *usize, n: usize) MsgPackError!MpVal {
     if (pos.* + n > b.len) return error.InvalidElf;
     const s = b[pos.* .. pos.* + n];
     pos.* += n;
     return .{ .str = s };
 }
 
-fn mpReadArr(alloc: std.mem.Allocator, b: []const u8, pos: *usize, n: usize) !MpVal {
+fn mpReadArr(alloc: std.mem.Allocator, b: []const u8, pos: *usize, n: usize) MsgPackError!MpVal {
     const arr = try alloc.alloc(MpVal, n);
     for (arr) |*slot| {
         slot.* = try mpDecode(alloc, b, pos);
@@ -108,7 +113,7 @@ fn mpReadArr(alloc: std.mem.Allocator, b: []const u8, pos: *usize, n: usize) !Mp
     return .{ .arr = arr };
 }
 
-fn mpReadMap(alloc: std.mem.Allocator, b: []const u8, pos: *usize, n: usize) !MpVal {
+fn mpReadMap(alloc: std.mem.Allocator, b: []const u8, pos: *usize, n: usize) MsgPackError!MpVal {
     const entries = try alloc.alloc(MpVal.MpEntry, n);
     for (entries) |*e| {
         const k = try mpDecode(alloc, b, pos);
@@ -119,7 +124,7 @@ fn mpReadMap(alloc: std.mem.Allocator, b: []const u8, pos: *usize, n: usize) !Mp
     return .{ .map = entries };
 }
 
-fn mpDecode(alloc: std.mem.Allocator, b: []const u8, pos: *usize) anyerror!MpVal {
+fn mpDecode(alloc: std.mem.Allocator, b: []const u8, pos: *usize) MsgPackError!MpVal {
     if (pos.* >= b.len) return error.InvalidElf;
     const tag = b[pos.*];
     pos.* += 1;
@@ -454,9 +459,16 @@ test "msgpack map/array decode" {
         0xa1, 'k', // key "k"
         0x91, // arr(1)
         0x82, // map(2)
-        0xa4, 'n', 'a', 'm', 'e',
-        0xa1, 'x',
-        0xa2, 's', 'z',
+        0xa4,
+        'n',
+        'a',
+        'm',
+        'e',
+        0xa1,
+        'x',
+        0xa2,
+        's',
+        'z',
         0x10, // uint 16
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

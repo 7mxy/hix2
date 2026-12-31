@@ -476,7 +476,15 @@ pub fn parseRepoMetaJson(allocator: std.mem.Allocator, repo_id: []const u8, body
     };
 }
 
-fn httpStatusToError(status: std.http.Status) ?anyerror {
+pub const HttpStatusError = error{
+    HfAuthRequired,
+    HfNotFound,
+    HfRateLimited,
+    HfServerError,
+    HfHttpError,
+};
+
+fn httpStatusToError(status: std.http.Status) ?HttpStatusError {
     return switch (status) {
         .ok, .partial_content => null,
         .unauthorized, .forbidden => error.HfAuthRequired,

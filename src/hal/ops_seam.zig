@@ -47,6 +47,29 @@ pub const KfdCallRecord = struct {
     arg1: u64 = 0,
 };
 
+pub const FakeKfdError = error{
+    InvalidMappingSize,
+    MappingFaultInjected,
+    DuplicateMappingHandle,
+    MappingTableFull,
+    UnknownMappingHandle,
+};
+
+pub const FakeSysIoError = error{
+    IoReadFaultInjected,
+    IoWriteFaultInjected,
+    OutOfBounds,
+    PermissionDenied,
+    InvalidLength,
+    LockTableFull,
+};
+
+pub const FakeNetError = error{
+    ConnectionClosed,
+    BrokenPipe,
+    WouldBlock,
+};
+
 /// Deterministic in-memory KFD fake tracking active mappings (leak detection),
 /// ioctl errno fault injection, doorbell writes, and an ordered call log.
 pub fn FakeKfdOps(comptime max_maps: usize, comptime max_log: usize) type {
@@ -94,7 +117,7 @@ pub fn FakeKfdOps(comptime max_maps: usize, comptime max_log: usize) type {
             return self.next_ioctl_errno;
         }
 
-        pub fn mapMemory(self: *Self, handle: u64, va: u64, size: u64) !void {
+        pub fn mapMemory(self: *Self, handle: u64, va: u64, size: u64) FakeKfdError!void {
             self.map_calls += 1;
             self.record(.{ .kind = .map, .id = handle, .arg0 = va, .arg1 = size });
             if (size == 0) return error.InvalidMappingSize;
@@ -113,7 +136,7 @@ pub fn FakeKfdOps(comptime max_maps: usize, comptime max_log: usize) type {
             return error.MappingTableFull;
         }
 
-        pub fn unmapMemory(self: *Self, handle: u64) !void {
+        pub fn unmapMemory(self: *Self, handle: u64) FakeKfdError!void {
             self.record(.{ .kind = .unmap, .id = handle });
             for (&self.maps) |*m| {
                 if (m.active and m.handle == handle) {
@@ -183,7 +206,7 @@ pub fn FakeSysIoOps(comptime max_locks: usize) type {
             return .{ .backing = backing };
         }
 
-        pub fn pread(self: *Self, dst: []u8, offset: u64) !usize {
+        pub fn pread(self: *Self, dst: []u8, offset: u64) FakeSysIoError!usize {
             self.pread_calls += 1;
             if (self.fail_pread_on_call) |target| {
                 if (self.pread_calls == target) return error.IoReadFaultInjected;
@@ -196,7 +219,7 @@ pub fn FakeSysIoOps(comptime max_locks: usize) type {
             return n;
         }
 
-        pub fn pwrite(self: *Self, src: []const u8, offset: u64) !usize {
+        pub fn pwrite(self: *Self, src: []const u8, offset: u64) FakeSysIoError!usize {
             self.pwrite_calls += 1;
             if (self.fail_pwrite_on_call) |target| {
                 if (self.pwrite_calls == target) return error.IoWriteFaultInjected;
@@ -208,7 +231,7 @@ pub fn FakeSysIoOps(comptime max_locks: usize) type {
             return src.len;
         }
 
-        pub fn mlock(self: *Self, addr: usize, len: usize) !void {
+        pub fn mlock(self: *Self, addr: usize, len: usize) FakeSysIoError!void {
             if (self.fail_mlock) return error.PermissionDenied;
             if (len == 0) return error.InvalidLength;
             for (&self.locks) |*lr| {
@@ -229,7 +252,7 @@ pub fn FakeSysIoOps(comptime max_locks: usize) type {
             }
         }
 
-        pub fn statSize(self: *const Self) !u64 {
+        pub fn statSize(self: *const Self) FakeSysIoError!u64 {
             return self.backing.len;
         }
 
@@ -312,7 +335,7 @@ pub fn FakeNetOps(comptime cap: usize) type {
             return .{};
         }
 
-        pub fn send(self: *Self, data: []const u8) !usize {
+        pub fn send(self: *Self, data: []const u8) FakeNetError!usize {
             if (self.closed) return error.ConnectionClosed;
             self.send_calls += 1;
             if (self.fail_send_after) |limit| {
@@ -328,7 +351,7 @@ pub fn FakeNetOps(comptime cap: usize) type {
             return n;
         }
 
-        pub fn recv(self: *Self, dst: []u8) !usize {
+        pub fn recv(self: *Self, dst: []u8) FakeNetError!usize {
             if (self.len == 0) {
                 return if (self.closed) 0 else error.WouldBlock;
             }

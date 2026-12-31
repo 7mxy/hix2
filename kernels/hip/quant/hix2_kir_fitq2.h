@@ -4291,7 +4291,6 @@ __device__ __forceinline__ void fitq2_gemm_a8_bm32_bn64_v4_impl(const Hix2FitqGe
     __shared__ uint32_t src_row_lds[32];
     __shared__ float sh_xsc[32];
     __shared__ int32_t sh_xsum[32];
-    __shared__ __attribute__((aligned(16))) uint32_t s_a[32][36];
     __shared__ __attribute__((aligned(16))) uint32_t lds_w[32][68];
 
     if (tid < 32u) {
@@ -4308,8 +4307,6 @@ __device__ __forceinline__ void fitq2_gemm_a8_bm32_bn64_v4_impl(const Hix2FitqGe
     }
     __syncthreads();
 
-    const uint32_t x_tm = tid >> 2;
-    const uint32_t x_kw4 = (tid & 3u) * 4u;
     const uint32_t hw = tid >> 4;
     const uint32_t dec_r = tid & 15u;
     const uint32_t dec_half = tid & 16u;
@@ -4317,8 +4314,21 @@ __device__ __forceinline__ void fitq2_gemm_a8_bm32_bn64_v4_impl(const Hix2FitqGe
     const uint32_t kt_loc_thr = hw >> 2;
     const uint32_t dec_kw0 = kt_loc_thr * 4u;
     const uint32_t m_base_wave = wave * 4u;
-    const uint32_t a_m_lane4 = m_base_wave + (lane & 3u);
     const uint32_t c_col_base = lane * 2u;
+    const uint32_t m_base_u = hix2_readfirst_u32(m_base_wave);
+    const uint32_t count_u = hix2_readfirst_u32(count);
+    const uint32_t k_words_u = hix2_readfirst_u32(k_words);
+    const uint64_t xi_va = reinterpret_cast<uint64_t>(xi_base);
+    const uint64_t xi_base_u = static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(xi_va))) |
+                               (static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(xi_va >> 32))) << 32);
+    using fitq2_c_u4_ptr = const uint4 __attribute__((address_space(4)))*;
+    using fitq2_c_u1_ptr = const uint32_t __attribute__((address_space(4)))*;
+    uint32_t sr_u[4];
+    #pragma unroll
+    for (uint32_t mi = 0u; mi < 4u; ++mi) {
+        const uint32_t m_loc = m_base_u + mi;
+        sr_u[mi] = hix2_readfirst_u32((m_loc < count_u) ? src_row_lds[m_loc] : 0xFFFFFFFFu);
+    }
     const Fitq2LanePlan dec_plan = fitq2_is_v4_template<CodeId>()
         ? fitq2_make_lane_plan_v4(dec_r, dec_half, dyn)
         : fitq2_make_lane_plan<CodeId>(dec_r, dec_half);
@@ -4346,17 +4356,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_bm32_bn64_v4_impl(const Hix2FitqGe
             const uint32_t kt_base = kt_b + kh * 4u;
             if (kt_base >= kt_e) break;
             const uint32_t n_kt_kh = ((kt_e - kt_base) < 4u) ? (kt_e - kt_base) : 4u;
-            const uint32_t n_kw_kh = n_kt_kh * 4u;
             const uint32_t kw_off = kh * 16u;
-            if (tid < 128u) {
-                uint4 xv = make_uint4(0u, 0u, 0u, 0u);
-                if (x_tm < count && x_kw4 < n_kw_kh) {
-                    xv = *reinterpret_cast<G_CPTR(uint4)>(
-                        xi_base + static_cast<uint64_t>(src_row_lds[x_tm]) * k_words +
-                        static_cast<uint64_t>(kt_base) * 4u + x_kw4);
-                }
-                *reinterpret_cast<uint4*>(&s_a[x_tm][kw_off + x_kw4]) = xv;
-            }
             const uint32_t dtr = rt * 4u + hw_tile_loc;
             const uint32_t dcl = hw_tile_loc * 16u + dec_r;
             uint32_t q[4] = {0u, 0u, 0u, 0u};
@@ -4376,24 +4376,33 @@ __device__ __forceinline__ void fitq2_gemm_a8_bm32_bn64_v4_impl(const Hix2FitqGe
         }
         __syncthreads();
 
-        if (m_base_wave < count) {
-            if (n_kw_kb == 32u) {
+        if (m_base_u < count_u) {
+            const uint32_t kw_base_u = hix2_readfirst_u32(kt_b * 4u);
+            const uint32_t n_kw_u = hix2_readfirst_u32(n_kw_kb);
+            if (n_kw_u == 32u) {
                 #pragma unroll 1
                 for (uint32_t k4 = 0u; k4 < 8u; ++k4) {
-                    const uint4 av4 = *reinterpret_cast<const uint4*>(&s_a[a_m_lane4][k4 * 4u]);
-                    const uint32_t aw[4] = {av4.x, av4.y, av4.z, av4.w};
-                    uint2 bv = *reinterpret_cast<const uint2*>(&lds_w[k4 * 4u][c_col_base]);
+                    const uint32_t kw0 = k4 * 4u;
+                    uint4 av[4];
+                    #pragma unroll
+                    for (uint32_t mi = 0u; mi < 4u; ++mi) {
+                        if (sr_u[mi] != 0xFFFFFFFFu) {
+                            av[mi] = *reinterpret_cast<fitq2_c_u4_ptr>(
+                                xi_base_u + (static_cast<uint64_t>(sr_u[mi]) * k_words_u + kw_base_u + kw0) * 4ull);
+                        } else {
+                            av[mi] = make_uint4(0u, 0u, 0u, 0u);
+                        }
+                    }
+                    uint2 bv = *reinterpret_cast<const uint2*>(&lds_w[kw0][c_col_base]);
                     #pragma unroll
                     for (uint32_t k = 0u; k < 4u; ++k) {
                         const uint2 bc = bv;
                         if (k + 1u < 4u) {
-                            bv = *reinterpret_cast<const uint2*>(&lds_w[k4 * 4u + k + 1u][c_col_base]);
+                            bv = *reinterpret_cast<const uint2*>(&lds_w[kw0 + k + 1u][c_col_base]);
                         }
-                        const uint32_t a_w = aw[k];
                         #pragma unroll
                         for (int mi = 0; mi < 4; ++mi) {
-                            const uint32_t av_r = hix2_readfirst_u32(
-                                static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(a_w), mi)));
+                            const uint32_t av_r = (k == 0u) ? av[mi].x : ((k == 1u) ? av[mi].y : ((k == 2u) ? av[mi].z : av[mi].w));
                             acc[mi][0] = sdot4_i8(static_cast<int32_t>(bc.x), static_cast<int32_t>(av_r), acc[mi][0]);
                             acc[mi][1] = sdot4_i8(static_cast<int32_t>(bc.y), static_cast<int32_t>(av_r), acc[mi][1]);
                         }
@@ -4401,13 +4410,15 @@ __device__ __forceinline__ void fitq2_gemm_a8_bm32_bn64_v4_impl(const Hix2FitqGe
                 }
             } else {
                 #pragma unroll 1
-                for (uint32_t kw = 0u; kw < n_kw_kb; ++kw) {
-                    const uint32_t a_w = s_a[a_m_lane4][kw];
+                for (uint32_t kw = 0u; kw < n_kw_u; ++kw) {
                     const uint2 bc = *reinterpret_cast<const uint2*>(&lds_w[kw][c_col_base]);
                     #pragma unroll
                     for (int mi = 0; mi < 4; ++mi) {
-                        const uint32_t av_r = hix2_readfirst_u32(
-                            static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(a_w), mi)));
+                        uint32_t av_r = 0u;
+                        if (sr_u[mi] != 0xFFFFFFFFu) {
+                            av_r = *reinterpret_cast<fitq2_c_u1_ptr>(
+                                xi_base_u + (static_cast<uint64_t>(sr_u[mi]) * k_words_u + kw_base_u + kw) * 4ull);
+                        }
                         acc[mi][0] = sdot4_i8(static_cast<int32_t>(bc.x), static_cast<int32_t>(av_r), acc[mi][0]);
                         acc[mi][1] = sdot4_i8(static_cast<int32_t>(bc.y), static_cast<int32_t>(av_r), acc[mi][1]);
                     }

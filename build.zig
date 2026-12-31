@@ -3044,14 +3044,14 @@ fn buildAllHipModulesForArch(
     fitq2_audit_specs[fitq2_audit_specs.len - 2] = .{
         .name = "hix2_fitq2_v4_lo_gemm_a8_bm32_bn64",
         .max_vgprs = "64",
-        .max_sgprs = "80",
+        .max_sgprs = "92",
         .require_insns = &.{DOT4_I8},
         .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
     };
     fitq2_audit_specs[fitq2_audit_specs.len - 1] = .{
         .name = "hix2_fitq2_v4_hi_gemm_a8_bm32_bn64",
         .max_vgprs = "64",
-        .max_sgprs = "80",
+        .max_sgprs = "92",
         .require_insns = &.{DOT4_I8},
         .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
     };

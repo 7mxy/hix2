@@ -20,9 +20,19 @@ pub const TuneOptions = struct {
     out_path: []const u8,
     max_tokens: u32 = 64,
     resident_per_layer: usize = 0,
+    ep_world: u32 = 0,
     baseline_order: ?[]const []const u32 = null,
     baseline_label: []const u8 = "natural",
 };
+
+/// Computes global resident experts per layer from per-EP-rank slot capacity.
+/// On paired TP=4 (`moe_tp=2, ep_world=2`), ranks in the same pair share experts,
+/// so the multiplier is `moe_ep_world` (2), not `tp_world` (4).
+pub fn computeGlobalResidentSlots(res_local: u32, moe_ep_world: u32, n_routed_experts: usize) usize {
+    if (res_local == 0) return n_routed_experts;
+    const ep_w: usize = @max(@as(usize, 1), @as(usize, moe_ep_world));
+    return @min(n_routed_experts, @as(usize, res_local) * ep_w);
+}
 
 /// Built-in balanced 5-domain prompt set covering code, math/reasoning,
 /// structured JSON, chat, and longer-context technical prefill.
@@ -284,7 +294,8 @@ pub fn runTuneOnEngine(
     const hr = try expert_profile_mod.estimateBeforeAfterHitRates(allocator, ep, opts.baseline_order, res_per_layer);
     const weighted = try ep.weightedCountsAlloc(allocator, expert_profile_mod.DEFAULT_PHASE_WEIGHTS);
     defer allocator.free(weighted);
-    const balance_ratio = try maxMinRankLoadRatio(allocator, weighted, ep.num_layers, ep.n_routed_experts, ep.tp_world);
+    const lpt_ep_world: u32 = if (opts.ep_world > 0) opts.ep_world else ep.tp_world;
+    const balance_ratio = try maxMinRankLoadRatio(allocator, weighted, ep.num_layers, ep.n_routed_experts, lpt_ep_world);
 
     // Save atomically (merging into any matching existing sidecar) and clear sampler counter
     // so `eng.deinit()` does not double-merge the same tuning counts a second time.
@@ -334,7 +345,7 @@ pub fn runTuneOnEngine(
         try out.print("\n", .{});
     }
     if (balance_ratio) |br| {
-        try out.print("[hix2-tune-experts] 2d_lpt_rank_balance (TP={d}): max/min={d:.4}x\n", .{ ep.tp_world, br });
+        try out.print("[hix2-tune-experts] 2d_lpt_rank_balance (TP={d}, EP={d}): max/min={d:.4}x\n", .{ ep.tp_world, lpt_ep_world, br });
     }
     try out.print("[hix2-tune-experts] saved: {s}\n", .{opts.out_path});
 }
@@ -398,5 +409,19 @@ test "maxMinRankLoadRatio computes balanced 2D-LPT TP load ratio" {
     };
     const ratio = (try maxMinRankLoadRatio(t.allocator, &counts, 2, 8, 4)).?;
     try t.expect(ratio >= 1.0 and ratio < 1.25);
+    const ratio_ep2 = (try maxMinRankLoadRatio(t.allocator, &counts, 2, 8, 2)).?;
+    try t.expect(ratio_ep2 >= 1.0 and ratio_ep2 < 1.25);
     try t.expect((try maxMinRankLoadRatio(t.allocator, &counts, 2, 8, 1)) == null);
+}
+
+test "computeGlobalResidentSlots uses moe_ep_world for paired TP=4" {
+    const t = std.testing;
+    // Paired TP=4 (moe_tp=2, ep_world=2): 67 slots/EP-rank -> 134 global, not 268.
+    try t.expectEqual(@as(usize, 134), computeGlobalResidentSlots(67, 2, 384));
+    // Pure EP=4: 43 slots/EP-rank -> 172 global.
+    try t.expectEqual(@as(usize, 172), computeGlobalResidentSlots(43, 4, 384));
+    // Replicated / EP=0 fallback: treated as EP=1, clamped to n_routed_experts.
+    try t.expectEqual(@as(usize, 64), computeGlobalResidentSlots(64, 0, 384));
+    try t.expectEqual(@as(usize, 384), computeGlobalResidentSlots(0, 2, 384));
+    try t.expectEqual(@as(usize, 384), computeGlobalResidentSlots(250, 2, 384));
 }

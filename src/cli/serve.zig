@@ -3512,7 +3512,8 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     defer if (tune_baseline_prof) |*bp| bp.deinit();
     var tune_baseline_label: []const u8 = "natural";
     var tune_out_resolved: ?[]const u8 = null;
-    if (c.tune_experts_mode or (c.topo.backend != .metal and c.expert_profile == null and c.expert_profile_save == null and !c.no_expert_profile_save and ecfg.moe_offload_vram_mb > 0)) {
+    const has_explicit_legacy_order = util_mod.env.getSlice("HIX2_DS41_FITQ2_EXPERT_ORDER") != null;
+    if (c.tune_experts_mode or (c.topo.backend != .metal and c.expert_profile == null and c.expert_profile_save == null and !c.no_expert_profile_save and !has_explicit_legacy_order and ecfg.moe_offload_vram_mb > 0)) {
         const id_sc = try ds41_weights.checkpointIdentity(c.allocator, c.io, pfp, &c.active_model_cfg, try ds41_weights.QuantMode.fromModelConfig(&c.active_model_cfg));
         defer c.allocator.free(id_sc.checkpoint_fingerprint);
         if (c.tune_experts_mode and c.tune_out_path != null) {
@@ -3585,16 +3586,15 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         const tok_path = c.tokenizer_path orelse try std.fmt.allocPrint(c.allocator, "{s}/tokenizer.json", .{pfp});
         defer if (c.tokenizer_path == null) c.allocator.free(tok_path);
         const res_local = eng.w_ranks[0].fitq2_vram_slots_per_layer;
-        const res_global: usize = if (res_local > 0)
-            @min(@as(usize, eng.w.mc.n_routed_experts), @as(usize, res_local) * eng.w_ranks.len)
-        else
-            eng.w.mc.n_routed_experts;
+        const ep_world = eng.w.tp_plan.moe_ep_world;
+        const res_global = tune_experts_mod.computeGlobalResidentSlots(res_local, ep_world, eng.w.mc.n_routed_experts);
         try tune_experts_mod.runTuneOnEngine(c.allocator, c.io, eng, .{
             .tokenizer_path = tok_path,
             .corpus_path = c.tune_corpus_path,
             .out_path = tune_out_resolved.?,
             .max_tokens = c.tune_max_tokens,
             .resident_per_layer = res_global,
+            .ep_world = ep_world,
             .baseline_order = if (tune_baseline_prof) |*bp| bp.order() else null,
             .baseline_label = tune_baseline_label,
         }, out);

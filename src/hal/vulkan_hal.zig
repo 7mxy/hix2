@@ -3503,6 +3503,76 @@ pub const VulkanHal = struct {
             .pipelines = pipelines,
         };
     }
+
+    /// Dispatches a compiled `KirBundlePipeline` using BDA `PushConstant` arguments.
+    /// Zero-pads `push_const_bytes` up to `pipe.push_const_range_bytes` when needed,
+    /// emits a compute memory barrier before and after dispatch, and flushes/signals
+    /// when `done_sig` is non-null.
+    pub fn dispatchKirKernel(
+        self: *VulkanHal,
+        q: hal.QueueHandle,
+        pipe: *const KirBundlePipeline,
+        grid: [3]u32,
+        push_const_bytes: []const u8,
+        done_sig: ?*hal.Signal,
+    ) !void {
+        if (pipe.pipeline == VK_NULL_HANDLE or pipe.layout == VK_NULL_HANDLE) return error.KernelNotFound;
+        if (grid[0] == 0 or grid[1] == 0 or grid[2] == 0) return error.InvalidKirDispatchGrid;
+        if (push_const_bytes.len > pipe.push_const_range_bytes or pipe.push_const_range_bytes > 256) {
+            return error.InvalidKirPushConstLayout;
+        }
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        if (q.idx >= self.queues.items.len or !self.queues.items[q.idx].active) return error.InvalidGpu;
+        const qs = &self.queues.items[q.idx];
+        const ds = &self.devs[qs.dev_idx];
+        if (pipe.push_const_range_bytes > ds.caps.max_push_constants_size) return error.KirPushConstTooLarge;
+
+        try ensureRecording(ds, qs);
+        if (shouldEmitBarrier(true, qs.pending_ops, qs.needs_barrier)) {
+            const mb: VkMemoryBarrier = .{
+                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+            };
+            ds.api.cmd_pipeline_barrier(
+                qs.cmd_buf,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0,
+                1,
+                @ptrCast(&mb),
+                0,
+                null,
+                0,
+                null,
+            );
+            qs.needs_barrier = false;
+        }
+
+        var padded: [256]u8 = @splat(0);
+        if (push_const_bytes.len > 0) @memcpy(padded[0..push_const_bytes.len], push_const_bytes);
+
+        ds.api.cmd_bind_pipeline(qs.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+        if (pipe.push_const_range_bytes > 0) {
+            ds.api.cmd_push_constants(
+                qs.cmd_buf,
+                pipe.layout,
+                VK_SHADER_STAGE_COMPUTE_BIT,
+                0,
+                pipe.push_const_range_bytes,
+                @ptrCast(&padded[0]),
+            );
+        }
+        ds.api.cmd_dispatch(qs.cmd_buf, grid[0], grid[1], grid[2]);
+        qs.pending_ops += 1;
+        qs.needs_barrier = true;
+
+        if (done_sig != null) {
+            try flushQueueLocked(self.allocator, ds, qs, &.{}, &.{}, &.{}, done_sig);
+        }
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -3751,6 +3821,382 @@ pub fn runKirTier1BundleSmoke(
     defer bundle.deinit();
     if (!bundle.verifyHandles()) return error.InvalidKirSpirv;
     return bundle.pipelines.len;
+}
+
+// ---------------------------------------------------------------------------
+// BDA `PushConstant` packer, dispatch grid helper & Tier 1 parity runner
+// ---------------------------------------------------------------------------
+
+pub const KirDispatchError = error{
+    KirPushConstOverflow,
+    InvalidKirDispatchGrid,
+    KirParityMismatch,
+};
+
+/// Exact `emit_spirv.zig` BDA `PushConstant` byte packer (little-endian):
+///   - pointers: align 8, size 8 (`u64` `PhysicalStorageBuffer` address)
+///   - `.f16` scalars: align 2, size 2
+///   - `.f32` / `.u32` / `.i32` scalars: align 4, size 4
+pub const KirPushConstBuilder = struct {
+    buf: [256]u8 = @splat(0),
+    len: usize = 0,
+
+    pub fn init() KirPushConstBuilder {
+        return .{};
+    }
+
+    pub fn addPtr(self: *KirPushConstBuilder, va: u64) KirDispatchError!void {
+        const off = std.mem.alignForward(usize, self.len, 8);
+        if (off + 8 > self.buf.len) return error.KirPushConstOverflow;
+        std.mem.writeInt(u64, self.buf[off..][0..8], va, .little);
+        self.len = off + 8;
+    }
+
+    pub fn addF16Bits(self: *KirPushConstBuilder, bits: u16) KirDispatchError!void {
+        const off = std.mem.alignForward(usize, self.len, 2);
+        if (off + 2 > self.buf.len) return error.KirPushConstOverflow;
+        std.mem.writeInt(u16, self.buf[off..][0..2], bits, .little);
+        self.len = off + 2;
+    }
+
+    pub fn addU32(self: *KirPushConstBuilder, v: u32) KirDispatchError!void {
+        const off = std.mem.alignForward(usize, self.len, 4);
+        if (off + 4 > self.buf.len) return error.KirPushConstOverflow;
+        std.mem.writeInt(u32, self.buf[off..][0..4], v, .little);
+        self.len = off + 4;
+    }
+
+    pub fn addI32(self: *KirPushConstBuilder, v: i32) KirDispatchError!void {
+        return self.addU32(@bitCast(v));
+    }
+
+    pub fn addF32(self: *KirPushConstBuilder, v: f32) KirDispatchError!void {
+        return self.addU32(@bitCast(v));
+    }
+
+    /// Returns a 4-byte-aligned zero-padded slice ready for `vkCmdPushConstants`.
+    pub fn slicePadded4(self: *const KirPushConstBuilder) KirDispatchError![]const u8 {
+        const padded = std.mem.alignForward(usize, self.len, 4);
+        if (padded > self.buf.len) return error.KirPushConstOverflow;
+        return self.buf[0..padded];
+    }
+};
+
+pub fn computeKirGrid(elems: u32, block_threads: u32) (KirBundleError || KirDispatchError)![3]u32 {
+    if (block_threads == 0 or (block_threads % FORCED_SUBGROUP_SIZE) != 0) return error.UnsupportedKirWaveSize;
+    if (elems == 0) return error.InvalidKirDispatchGrid;
+    const gx = (elems - 1) / block_threads + 1;
+    return .{ gx, 1, 1 };
+}
+
+pub fn f16BitsToF32(bits: u16) f32 {
+    return @floatCast(@as(f16, @bitCast(bits)));
+}
+
+pub fn f32ToF16Bits(v: f32) u16 {
+    return @bitCast(@as(f16, @floatCast(v)));
+}
+
+pub fn cpuRefRmsNormF16(x: []const u16, w: []const u16, out: []u16, hidden: usize, eps: f32) void {
+    std.debug.assert(hidden > 0 and x.len == out.len and w.len == hidden and (x.len % hidden) == 0);
+    const rows = x.len / hidden;
+    for (0..rows) |r| {
+        const base = r * hidden;
+        var sq: f32 = 0.0;
+        for (0..hidden) |i| {
+            const v = f16BitsToF32(x[base + i]);
+            sq += v * v;
+        }
+        const inv_rms: f32 = 1.0 / @sqrt(sq / @as(f32, @floatFromInt(hidden)) + eps);
+        for (0..hidden) |i| {
+            const y = (f16BitsToF32(x[base + i]) * inv_rms) * f16BitsToF32(w[i]);
+            out[base + i] = f32ToF16Bits(y);
+        }
+    }
+}
+
+pub fn cpuRefSiluMulF16(gate: []const u16, up: []const u16, out: []u16) void {
+    std.debug.assert(gate.len == up.len and up.len == out.len);
+    for (gate, up, out) |gb, ub, *ob| {
+        const g = f16BitsToF32(gb);
+        const u = f16BitsToF32(ub);
+        const silu = g / (1.0 + @exp(-g));
+        ob.* = f32ToF16Bits(silu * u);
+    }
+}
+
+pub fn cpuRefFwht128SignF16(x: []const u16, y: []u16, col_off: u32, seed: u32) void {
+    const hash_mul: u32 = 2654435761;
+    const inv_sqrt128: f32 = 0.08838834764831845;
+    std.debug.assert(x.len == y.len and (x.len % 128) == 0);
+    const num_tiles = x.len / 128;
+    for (0..num_tiles) |t| {
+        const base = t * 128;
+        var tmp: [128]f32 = undefined;
+        for (0..128) |j| {
+            const g_col: u32 = col_off + @as(u32, @intCast(base + j));
+            const h = (seed ^ g_col) *% hash_mul;
+            const v = f16BitsToF32(x[base + j]);
+            tmp[j] = if ((h & 0x8000_0000) != 0) -v else v;
+        }
+        var stride: usize = 1;
+        while (stride < 128) : (stride <<= 1) {
+            var i: usize = 0;
+            while (i < 128) : (i += stride << 1) {
+                for (0..stride) |k| {
+                    const a = tmp[i + k];
+                    const b = tmp[i + k + stride];
+                    tmp[i + k] = a + b;
+                    tmp[i + k + stride] = a - b;
+                }
+            }
+        }
+        for (0..128) |j| {
+            y[base + j] = f32ToF16Bits(tmp[j] * inv_sqrt128);
+        }
+    }
+}
+
+pub fn cpuRefHi2V7Dot4GemvF16(
+    w_i8x4: []const u32,
+    x_i8x4: []const u32,
+    w_scale: []const u16,
+    x_scale: f32,
+    out: []u16,
+    n_out: usize,
+    k_words: usize,
+) void {
+    std.debug.assert(w_i8x4.len == n_out * k_words and x_i8x4.len == k_words);
+    std.debug.assert(w_scale.len == n_out and out.len == n_out);
+    for (0..n_out) |row| {
+        var acc: i32 = 0;
+        const base = row * k_words;
+        for (0..k_words) |k| {
+            const ww = w_i8x4[base + k];
+            const xw = x_i8x4[k];
+            inline for (0..4) |bi| {
+                const shift: u5 = @intCast(bi * 8);
+                const wb: i8 = @bitCast(@as(u8, @truncate(ww >> shift)));
+                const xb: i8 = @bitCast(@as(u8, @truncate(xw >> shift)));
+                acc += @as(i32, wb) * @as(i32, xb);
+            }
+        }
+        const sc = f16BitsToF32(w_scale[row]) * x_scale;
+        out[row] = f32ToF16Bits(@as(f32, @floatFromInt(acc)) * sc);
+    }
+}
+
+fn maxAbsErrF16(got: []const u16, ref: []const u16) f32 {
+    var mx: f32 = 0.0;
+    for (got, ref) |gb, rb| {
+        const d = @abs(f16BitsToF32(gb) - f16BitsToF32(rb));
+        if (d > mx) mx = d;
+    }
+    return mx;
+}
+
+pub const KirParitySummary = struct {
+    checked_kernels: u32 = 0,
+    rms_norm_max_err: f32 = 0.0,
+    silu_mul_max_err: f32 = 0.0,
+    fwht128_max_err: f32 = 0.0,
+    dot4_gemv_max_err: f32 = 0.0,
+};
+
+/// Opt-in live Vulkan 1.3 dispatch parity runner for 4 core Tier 1 `hix2-kir` kernels:
+/// `rms_norm_f16`, `silu_mul_f16`, `fwht128_sign_f16`, and `hi2_v7_dot4_gemv_f16`.
+/// Returns `error.VulkanUnavailable` cleanly on hosts without a Vulkan ICD.
+pub fn runKirTier1DispatchParity(
+    allocator: std.mem.Allocator,
+    manifest_json: []const u8,
+    spv_bytes: []const u8,
+    max_abs_tol: f32,
+) !KirParitySummary {
+    const vk = try VulkanHal.create(allocator);
+    defer vk.halHandle().deinit();
+    const h = vk.halHandle();
+
+    var bundle = try vk.loadKirTier1Bundle(0, manifest_json, spv_bytes);
+    defer bundle.deinit();
+
+    const q = try h.createQueue(0, .normal);
+    defer h.destroyQueue(q);
+
+    var summary: KirParitySummary = .{};
+
+    // 1. rms_norm_f16 (2 rows x 128)
+    {
+        const pipe = bundle.find("rms_norm_f16") orelse return error.KernelNotFound;
+        const hidden: u32 = 128;
+        const n_rows: u32 = 2;
+        const eps: f32 = 1.0e-5;
+        var hx: [256]u16 = undefined;
+        var hw: [128]u16 = undefined;
+        var href: [256]u16 = undefined;
+        var hgot: [256]u16 = undefined;
+        for (0..256) |i| hx[i] = f32ToF16Bits(@as(f32, @floatFromInt(@as(i32, @intCast(i % 29)) - 14)) * 0.125);
+        for (0..128) |i| hw[i] = f32ToF16Bits(0.75 + @as(f32, @floatFromInt(i % 7)) * 0.05);
+        cpuRefRmsNormF16(&hx, &hw, &href, hidden, eps);
+
+        const bx = try h.allocMem(0, @sizeOf(@TypeOf(hx)), .device_cached);
+        defer h.freeMem(bx);
+        const bw = try h.allocMem(0, @sizeOf(@TypeOf(hw)), .device_cached);
+        defer h.freeMem(bw);
+        const bo = try h.allocMem(0, @sizeOf(@TypeOf(hgot)), .device_cached);
+        defer h.freeMem(bo);
+        try h.copyH2D(bx, 0, std.mem.sliceAsBytes(&hx));
+        try h.copyH2D(bw, 0, std.mem.sliceAsBytes(&hw));
+
+        var pc = KirPushConstBuilder.init();
+        try pc.addPtr(bx.va);
+        try pc.addPtr(bw.va);
+        try pc.addPtr(bo.va);
+        try pc.addU32(hidden);
+        try pc.addF32(eps);
+        var sig = try h.allocSignal(0);
+        defer h.freeSignal(0, sig);
+        try vk.dispatchKirKernel(q, pipe, .{ n_rows, 1, 1 }, try pc.slicePadded4(), &sig);
+        try h.waitSignal(q, &sig, 5_000_000_000);
+        try h.copyD2H(std.mem.sliceAsBytes(&hgot), bo, 0);
+        summary.rms_norm_max_err = maxAbsErrF16(&hgot, &href);
+        if (summary.rms_norm_max_err > max_abs_tol) return error.KirParityMismatch;
+        summary.checked_kernels += 1;
+    }
+
+    // 2. silu_mul_f16 (256 elems)
+    {
+        const pipe = bundle.find("silu_mul_f16") orelse return error.KernelNotFound;
+        const n: u32 = 256;
+        var hg: [256]u16 = undefined;
+        var hu: [256]u16 = undefined;
+        var href: [256]u16 = undefined;
+        var hgot: [256]u16 = undefined;
+        for (0..256) |i| {
+            hg[i] = f32ToF16Bits(@as(f32, @floatFromInt(@as(i32, @intCast(i % 23)) - 11)) * 0.25);
+            hu[i] = f32ToF16Bits(@as(f32, @floatFromInt(@as(i32, @intCast(i % 17)) - 8)) * 0.15);
+        }
+        cpuRefSiluMulF16(&hg, &hu, &href);
+
+        const bg = try h.allocMem(0, @sizeOf(@TypeOf(hg)), .device_cached);
+        defer h.freeMem(bg);
+        const bu = try h.allocMem(0, @sizeOf(@TypeOf(hu)), .device_cached);
+        defer h.freeMem(bu);
+        const bo = try h.allocMem(0, @sizeOf(@TypeOf(hgot)), .device_cached);
+        defer h.freeMem(bo);
+        try h.copyH2D(bg, 0, std.mem.sliceAsBytes(&hg));
+        try h.copyH2D(bu, 0, std.mem.sliceAsBytes(&hu));
+
+        var pc = KirPushConstBuilder.init();
+        try pc.addPtr(bg.va);
+        try pc.addPtr(bu.va);
+        try pc.addPtr(bo.va);
+        try pc.addU32(n);
+        var sig = try h.allocSignal(0);
+        defer h.freeSignal(0, sig);
+        try vk.dispatchKirKernel(q, pipe, try computeKirGrid(n, pipe.block_threads), try pc.slicePadded4(), &sig);
+        try h.waitSignal(q, &sig, 5_000_000_000);
+        try h.copyD2H(std.mem.sliceAsBytes(&hgot), bo, 0);
+        summary.silu_mul_max_err = maxAbsErrF16(&hgot, &href);
+        if (summary.silu_mul_max_err > max_abs_tol) return error.KirParityMismatch;
+        summary.checked_kernels += 1;
+    }
+
+    // 3. fwht128_sign_f16 (2 tiles x 128)
+    {
+        const pipe = bundle.find("fwht128_sign_f16") orelse return error.KernelNotFound;
+        const num_tiles: u32 = 2;
+        const col_off: u32 = 16;
+        const seed: u32 = 0x1234_5678;
+        var hx: [256]u16 = undefined;
+        var href: [256]u16 = undefined;
+        var hgot: [256]u16 = undefined;
+        for (0..256) |i| hx[i] = f32ToF16Bits(@as(f32, @floatFromInt(@as(i32, @intCast(i % 19)) - 9)) * 0.25);
+        cpuRefFwht128SignF16(&hx, &href, col_off, seed);
+
+        const bx = try h.allocMem(0, @sizeOf(@TypeOf(hx)), .device_cached);
+        defer h.freeMem(bx);
+        const by = try h.allocMem(0, @sizeOf(@TypeOf(hgot)), .device_cached);
+        defer h.freeMem(by);
+        try h.copyH2D(bx, 0, std.mem.sliceAsBytes(&hx));
+
+        var pc = KirPushConstBuilder.init();
+        try pc.addPtr(bx.va);
+        try pc.addPtr(by.va);
+        try pc.addU32(num_tiles);
+        try pc.addU32(col_off);
+        try pc.addU32(seed);
+        var sig = try h.allocSignal(0);
+        defer h.freeSignal(0, sig);
+        try vk.dispatchKirKernel(q, pipe, .{ num_tiles, 1, 1 }, try pc.slicePadded4(), &sig);
+        try h.waitSignal(q, &sig, 5_000_000_000);
+        try h.copyD2H(std.mem.sliceAsBytes(&hgot), by, 0);
+        summary.fwht128_max_err = maxAbsErrF16(&hgot, &href);
+        if (summary.fwht128_max_err > max_abs_tol) return error.KirParityMismatch;
+        summary.checked_kernels += 1;
+    }
+
+    // 4. hi2_v7_dot4_gemv_f16 (4 rows x 32 u32 words = 128 INT8 elems)
+    {
+        const pipe = bundle.find("hi2_v7_dot4_gemv_f16") orelse return error.KernelNotFound;
+        const n_out: u32 = 4;
+        const k_words: u32 = 32;
+        var hw: [128]u32 = undefined;
+        var hx: [32]u32 = undefined;
+        var hws: [4]u16 = undefined;
+        const hxs = [1]f32{0.03125};
+        var href: [4]u16 = undefined;
+        var hgot: [4]u16 = undefined;
+        for (0..128) |i| {
+            const b0: u8 = @bitCast(@as(i8, @intCast(@as(i32, @intCast(i % 13)) - 6)));
+            const b1: u8 = @bitCast(@as(i8, @intCast(@as(i32, @intCast((i + 3) % 11)) - 5)));
+            const b2: u8 = @bitCast(@as(i8, @intCast(@as(i32, @intCast((i + 7) % 9)) - 4)));
+            const b3: u8 = @bitCast(@as(i8, @intCast(@as(i32, @intCast((i + 1) % 7)) - 3)));
+            hw[i] = @as(u32, b0) | (@as(u32, b1) << 8) | (@as(u32, b2) << 16) | (@as(u32, b3) << 24);
+        }
+        for (0..32) |i| {
+            const b0: u8 = @bitCast(@as(i8, @intCast(@as(i32, @intCast(i % 9)) - 4)));
+            const b1: u8 = @bitCast(@as(i8, @intCast(@as(i32, @intCast((i + 2) % 7)) - 3)));
+            const b2: u8 = @bitCast(@as(i8, @intCast(@as(i32, @intCast((i + 4) % 11)) - 5)));
+            const b3: u8 = @bitCast(@as(i8, @intCast(@as(i32, @intCast((i + 5) % 13)) - 6)));
+            hx[i] = @as(u32, b0) | (@as(u32, b1) << 8) | (@as(u32, b2) << 16) | (@as(u32, b3) << 24);
+        }
+        for (0..4) |i| hws[i] = f32ToF16Bits(0.25 + @as(f32, @floatFromInt(i)) * 0.125);
+        cpuRefHi2V7Dot4GemvF16(&hw, &hx, &hws, hxs[0], &href, n_out, k_words);
+
+        const bw = try h.allocMem(0, @sizeOf(@TypeOf(hw)), .device_cached);
+        defer h.freeMem(bw);
+        const bx = try h.allocMem(0, @sizeOf(@TypeOf(hx)), .device_cached);
+        defer h.freeMem(bx);
+        const bws = try h.allocMem(0, @sizeOf(@TypeOf(hws)), .device_cached);
+        defer h.freeMem(bws);
+        const bxs = try h.allocMem(0, @sizeOf(@TypeOf(hxs)), .device_cached);
+        defer h.freeMem(bxs);
+        const bo = try h.allocMem(0, @sizeOf(@TypeOf(hgot)), .device_cached);
+        defer h.freeMem(bo);
+        try h.copyH2D(bw, 0, std.mem.sliceAsBytes(&hw));
+        try h.copyH2D(bx, 0, std.mem.sliceAsBytes(&hx));
+        try h.copyH2D(bws, 0, std.mem.sliceAsBytes(&hws));
+        try h.copyH2D(bxs, 0, std.mem.sliceAsBytes(&hxs));
+
+        var pc = KirPushConstBuilder.init();
+        try pc.addPtr(bw.va);
+        try pc.addPtr(bx.va);
+        try pc.addPtr(bws.va);
+        try pc.addPtr(bxs.va);
+        try pc.addPtr(bo.va);
+        try pc.addU32(k_words);
+        try pc.addU32(n_out);
+        var sig = try h.allocSignal(0);
+        defer h.freeSignal(0, sig);
+        try vk.dispatchKirKernel(q, pipe, .{ n_out, 1, 1 }, try pc.slicePadded4(), &sig);
+        try h.waitSignal(q, &sig, 5_000_000_000);
+        try h.copyD2H(std.mem.sliceAsBytes(&hgot), bo, 0);
+        summary.dot4_gemv_max_err = maxAbsErrF16(&hgot, &href);
+        if (summary.dot4_gemv_max_err > max_abs_tol) return error.KirParityMismatch;
+        summary.checked_kernels += 1;
+    }
+
+    return summary;
 }
 
 // ---------------------------------------------------------------------------
@@ -4065,5 +4511,89 @@ test "KirTier1Bundle manifest parsing, BDA PushConstant validation, and device l
         // Real ICD path validated by caller on Vulkan hardware.
     } else |err| {
         try std.testing.expect(err == error.VulkanUnavailable or err == error.InvalidKirSpirv);
+    }
+}
+
+test "KirPushConstBuilder, computeKirGrid, CPU reference helpers, and parity fallback" {
+    // 1. Exact `emit_spirv.zig` BDA PushConstant packing:
+    //    ptr@0 (+8) -> f16@8 (+2) -> align8 ptr@16 (+8) -> f32@24 (+4) -> u32@28 (+4) -> i32@32 (+4) = 36B.
+    var pc = KirPushConstBuilder.init();
+    try pc.addPtr(0x0102_0304_0506_0708);
+    try pc.addF16Bits(0x3C00);
+    try pc.addPtr(0x1122_3344_5566_7788);
+    try pc.addF32(1.5);
+    try pc.addU32(42);
+    try pc.addI32(-7);
+    try std.testing.expectEqual(@as(usize, 36), pc.len);
+    const bytes = try pc.slicePadded4();
+    try std.testing.expectEqual(@as(usize, 36), bytes.len);
+    try std.testing.expectEqual(@as(u64, 0x0102_0304_0506_0708), std.mem.readInt(u64, bytes[0..8], .little));
+    try std.testing.expectEqual(@as(u16, 0x3C00), std.mem.readInt(u16, bytes[8..10], .little));
+    try std.testing.expectEqual(@as(u64, 0x1122_3344_5566_7788), std.mem.readInt(u64, bytes[16..24], .little));
+    try std.testing.expectEqual(@as(f32, 1.5), @as(f32, @bitCast(std.mem.readInt(u32, bytes[24..28], .little))));
+    try std.testing.expectEqual(@as(u32, 42), std.mem.readInt(u32, bytes[28..32], .little));
+    try std.testing.expectEqual(@as(i32, -7), std.mem.readInt(i32, bytes[32..36], .little));
+
+    // Overflow rejection (> 256B).
+    var full = KirPushConstBuilder.init();
+    for (0..32) |_| try full.addPtr(0);
+    try std.testing.expectError(error.KirPushConstOverflow, full.addU32(1));
+
+    // 2. Dispatch grid helper.
+    try std.testing.expectEqual([3]u32{ 1, 1, 1 }, try computeKirGrid(1, 256));
+    try std.testing.expectEqual([3]u32{ 1, 1, 1 }, try computeKirGrid(256, 256));
+    try std.testing.expectEqual([3]u32{ 2, 1, 1 }, try computeKirGrid(257, 256));
+    try std.testing.expectError(error.InvalidKirDispatchGrid, computeKirGrid(0, 256));
+    try std.testing.expectError(error.UnsupportedKirWaveSize, computeKirGrid(64, 48));
+
+    // 3. CPU reference sanity checks (rms_norm, silu_mul, fwht128 involution, dot4_gemv).
+    const hx = [_]u16{ f32ToF16Bits(2.0), f32ToF16Bits(2.0), f32ToF16Bits(2.0), f32ToF16Bits(2.0) };
+    const hw = [_]u16{ f32ToF16Bits(1.0), f32ToF16Bits(2.0), f32ToF16Bits(0.5), f32ToF16Bits(1.0) };
+    var hr: [4]u16 = undefined;
+    cpuRefRmsNormF16(&hx, &hw, &hr, 4, 0.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), f16BitsToF32(hr[0]), 1.0e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), f16BitsToF32(hr[1]), 1.0e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), f16BitsToF32(hr[2]), 1.0e-3);
+
+    var hs: [4]u16 = undefined;
+    cpuRefSiluMulF16(&[_]u16{ f32ToF16Bits(0.0), f32ToF16Bits(0.0), f32ToF16Bits(0.0), f32ToF16Bits(0.0) }, &hw, &hs);
+    for (hs) |v| try std.testing.expectApproxEqAbs(@as(f32, 0.0), f16BitsToF32(v), 1.0e-4);
+
+    // Unsigned (zero-seed? No: FWHT-128 is orthogonal -> L2 norm preserved!).
+    var fw_in: [128]u16 = undefined;
+    var fw_out: [128]u16 = undefined;
+    var norm_in: f32 = 0.0;
+    var norm_out: f32 = 0.0;
+    for (0..128) |i| {
+        const v = @as(f32, @floatFromInt(@as(i32, @intCast(i % 9)) - 4)) * 0.25;
+        fw_in[i] = f32ToF16Bits(v);
+        norm_in += v * v;
+    }
+    cpuRefFwht128SignF16(&fw_in, &fw_out, 0, 0xCAFE_BABE);
+    for (fw_out) |ob| {
+        const v = f16BitsToF32(ob);
+        norm_out += v * v;
+    }
+    try std.testing.expectApproxEqAbs(norm_in, norm_out, 0.15);
+
+    // Signed INT8x4 dot4 GEMV: [1, -2, 3, -4] . [2, 3, 4, 5] = 2 - 6 + 12 - 20 = -12.
+    const w_word: u32 = @as(u32, @as(u8, @bitCast(@as(i8, 1)))) |
+        (@as(u32, @as(u8, @bitCast(@as(i8, -2)))) << 8) |
+        (@as(u32, @as(u8, @bitCast(@as(i8, 3)))) << 16) |
+        (@as(u32, @as(u8, @bitCast(@as(i8, -4)))) << 24);
+    const x_word: u32 = 2 | (3 << 8) | (4 << 16) | (5 << 24);
+    var gout: [1]u16 = undefined;
+    cpuRefHi2V7Dot4GemvF16(&.{w_word}, &.{x_word}, &.{f32ToF16Bits(0.5)}, 0.5, &gout, 1, 1);
+    try std.testing.expectApproxEqAbs(@as(f32, -3.0), f16BitsToF32(gout[0]), 1.0e-3);
+
+    // 4. Parity runner degrades cleanly without a Vulkan ICD.
+    const valid_json =
+        \\{"format":"hix2-kir-vulkan-bundle/1","wave_size":32,"kernel_count":1,"kernels":[{"name":"silu_mul_f16","group":"shared_ops","block_threads":256,"lds_bytes":0,"num_params":4,"bda_pointer_params":3,"scalar_params":1,"push_const_bytes":28,"push_const_range_bytes":28}]}
+    ;
+    var spv16: [20]u8 = @splat(0);
+    std.mem.writeInt(u32, spv16[0..4], SPIRV_MAGIC, .little);
+    std.mem.writeInt(u32, spv16[4..8], 0x0001_0600, .little);
+    if (runKirTier1DispatchParity(std.testing.allocator, valid_json, &spv16, 1.0e-2)) |_| {} else |err| {
+        try std.testing.expect(err == error.VulkanUnavailable or err == error.InvalidKirSpirv or err == error.KernelNotFound);
     }
 }

@@ -3625,6 +3625,7 @@ fn buildMetalModule(
         "kernels/metal/common/hix2_metal_rkv_gqa.h",
         "kernels/metal/common/hix2_metal_tiles.h",
         "kernels/metal/common/hix2_metal_u24_k0.h",
+        "kernels/metal/inkling2/hix2_inkling2_metal.h",
         "kernels/metal/quant/hix2_metal_hi2_v6.h",
         "kernels/metal/qwen4/qwen4_hi2v7_moe_abi_metal.h",
     };
@@ -3666,6 +3667,10 @@ fn buildAllMetalModules(b: *std.Build, metal_step: *std.Build.Step, filter: *Hip
         .{ .src = "kernels/metal/lfm3/lfm3_vision.metal", .stem = "lfm3_vision" },
         .{ .src = "kernels/metal/lfm3/lfm3_audio.metal", .stem = "lfm3_audio" },
         .{ .src = "kernels/metal/glimmer/glimmer_ops.metal", .stem = "glimmer_ops" },
+        .{ .src = "kernels/metal/inkling2/inkling2_moe_ops.metal", .stem = "inkling2_moe_ops" },
+        .{ .src = "kernels/metal/inkling2/inkling2_prefill_glue.metal", .stem = "inkling2_prefill_glue" },
+        .{ .src = "kernels/metal/inkling2/inkling2_prefill_attn.metal", .stem = "inkling2_prefill_attn" },
+        .{ .src = "kernels/metal/inkling2/inkling2_batched_decode.metal", .stem = "inkling2_batched_decode" },
         .{ .src = "kernels/metal/qwen4/qwen4_ops.metal", .stem = "qwen4_ops" },
         .{ .src = "kernels/metal/qwen4/dflash2.metal", .stem = "dflash2" },
         .{ .src = "kernels/metal/quant/hi2_v6_metal.metal", .stem = "hi2_v6" },

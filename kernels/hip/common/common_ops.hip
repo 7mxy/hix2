@@ -615,19 +615,34 @@ __device__ __forceinline__ void hix2_gemv_m8_dot_step(
     uint32_t p,
     uint32_t n_v4,
     uint32_t rem_m,
-    float (&acc)[NM]) {
+    float (&acc)[NM],
+    const uint64_t* x_row_sva = nullptr) {
     if constexpr (NM == 1u) {
         const uint4 xa = x4[p];
         acc[0] = hix2_dot_u4_f16(xa, wv, acc[0]);
     } else if constexpr (NM > 6u) {
-        // Keep NM=7..8 inside <=80 VGPRs (without v_movrel) while preserving 2-accumulator parity.
+        // Uniform SGPR row bases hoisted outside the K-loop (1 shared v_off VGPR instead of 8x 64-bit
+        // VGPR pairs) + 2-row batched loads overlapping DRAM/L2 latency inside <=80 VGPRs on all arches.
+        const uint32_t v_off = p * 16u;
+        const uint64_t x_base_va = reinterpret_cast<uint64_t>(x4);
+        const uint64_t row_bytes = static_cast<uint64_t>(n_v4) * 16ull;
+        auto load_x_row = [&](uint32_t m) __attribute__((always_inline)) -> uint4 {
+            const uint64_t sva = (x_row_sva != nullptr)
+                ? x_row_sva[m]
+                : (static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(x_base_va + static_cast<uint64_t>(m) * row_bytes))) |
+                   (static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>((x_base_va + static_cast<uint64_t>(m) * row_bytes) >> 32))) << 32));
+            return *reinterpret_cast<G_CPTR(uint4)>(sva + v_off);
+        };
         #pragma unroll
-        for (uint32_t m = 0u; m < NM; ++m) {
-            if (ExactM || m < rem_m) {
-                const uint4 xcur = x4[static_cast<uint64_t>(m) * n_v4 + p];
-                acc[m] = hix2_dot_u4_f16(xcur, wv, acc[m]);
-                __builtin_amdgcn_sched_barrier(0);
-            }
+        for (uint32_t m = 0u; m < NM; m += 2u) {
+            const bool ok0 = ExactM || (m < rem_m);
+            const bool ok1 = (m + 1u < NM) && (ExactM || (m + 1u) < rem_m);
+            const uint4 xa = ok0 ? load_x_row(m) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 xb = ok1 ? load_x_row(m + 1u) : make_uint4(0u, 0u, 0u, 0u);
+            __builtin_amdgcn_sched_barrier(0);
+            if (ok0) acc[m] = hix2_dot_u4_f16(xa, wv, acc[m]);
+            if (ok1) acc[m + 1u] = hix2_dot_u4_f16(xb, wv, acc[m + 1u]);
+            __builtin_amdgcn_sched_barrier(0);
         }
     } else {
         uint4 xa = x4[p];
@@ -683,20 +698,32 @@ __device__ __forceinline__ void hix2_dense_gemv_f16_m8_v4(
         acc0[m] = 0.0f;
         acc1[m] = 0.0f;
     }
+    uint64_t x_row_sva[NM];
+    if constexpr (NM > 6u) {
+        const uint64_t x_base_va = reinterpret_cast<uint64_t>(x4);
+        const uint64_t row_bytes = static_cast<uint64_t>(n_v4) * 16ull;
+        #pragma unroll
+        for (uint32_t m = 0u; m < NM; ++m) {
+            const uint64_t rva = x_base_va + static_cast<uint64_t>(m) * row_bytes;
+            x_row_sva[m] = static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(rva))) |
+                           (static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(rva >> 32))) << 32);
+        }
+    }
+    const uint64_t* x_sva_ptr = (NM > 6u) ? x_row_sva : nullptr;
     uint32_t k = 0u;
     for (; k + 64u <= n_v4; k += 64u) {
         {
             const uint4 wv0 = hix2_load_uint4_nt_view(w4 + k + lane, w_view, eff_slc);
-            hix2_gemv_m8_dot_step<NM, ExactM>(wv0, x4, k + lane, n_v4, rem_m, acc0);
+            hix2_gemv_m8_dot_step<NM, ExactM>(wv0, x4, k + lane, n_v4, rem_m, acc0, x_sva_ptr);
         }
         {
             const uint4 wv1 = hix2_load_uint4_nt_view(w4 + k + lane + 32u, w_view, eff_slc);
-            hix2_gemv_m8_dot_step<NM, ExactM>(wv1, x4, k + lane + 32u, n_v4, rem_m, acc1);
+            hix2_gemv_m8_dot_step<NM, ExactM>(wv1, x4, k + lane + 32u, n_v4, rem_m, acc1, x_sva_ptr);
         }
     }
     for (; k + lane < n_v4; k += 32u) {
         const uint4 wv = hix2_load_uint4_nt_view(w4 + k + lane, w_view, eff_slc);
-        hix2_gemv_m8_dot_step<NM, ExactM>(wv, x4, k + lane, n_v4, rem_m, acc0);
+        hix2_gemv_m8_dot_step<NM, ExactM>(wv, x4, k + lane, n_v4, rem_m, acc0, x_sva_ptr);
     }
     #pragma unroll
     for (uint32_t m = 0u; m < NM; ++m) acc0[m] += acc1[m];

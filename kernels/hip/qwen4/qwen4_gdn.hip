@@ -136,12 +136,12 @@ void hix2_qwen4_gdn_step_f32(Hix2Qwen4GdnStepArgs args) {
             s_red[wave] = q_w;
             s_red[4 + wave] = k_w;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         const float inv_q = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) + args.eps) * args.q_scale;
         const float inv_k = rsqrtf((s_red[4] + s_red[5] + s_red[6] + s_red[7]) + args.eps);
         s_q[tid] = qf * inv_q;
         s_k[tid] = kf * inv_k;
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         const float av = hix2_h_bits2f(a_base[static_cast<uint64_t>(t) * args.num_v_heads + hv]);
         const float bv = hix2_h_bits2f(b_base[static_cast<uint64_t>(t) * args.num_v_heads + hv]);
@@ -172,7 +172,7 @@ void hix2_qwen4_gdn_step_f32(Hix2Qwen4GdnStepArgs args) {
                 s_y[j] = yj;
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         const float yv = s_y[tid];
         const float inv_rms_y = rsqrtf(block_sum_128(yv * yv, wave, lane, s_yred) / 128.0f + args.eps);
@@ -315,7 +315,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_tile_128_impl(
             *reinterpret_cast<f32x4*>(&smem.s_tile[r][c4]) =
                 *reinterpret_cast<G_CPTR(f32x4)>(state_tile + static_cast<uint64_t>(r) * 128u + c4);
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         if (j_loc < tile_rows) {
             const float* s_row_ptr = &smem.s_tile[j_loc][k_col_off];
@@ -325,7 +325,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_tile_128_impl(
             s3 = *reinterpret_cast<const f32x4*>(s_row_ptr + 96u);
         }
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     const uint32_t d0 = static_cast<uint32_t>(lane) * 4u;
 
@@ -409,7 +409,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_tile_128_impl(
             store_qk_v_token(4u + static_cast<uint32_t>(wave), q1_u2, k1_u2, v1_h);
             if (lane == 0) store_ab_packed(4u + static_cast<uint32_t>(wave), a1_h, b1_h);
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         if (j_loc < tile_rows) {
             G_PTR(float) y_ptr = y_raw_base + (static_cast<uint64_t>(t0) * num_v_heads + hv) * 128u + j;
@@ -474,7 +474,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_tile_128_impl(
                 y_ptr += y_stride;
             }
         }
-        if (t0 + 8u < m_tokens) __syncthreads();
+        if (t0 + 8u < m_tokens) hix2_kir::kir_lds_barrier();
     }
 
     if constexpr (!Banked) {
@@ -488,7 +488,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_tile_128_impl(
                     __builtin_nontemporal_store(s3, reinterpret_cast<G_PTR(f32x4)>(dst_row + 96u));
                 }
             } else {
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
                 if (j_loc < tile_rows) {
                     float* dst_row_ptr = &smem.s_tile[j_loc][k_col_off];
                     *reinterpret_cast<f32x4*>(dst_row_ptr + 0u) = s0;
@@ -496,7 +496,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_recurrence_tile_128_impl(
                     *reinterpret_cast<f32x4*>(dst_row_ptr + 64u) = s2;
                     *reinterpret_cast<f32x4*>(dst_row_ptr + 96u) = s3;
                 }
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
                 for (uint32_t p = static_cast<uint32_t>(tid); p < tile_rows * 32u; p += 128u) {
                     const uint32_t r = p >> 5;
                     const uint32_t c4 = (p & 31u) * 4u;
@@ -760,7 +760,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_norm_gate_fwht_tok_256(
     if (is_blk128) return;
     am = hix2_wave_max_f32(am);
     if (lane == 0u) s_am[wave] = am;
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     float tok_am = s_am[0];
     #pragma unroll
@@ -886,7 +886,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_rec_norm_gate_fwht_impl(
         if (hlane == 0) {
             smem.rec.s_red[half * 4u + hwave] = qk_w;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         if (half == 0u) {
             const float inv_q = rsqrtf((smem.rec.s_red[0] + smem.rec.s_red[1] + smem.rec.s_red[2] + smem.rec.s_red[3]) + eps) * q_scale;
             smem.rec.s_q[htid] = qkf * inv_q;
@@ -894,7 +894,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_rec_norm_gate_fwht_impl(
             const float inv_k = rsqrtf((smem.rec.s_red[4] + smem.rec.s_red[5] + smem.rec.s_red[6] + smem.rec.s_red[7]) + eps);
             smem.rec.s_k[htid] = qkf * inv_k;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         const float av = hix2_h_bits2f(a_base[static_cast<uint64_t>(t) * num_v_heads + hv]);
         const float bv = hix2_h_bits2f(b_base[static_cast<uint64_t>(t) * num_v_heads + hv]);
@@ -924,7 +924,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_rec_norm_gate_fwht_impl(
             gdn_store_f32x4<NtState>(d2, s2);
             gdn_store_f32x4<NtState>(d3, s3);
         }
-        if (t + 1u < m_b) __syncthreads();
+        if (t + 1u < m_b) hix2_kir::kir_lds_barrier();
     }
 
     if constexpr (!Banked) {
@@ -951,7 +951,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_rec_norm_gate_fwht_impl(
         }
         s_is_last = last ? 1u : 0u;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     if (s_is_last == 0u) return;
 
 #if defined(HIX2_RDNA1) || defined(HIX2_RDNA2) || defined(HIX2_RDNA3)
@@ -966,7 +966,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_rec_norm_gate_fwht_impl(
             num_v_heads, output_gate_type, col_off, seed, eps,
             y_raw_va, z_va, norm_w_va, inv_col_scale_va, fitq_sign_in_va,
             out_i8_va, out_sc_va, out_sum_va, smem.fwht.lds_tiles, smem.fwht.s_am);
-        if (ti + 1u < m_b) __syncthreads();
+        if (ti + 1u < m_b) hix2_kir::kir_lds_barrier();
     }
     if constexpr (Banked) {
         for (uint32_t ti = m_b; ti < padded_m; ++ti) {
@@ -1164,7 +1164,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
             s_beta[tid] = 0.0f;
         }
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     if (tid < 32u) {
         float g_val = (tid < BT) ? s_g[tid] : 0.0f;
@@ -1179,7 +1179,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
                 expf(fminf(g_val, 0.0f));
         }
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     const float g_last = s_g[c_len - 1u];
     if (tid < BT) {

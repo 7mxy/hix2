@@ -1946,7 +1946,9 @@ void hix2_p2p_ti8_rs_f16(Hix2P2pTi8PhaseArgs args) {
     const uint32_t gA = (static_cast<uint32_t>(blockIdx.x) * gpb < sg) ? (static_cast<uint32_t>(blockIdx.x) * gpb) : sg;
     const uint32_t gB = (gA + gpb < sg) ? (gA + gpb) : sg;
     G_CPTR(uint16_t) in_p = reinterpret_cast<G_CPTR(uint16_t)>(args.in_va);
-    for (uint32_t s = 0u; s < 3u; ++s) {
+    const uint32_t rot = static_cast<uint32_t>(blockIdx.x) % 3u;
+    for (uint32_t si = 0u; si < 3u; ++si) {
+        const uint32_t s = (si + rot >= 3u) ? (si + rot - 3u) : (si + rot);
         const uint32_t owner = args.rank ^ (s + 1u);
         G_PTR(uint8_t) dst = reinterpret_cast<G_PTR(uint8_t)>(args.buf_va[s]);
         G_PTR(v4u32) dc4 = reinterpret_cast<G_PTR(v4u32)>(dst);
@@ -1980,7 +1982,7 @@ void hix2_p2p_ti8_rs_f16(Hix2P2pTi8PhaseArgs args) {
                 const uint4 sv = s_sc4[t];
                 __builtin_nontemporal_store(v4u32{sv.x, sv.y, sv.z, sv.w}, dsc4 + (g0 >> 3) + t);
             }
-            if (g0 + 128u < gB || s + 1u < 3u) __syncthreads();
+            if (g0 + 128u < gB || si + 1u < 3u) __syncthreads();
         }
     }
     asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
@@ -1988,7 +1990,6 @@ void hix2_p2p_ti8_rs_f16(Hix2P2pTi8PhaseArgs args) {
 
 extern "C" __global__ __launch_bounds__(256)
 void hix2_p2p_ti8_ag_f16(Hix2P2pTi8PhaseArgs args) {
-    __shared__ __attribute__((aligned(16))) uint4 s_c4[256];
     __shared__ __attribute__((aligned(16))) uint4 s_sc4[16];
     uint16_t* s_sc = reinterpret_cast<uint16_t*>(s_sc4);
     const uint32_t t = static_cast<uint32_t>(threadIdx.x);
@@ -1998,6 +1999,7 @@ void hix2_p2p_ti8_ag_f16(Hix2P2pTi8PhaseArgs args) {
     const uint32_t gpb = (((sg + static_cast<uint32_t>(gridDim.x) - 1u) / static_cast<uint32_t>(gridDim.x)) + 7u) & ~7u;
     const uint32_t gA = (static_cast<uint32_t>(blockIdx.x) * gpb < sg) ? (static_cast<uint32_t>(blockIdx.x) * gpb) : sg;
     const uint32_t gB = (gA + gpb < sg) ? (gA + gpb) : sg;
+    const uint32_t rot = static_cast<uint32_t>(blockIdx.x) % 3u;
     G_CPTR(uint16_t) in_p = reinterpret_cast<G_CPTR(uint16_t)>(args.in_va);
     G_PTR(uint16_t) out_p = reinterpret_cast<G_PTR(uint16_t)>(args.out_va);
     G_CPTR(uint4) my_in = reinterpret_cast<G_CPTR(uint4)>(in_p + static_cast<uint64_t>(args.rank) * sg * 32ull);
@@ -2036,23 +2038,22 @@ void hix2_p2p_ti8_ag_f16(Hix2P2pTi8PhaseArgs args) {
             uint4 q2;
             uint16_t sc2;
             p2p_ti8_quant16(acc, q2, sc2);
-            s_c4[pair * 2u + sub] = q2;
             if (sub == 0u) s_sc[pair] = sc2;
+            #pragma unroll
+            for (uint32_t pi = 0u; pi < 3u; ++pi) {
+                const uint32_t p = (pi + rot >= 3u) ? (pi + rot - 3u) : (pi + rot);
+                G_PTR(v4u32) dc4 = reinterpret_cast<G_PTR(v4u32)>(args.aux_va[p]);
+                __builtin_nontemporal_store(v4u32{q2.x, q2.y, q2.z, q2.w}, dc4 + static_cast<uint64_t>(g) * 2u + sub);
+            }
             p2p_ti8_store16_f16(my_out + bu4, acc);
         }
         __syncthreads();
-        const uint32_t n_c4 = cnt * 2u;
         const uint32_t n_sc4 = (cnt + 7u) >> 3;
-        for (uint32_t p = 0u; p < 3u; ++p) {
-            G_PTR(uint8_t) dst = reinterpret_cast<G_PTR(uint8_t)>(args.aux_va[p]);
-            G_PTR(v4u32) dc4 = reinterpret_cast<G_PTR(v4u32)>(dst);
-            G_PTR(v4u32) dsc4 = reinterpret_cast<G_PTR(v4u32)>(dst + args.sc_off_b);
-            if (t < n_c4) {
-                const uint4 cv = s_c4[t];
-                __builtin_nontemporal_store(v4u32{cv.x, cv.y, cv.z, cv.w}, dc4 + static_cast<uint64_t>(g0) * 2u + t);
-            }
-            if (t < n_sc4) {
-                const uint4 sv = s_sc4[t];
+        if (t < n_sc4) {
+            const uint4 sv = s_sc4[t];
+            for (uint32_t pi = 0u; pi < 3u; ++pi) {
+                const uint32_t p = (pi + rot >= 3u) ? (pi + rot - 3u) : (pi + rot);
+                G_PTR(v4u32) dsc4 = reinterpret_cast<G_PTR(v4u32)>(reinterpret_cast<G_PTR(uint8_t)>(args.aux_va[p]) + args.sc_off_b);
                 __builtin_nontemporal_store(v4u32{sv.x, sv.y, sv.z, sv.w}, dsc4 + (g0 >> 3) + t);
             }
         }

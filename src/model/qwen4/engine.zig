@@ -2030,7 +2030,10 @@ pub const Qwen4Engine = struct {
                 .{ 0, 0 };
             const p2p_va: u64 = if (self.tp_group) |*tg| tg.state_vas[r] else 0;
 
-            const mega_k = if (is_hi2v7)
+            const tgt0 = self.device.gfxTarget(@intCast(rk.dev_idx));
+            const is_rdna1_fitq2_tp = is_fitq2 and is_tp and (tgt0 >= 100100 and tgt0 < 100200);
+            const skip_decode_mega = is_hi2v7 or is_rdna1_fitq2_tp;
+            const mega_k = if (skip_decode_mega)
                 std.mem.zeroes(hal.KernelDesc)
             else if (is_fitq2) blk_f2: {
                 const k = if (is_tp) rk.k.decode_megakernel_fitq2_tp else rk.k.decode_megakernel_fitq2;
@@ -2104,7 +2107,7 @@ pub const Qwen4Engine = struct {
                 .logits_va = rk.scratch.logits.va,
             };
 
-            if (!is_hi2v7) {
+            if (!skip_decode_mega) {
                 const mw = try megakernel.Qwen4MegaWorker.init(
                 self.allocator,
                 self.device,
@@ -2162,8 +2165,13 @@ pub const Qwen4Engine = struct {
             }
 
             const primary_m8 = (self.dflash2 != null);
-            const dual_m8 = (!primary_m8) and (is_v6 or is_fitq2 or is_hi2v7) and (self.cfg.max_chunk >= abi.HIX2_QWEN4_VERIFY_MAX_M) and
+            const dual_m8 = (!primary_m8) and (is_v6 or is_fitq2 or is_hi2v7) and !is_rdna1_fitq2_tp and (self.cfg.max_chunk >= abi.HIX2_QWEN4_VERIFY_MAX_M) and
                 if (self.mtp) |*mt| (mt.max_draft_cap > 5) else false;
+            if (is_rdna1_fitq2_tp and !primary_m8) {
+                if (self.mtp) |*mt| {
+                    if (mt.max_draft_cap > 5) mt.max_draft_cap = 5;
+                }
+            }
             const req_verify_m: usize = if (primary_m8) abi.HIX2_QWEN4_VERIFY_MAX_M else 6;
             const has_verify_spec = (self.mtp != null) or (self.dflash2 != null);
             const split_env_disabled = (std.c.getenv("HIX2_QWEN4_VERIFY_NO_SPLIT_MOE") != null) or

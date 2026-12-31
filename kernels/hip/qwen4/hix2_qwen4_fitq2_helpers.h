@@ -252,7 +252,7 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_accum_m(
                 hix2_kir::fitq2_decode_tile_row_v4<CodeId, false, false, true, true>(
                     qdata_u32, tile_r, n_rt_16, kt_cur, r, half_base, plan, dyn, 0u, q, pf_cur);
             } else if constexpr (hix2_kir::fitq2_is_v4_template<CodeId>()) {
-                hix2_kir::fitq2_decode_tile_row_v4<CodeId, false, false, (MaxM <= 6u)>(
+                hix2_kir::fitq2_decode_tile_row_v4<CodeId, false, false, (MaxM <= 6u) || !IdentityRows>(
                     qdata_u32, tile_r, n_rt_16, kt_cur, r, half_base, plan, dyn, 0u, q);
             } else {
                 hix2_kir::fitq2_decode_tile_row<CodeId, false, false>(

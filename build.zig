@@ -3330,10 +3330,15 @@ fn buildAllHipModulesForArch(
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dsv41_rkv_mla.hip", "dsv41_rkv_mla", isa_audit_step, &.{
         .{ .name = "hix2_ds41_kv_quant_rkv", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_sparse_mla_rkv_8b", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_sparse_mla_rkv_8b_gen", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_sparse_mla_rkv_6b", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_sparse_mla_rkv_5b", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_sparse_mla_rkv_4b", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_sparse_mla_rkv_hi4", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{if (std.mem.startsWith(u8, gpu_arch, "gfx103")) DOT8_I4 else DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_kv_quant_fp8_e4m3", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_kv_quant_fp8_e5m2", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_sparse_mla_rkv_fp8_e4m3", .max_vgprs = "64", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_sparse_mla_rkv_fp8_e5m2", .max_vgprs = "64", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dsv41_spotlight_mla.hip", "dsv41_spotlight_mla", isa_audit_step, &.{

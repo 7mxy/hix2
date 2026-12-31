@@ -187,7 +187,7 @@ Commits to `main` auto-build and push `ghcr.io/blivioniag/hix2:latest` (`:main`,
 | `--max-seq-len <n>` | — | auto-fit per family | `>= 128` (up to model max) | Maximum context length |
 | `--max-active-seqs <n>` | — | `8` | `1..64` (per-engine caps apply) | Maximum concurrent scheduler slots |
 | `--prefill-chunk <n>` | — | auto | `32..4096` | Override prefill chunk size on `serve` (`deepseek41` and `hy41` only) |
-| `--kv-cache <mode>` | — | `auto` | `auto` \| `fp16` \| `int8` | KV cache precision (`auto` selects per-family default from table above) |
+| `--kv-cache <mode>` | — | `auto` | `auto` \| `fp16` \| `int8` \| `fp8-e4m3` \| `fp8-e5m2` \| `hi2-8b` \| `hi2-6b` \| `hi2-5b` \| `hi2-4b` \| `hi4-kv` | KV cache precision (`auto` selects per-family default, lossless `fp16` on DSv4.1; `fp8-*` DSv4.1 MLA only; `hi2-*/hi4-kv` all 6 families; see ladder table below) |
 | `--kv-resident <tokens>` | — | `0` | integer >= 0 | VRAM KV ring tokens/layer for Qwen4 `qsa_kvstream` / Mistral-5 `dsa_kvstream` (`0` = all-VRAM) |
 | `--kv-host-tokens <tokens>` | — | `0` (`auto`) | integer >= 0 | Host pinned KV mirror capacity for Qwen4 / Mistral-5 KV streaming |
 | `--kv-o1 <mode>` | — | `off` | `off` \| `shadow` \| `on` | `KirKvO1` `O(1)` global KV tiering (`Muse-Glimmer` / `Mistral-5`) |
@@ -227,6 +227,24 @@ Commits to `main` auto-build and push `ghcr.io/blivioniag/hix2:latest` (`:main`,
 | `--spotlight-head <path\|dir>` | — | auto-detect sibling `spotlight_head.safetensors` | file or dir path | Load trained Spotlight sidecar head (`LFM3`, `Qwen4`, `DeepSeek-V4.1`; not loaded under `PP>1`) for calibrated `[0.0, 1.0]` `/v1/spotlight` scoring |
 | `-h`, `--help` | — | — | flag | Print command usage and exit |
 
+#### `--kv-cache` Tiers: Tradeoffs & Benefits (`DeepSeek-V4.1` MLA `512/64`, `0` new `HIX2_*` env vars)
+
+Standalone `gfx1030` (`AMD Radeon Pro V620`, `sk=32`, 300 iters) + live `4× 175 W` V620 `TP=4` (`262K`, `ev_delta=0`, `zero_rocm_maps=true`, `joint_mla=true`):
+
+| `--kv-cache` | Row bytes (`k_pe`) | vs `fp16` | `attn_us` | `SQNR_dB` / `max_abs` | Live `64K` / `256K` PF | Needles | Backend support | Best-use niche |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| `fp16` *(default on DSv4.1)* | 1024 B (FP16) | 0.0% | **39.16** | ∞ / 0.0000 | — | — | All models | Lossless baseline & fastest raw attention |
+| `fp8-e5m2` | **512 B** (quant) | **−50.0%** | **42.52** | 40.75 / 0.0410 | **1,408.6** / **1,338.5** | **4/4** | DSv4.1 MLA (`512/64`, non-Metal) | Fastest compressed KV (0 scales, `+10.1%` `64K` PF vs `hi2-8b`) |
+| `fp8-e4m3` (`FWHT-32`) | **528 B** (quant) | **−48.4%** | **46.84** | **47.72** / **0.0088** | **1,359.7** / **1,315.3** | **4/4** | DSv4.1 MLA (`512/64`, non-Metal) | Outlier-safe balanced tier (1 `fp16` row scale; `4.89×` lower `max_abs` vs `int8`) |
+| `int8` (`int8_per32`) | 576 B (int8; on DSv4.1 Metal primary rows stay FP16 w/ separate INT8 cache) | −43.8% | 50.48 | 42.25 / 0.0430 | — | — | All models | Legacy unrotated baseline |
+| `hi2-8b` (`lb12`) | 608 B (FP16) | −40.6% | **52.56** | **63.37** / **0.0020** | 1,279.5 / 1,240.9 | **4/4** | All 6 families (non-Metal) | Near-lossless compressed KV (`−15.1%` faster via LDS-cached scales; `21.5×` lower `max_abs` vs `int8`) |
+| `hi2-6b` | 496 B (FP16) | −51.6% | ~75–90 | ~52.7 / — | — | — | All 6 families (non-Metal) | High quality + `+32 exp/L` vs `int8` |
+| `hi2-5b` | 448 B (FP16) | −56.3% | ~75–90 | ~46.5 / — | — | — | All 6 families (non-Metal) | DSv4.1 `u5` (`+44.8 exp/L`); GQA asym `K6/V4` |
+| `hi2-4b` | 384 B (FP16) | −62.5% | ~65–80 | ~37.6 / — | — | — | All 6 families (non-Metal) | Maximum VRAM savings (`+57.6 exp/L` vs `int8`) |
+| `hi4-kv` | 384 B (FP16) | −62.5% | ~55–68 | ~37.5 / — | — | — | All 6 families (non-Metal) | Fastest 4-bit KV (`2× v_dot8_i32_i4` on RDNA2 `has_dot8_i4`; `sdot4` fallback) |
+
+**`k_pe` decision (`fp8-e4m3` / `fp8-e5m2`):** Quantized `k_pe` (`528 B` / `512 B`) passed all `4/4` live `64K`/`128K`/`200K`/`256K` needles on both modes, saving `64 B/row` (`−11%`) and `~3.1 µs` (`~6.5%`) over exact-FP16 `k_pe` (`592 B` / `576 B`) with only `0.34–0.78 dB` delta on strong-RoPE synthetic MLA. `hi2-8b` and `hi2-6b/5b/4b`/`hi4-kv` keep `k_pe` in exact FP16. See [`docs/specs/hi2-kv-multimode.md`](./specs/hi2-kv-multimode.md) for full details.
+
 ### `hix2 init-config <omp|freehand|pi|opencode>`
 
 Generates local client configs for coding and agentic harnesses (`omp`, `freehand`, `pi`, `opencode`). See [HARNESSES.md](HARNESSES.md) for the full integration walkthrough, client examples, and 6-family tool/reasoning matrix.
@@ -248,7 +266,7 @@ Runs a balanced built-in 5-domain prompt set (code, math/reasoning, structured J
 hix2 tune-experts --model /path/to/DeepSeek-V4.1 --gpus 0,1,2,3 [--corpus prompts.jsonl] [--out profile.json] [--max-tokens 64]
 ```
 
-Flags: `--model <dir>` (required), `--gpus <csv>`, `--corpus <txt|jsonl>`, `--out <path.json>`, `--max-tokens <N>` (default `64`), `--kv-cache <fp16|int8>`, `--host-embed` / `--no-host-embed`, `--host-vision` / `--no-host-vision`, `--ram-budget-mb <N>`, `--moe-offload-pct <0..100>`, `--gpu-memory-utilization <f>`, `--tokenizer <path>`.
+Flags: `--model <dir>` (required), `--gpus <csv>`, `--corpus <txt|jsonl>`, `--out <path.json>`, `--max-tokens <N>` (default `64`), `--kv-cache <fp16|int8|fp8-e4m3|fp8-e5m2|hi2-8b|hi2-6b|hi2-5b|hi2-4b|hi4-kv>`, `--host-embed` / `--no-host-embed`, `--host-vision` / `--no-host-vision`, `--ram-budget-mb <N>`, `--moe-offload-pct <0..100>`, `--gpu-memory-utilization <f>`, `--tokenizer <path>`.
 
 ### `hix2 quality`
 

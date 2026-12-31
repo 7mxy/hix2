@@ -15,12 +15,21 @@ pub const KvCacheMode = enum(u32) {
     hi2_5b = abi.HIX2_KV_MODE_HI2_5B,
     hi2_4b = abi.HIX2_KV_MODE_HI2_4B,
     hi4_kv = abi.HIX2_KV_MODE_HI4_KV,
+    fp8_e4m3 = abi.HIX2_KV_MODE_FP8_E4M3,
+    fp8_e5m2 = abi.HIX2_KV_MODE_FP8_E5M2,
 };
 
 pub fn isHi2Kv(mode: KvCacheMode) bool {
     return switch (mode) {
         .hi2_8b, .hi2_6b, .hi2_5b, .hi2_4b, .hi4_kv => true,
-        .fp16, .int8_per32 => false,
+        .fp16, .int8_per32, .fp8_e4m3, .fp8_e5m2 => false,
+    };
+}
+
+pub fn isFp8Kv(mode: KvCacheMode) bool {
+    return switch (mode) {
+        .fp8_e4m3, .fp8_e5m2 => true,
+        else => false,
     };
 }
 
@@ -36,6 +45,8 @@ pub fn headRecordBytesK(mode: KvCacheMode, head_dim: usize) usize {
         .hi2_8b => head_dim + 2 * g,
         .hi2_6b, .hi2_5b => (head_dim / 2) + (head_dim / 4) + 2 * g, // K uses 6-bit for hi2_5b asym GQA
         .hi2_4b, .hi4_kv => (head_dim / 2) + 2 * g,
+        .fp8_e4m3 => head_dim + 16,
+        .fp8_e5m2 => head_dim,
     };
 }
 
@@ -47,6 +58,8 @@ pub fn headRecordBytesV(mode: KvCacheMode, head_dim: usize) usize {
         .hi2_8b => head_dim + 2 * g,
         .hi2_6b => (head_dim / 2) + (head_dim / 4) + 2 * g,
         .hi2_5b, .hi2_4b, .hi4_kv => (head_dim / 2) + 2 * g, // V uses 4-bit for hi2_5b asym GQA
+        .fp8_e4m3 => head_dim + 16,
+        .fp8_e5m2 => head_dim,
     };
 }
 
@@ -59,9 +72,12 @@ pub fn mlaLatentRecordBytes(mode: KvCacheMode, c_kv_dim: usize) usize {
     };
 }
 
-/// 16B-aligned row stride for DeepSeek-V4.1 MLA compressed rows under HI2-KV:
-/// `[HI2-KV rotated c_kv (head_dim - rope_dim)] [pad to 16B] [exact FP16 k_pe (rope_dim * 2)]`.
+/// 16B-aligned row stride for DeepSeek-V4.1 MLA compressed rows under HI2-KV / FP8:
+/// - HI2-KV: `[rotated c_kv (head_dim - rope_dim)] [pad to 16B] [exact FP16 k_pe (rope_dim * 2)]`.
+/// - FP8:    `[fp8_e4m3 (512 B) + 16 B hdr w/ fp16 row scale = 528 B]` or `[fp8_e5m2 (512 B)]`.
 pub fn mlaRkvRowBytes(mode: KvCacheMode, head_dim: u32, rope_dim: u32) u32 {
+    if (mode == .fp8_e4m3) return head_dim + 16;
+    if (mode == .fp8_e5m2) return head_dim;
     if (!isHi2Kv(mode)) {
         return if (mode == .int8_per32) head_dim + 4 * (head_dim / 32) else head_dim * 2;
     }
@@ -1670,7 +1686,11 @@ test "HI2-KV record sizing, asymmetric K6/V4 bytesPerBlock, and S4+W32 side-slot
     try t.expectEqual(@as(u32, 496), mlaRkvRowBytes(.hi2_6b, 512, 64));
     try t.expectEqual(@as(u32, 448), mlaRkvRowBytes(.hi2_5b, 512, 64));
     try t.expectEqual(@as(u32, 384), mlaRkvRowBytes(.hi2_4b, 512, 64));
-    for ([_]KvCacheMode{ .hi2_8b, .hi2_6b, .hi2_5b, .hi2_4b }) |m| {
+    try t.expectEqual(@as(u32, 528), mlaRkvRowBytes(.fp8_e4m3, 512, 64));
+    try t.expectEqual(@as(u32, 512), mlaRkvRowBytes(.fp8_e5m2, 512, 64));
+    try t.expect(isFp8Kv(.fp8_e4m3) and isFp8Kv(.fp8_e5m2));
+    try t.expect(!isHi2Kv(.fp8_e4m3) and !isHi2Kv(.fp8_e5m2));
+    for ([_]KvCacheMode{ .hi2_8b, .hi2_6b, .hi2_5b, .hi2_4b, .fp8_e4m3, .fp8_e5m2 }) |m| {
         try t.expectEqual(@as(u32, 0), mlaRkvRowBytes(m, 512, 64) & 15);
     }
 }

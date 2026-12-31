@@ -370,6 +370,8 @@ fn parseKvCacheMode(s: []const u8) !?kv_conv_pager.KvCacheMode {
     if (std.mem.eql(u8, s, "hi2-5b")) return .hi2_5b;
     if (std.mem.eql(u8, s, "hi2-4b")) return .hi2_4b;
     if (std.mem.eql(u8, s, "hi4-kv")) return .hi4_kv;
+    if (std.mem.eql(u8, s, "fp8-e4m3")) return .fp8_e4m3;
+    if (std.mem.eql(u8, s, "fp8-e5m2")) return .fp8_e5m2;
     return error.InvalidArgs;
 }
 
@@ -845,7 +847,7 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
     } else if (std.mem.eql(u8, sp.flag, "--kv-cache")) {
         const kv = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         const parsed = parseKvCacheMode(kv) catch {
-            try out.print("Error: unknown --kv-cache '{s}' (expected auto, fp16, int8, hi2-8b, hi2-6b, hi2-5b, hi2-4b, or hi4-kv)\n", .{kv});
+            try out.print("Error: unknown --kv-cache '{s}' (expected auto, fp16, int8, fp8-e4m3, fp8-e5m2, hi2-8b, hi2-6b, hi2-5b, hi2-4b, or hi4-kv)\n", .{kv});
             return error.InvalidArgs;
         };
         c.kv_cache_mode_opt = parsed;
@@ -1687,7 +1689,11 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --prefill-chunk <32..4096>        Override prefill chunk size for DeepSeek V4.1, Hy4.1, and Qwen4 MoE
             \\  --prefill-span <0..16>            Layer-batched prefill span sub-chunks for offloaded DeepSeek V4.1 FITQ2 (0=auto, 1=off)
             \\  --approx-prefill                  [LOSSY, opt-in] Skip upper layers on early DeepSeek V4.1 prompt prefix (disables prefix cache checkpoints)
-            \\  --kv-cache <auto|fp16|int8|hi2-8b|hi2-6b|hi2-5b|hi2-4b|hi4-kv>  KV cache precision (default: auto; hi2-*/hi4-kv on DSv4.1 MLA)
+            \\  --kv-cache <auto|fp16|int8|fp8-e4m3|fp8-e5m2|hi2-8b|hi2-6b|hi2-5b|hi2-4b|hi4-kv>
+            \\                                    KV cache precision (default: auto; lossless fp16 on DSv4.1, int8 on Inkling2). DSv4.1 MLA 512/64 bytes:
+            \\                                    fp16=1024B (lossless), fp8-e5m2=512B (fastest, 0 sc), fp8-e4m3=528B (FWHT-32, 1 sc,
+            \\                                    outlier-safe), int8=576B (legacy), hi2-8b=608B (near-lossless), hi2-6b/5b/4b=496/448/384B,
+            \\                                    hi4-kv=384B (RDNA2 2x dot8). fp8-* DSv4.1 MLA only; hi2-*/hi4-kv across all 6 families.
             \\  --moe-act <a8|a16>                MoE prefill activation precision for Inkling2 (default: a8)
             \\  --gpu-memory-utilization <f>      Fraction of GPU VRAM for auto-sizing (default: 0.94)
             \\  --ram-budget-mb <n>               Host RAM offload MiB (Inkling2/Qwen4; required >0 with --spill-dir for KV disk spill, default: 0)
@@ -1832,7 +1838,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --out <path.json>                 Output profile path (default: auto-resolved sidecar)
             \\  --max-tokens <N>                  Max generated tokens per prompt (default: 64)
             \\  --gpus <csv>                      GPU indices for TP/EP (e.g. 0,1,2,3)
-            \\  --kv-cache <fp16|int8>            KV cache dtype
+            \\  --kv-cache <fp16|int8|fp8-e4m3|fp8-e5m2|hi2-8b|hi2-6b|hi2-5b|hi2-4b|hi4-kv>  KV cache dtype (fp8-* DSv4.1 MLA only)
             \\  --host-embed / --no-host-embed    Keep embeddings in host RAM vs VRAM
             \\  --host-vision / --no-host-vision  Keep vision encoder in host RAM vs VRAM
             \\  --ram-budget-mb <N>               Host RAM budget for offloaded experts
@@ -2059,6 +2065,17 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         var it_hi2 = SliceArgIter{ .items = &argv_hi2 };
         try applyArgs(&c_hi2, &it_hi2, &hi2_dw);
         try std.testing.expectEqual(mode, c_hi2.kv_cache_mode_opt.?);
+    }
+    for ([_][]const u8{ "fp8-e4m3", "fp8-e5m2" }) |kv| {
+        const mode = (try parseKvCacheMode(kv)).?;
+        try std.testing.expect(kv_conv_pager.isFp8Kv(mode));
+        var c_fp8 = CliConfig{};
+        var fp8_buf: [256]u8 = undefined;
+        var fp8_dw: std.Io.Writer = .fixed(&fp8_buf);
+        const argv_fp8 = [_][]const u8{ "serve", "BlivionIaG/DSv4.1", "--kv-cache", kv };
+        var it_fp8 = SliceArgIter{ .items = &argv_fp8 };
+        try applyArgs(&c_fp8, &it_fp8, &fp8_dw);
+        try std.testing.expectEqual(mode, c_fp8.kv_cache_mode_opt.?);
     }
 
     // pack <dir> [out]
@@ -2825,7 +2842,7 @@ test "applyArgs parses --steer-* GLP options and rejects invalid values" {
     }
     // Help text includes mandatory Matt Suiche / weightle.ss attribution
     {
-        var hbuf: [8192]u8 = undefined;
+        var hbuf: [16384]u8 = undefined;
         var hw = std.Io.Writer.fixed(&hbuf);
         try printUsage(.serve, &hw);
         const help_s = hbuf[0..hw.end];

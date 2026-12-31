@@ -12,6 +12,7 @@ pub const TAP_NONE: u32 = kv_pager.TAP_NONE;
 
 pub const KvCacheMode = kv_pager.KvCacheMode;
 pub const isHi2Kv = kv_pager.isHi2Kv;
+pub const isFp8Kv = kv_pager.isFp8Kv;
 pub const RKV_SINK_ROWS_FULL: u32 = 4;
 pub const RKV_WIN_CAP: u32 = 32;
 

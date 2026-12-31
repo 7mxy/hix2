@@ -5300,7 +5300,7 @@ pub fn qsaRkvPrefillKernelPair(k: *const types.Qwen4Kernels, mode: KvPagerMod.Kv
         .hi2_5b => .{ .attn = k.qsa_attn_prefill_rkv_5b orelse return null, .split = k.qsa_attn_prefill_split_rkv_5b orelse return null },
         .hi2_4b => .{ .attn = k.qsa_attn_prefill_rkv_4b orelse return null, .split = k.qsa_attn_prefill_split_rkv_4b orelse return null },
         .hi4_kv => .{ .attn = k.qsa_attn_prefill_rkv_hi4 orelse return null, .split = k.qsa_attn_prefill_split_rkv_hi4 orelse return null },
-        .fp16, .int8_per32 => null,
+        .fp16, .int8_per32, .fp8_e4m3, .fp8_e5m2 => null,
     };
 }
 
@@ -5311,7 +5311,7 @@ pub fn qsaRkvKernelPair(k: *const types.Qwen4Kernels, mode: KvPagerMod.KvCacheMo
         .hi2_5b => .{ .attn = k.qsa_attn_rkv_5b orelse return error.MissingQsaRkvKernel, .split = k.qsa_attn_split_rkv_5b orelse return error.MissingQsaRkvKernel },
         .hi2_4b => .{ .attn = k.qsa_attn_rkv_4b orelse return error.MissingQsaRkvKernel, .split = k.qsa_attn_split_rkv_4b orelse return error.MissingQsaRkvKernel },
         .hi4_kv => .{ .attn = k.qsa_attn_rkv_hi4 orelse return error.MissingQsaRkvKernel, .split = k.qsa_attn_split_rkv_hi4 orelse return error.MissingQsaRkvKernel },
-        .fp16, .int8_per32 => error.InvalidKvMode,
+        .fp16, .int8_per32, .fp8_e4m3, .fp8_e5m2 => error.InvalidKvMode,
     };
 }
 

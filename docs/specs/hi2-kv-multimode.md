@@ -102,7 +102,43 @@ Every record is `[low_planes | high_plane | f16_scales[D/32]]` with zero padding
 
 ---
 
-## 5. Phased PR Rollout
+## 5. DeepSeek-V4.1 `--kv-cache` Tiers: Measured Tradeoffs & Best-Use Guide
+
+Standalone `gfx1030` (`AMD Radeon Pro V620`, `sk=32`, 300 iters, heavy-tailed MLA `n_heads=16, head_dim=512, rope_dim=64, sel_k=2048, n_rows=4096, win=128, sink=4`; FP16 default remains lossless; zero new `HIX2_*` env vars):
+
+| `--kv-cache` | Row bytes | vs `fp16` | `attn_us` (`gfx1030`) | `SQNR_dB` | `cosine` | `max_abs` | Model support | Best-use niche |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| `fp16` *(default)* | 1024 B | 0.0% | **39.16** | ∞ | 1.000000 | 0.0000 | All models | Lossless baseline & fastest raw attention when VRAM fits |
+| `fp8-e5m2` | **512 B** | **−50.0%** | **42.52** | 40.75 | 0.999959 | 0.0410 | DSv4.1 MLA (`512/64`) | Fastest compressed KV (`+8.6%` vs `fp16`, `−15.8%` vs `int8`, 0 scales) |
+| `fp8-e4m3` | **528 B** | **−48.4%** | **46.84** | **47.72** | **0.999992** | **0.0088** | DSv4.1 MLA (`512/64`) | Balanced outlier-safe default alternative (`FWHT-32` + 1 `fp16` row scale; `−7.2%` faster, `+5.47 dB`, `4.89×` lower `max_abs` vs `int8`) |
+| `int8` (`int8_per32`) | 576 B (on DSv4.1 Metal, primary rows stay FP16 w/ separate INT8 cache) | −43.8% | 50.48 | 42.25 | 0.999970 | 0.0430 | All models | Legacy unrotated baseline (dominated on DSv4.1 by `fp8-e4m3` and `fp8-e5m2`) |
+| `hi2-8b` (`lb12`) | 608 B | −40.6% | **52.56** | **63.37** | **1.000000** | **0.0020** | All 6 families | Near-lossless compressed KV (`k_pe` exact FP16; `21.5×` lower `max_abs` vs `int8`; `−15.1%` faster via LDS-cached scales) |
+| `hi2-6b` | 496 B | −51.6% | ~75–90* | ~52.7* | — | — | All 6 families | Strong VRAM savings (`+32 exp/L` vs `int8` on DSv4.1 `262K c=4`) with high quality |
+| `hi2-5b` | 448 B | −56.3% | ~75–90* | ~46.5* | — | — | All 6 families | High VRAM savings (DSv4.1 `u5` planar `+44.8 exp/L`; GQA asym `K6/V4`) |
+| `hi2-4b` | 384 B | −62.5% | ~65–80* | ~37.6* | — | — | All 6 families | Maximum VRAM savings (`+57.6 exp/L` vs `int8` on DSv4.1 `262K c=4`) |
+| `hi4-kv` | 384 B | −62.5% | ~55–68* | ~37.5* | — | — | All 6 families | Fastest 4-bit KV (`2× v_dot8_i32_i4` on RDNA2 `has_dot8_i4`; `sdot4` fallback on RDNA1/3) |
+
+*\*Exact `hi2-6b/5b/4b` & `hi4-kv` figures vary by kernel wave/occupancy; see §2 for offline heavy-tailed Pareto curves.*
+
+### Verified `k_pe` Decision & Live `4× 175 W` V620 `TP=4` Qualification (`262K`)
+
+Standalone GPU 4 strong-RoPE MLA A/B (`sk=32`, 300 iters):
+- `fp8-e4m3`: quantized `k_pe` (`528 B`, `47.96 µs`, `46.91 dB`, `max_abs 0.0098`) vs exact FP16 `k_pe` (`592 B`, `51.24 µs`, `47.25 dB`, `max_abs 0.0088`).
+- `fp8-e5m2`: quantized `k_pe` (`512 B`, `43.72 µs`, `39.36 dB`, `max_abs 0.0381`) vs exact FP16 `k_pe` (`576 B`, `46.84 µs`, `40.14 dB`, `max_abs 0.0420`).
+
+Live `4× 175 W` V620 `TP=4` (`DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw-dspark`, `--preset ds41-fitq2-v620-tp4-c1 --mtp-steps 5 --gpu-memory-utilization 0.98 --no-expert-profile-save`, `ev_delta=0`, `zero_rocm_maps=true`, `joint_mla=true`):
+
+| Mode | rowB (`k_pe`) | `offload%` (`res`) | `64K` PF / dec | `128K` PF / dec | `200K` PF / dec | `256K` PF / dec | `math512` | `code512` | `c=2` agg | `c=4` agg | Needles |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fp8-e5m2` | 512 B (quant) | 76% (`22.82 GiB`) | **1,408.6** / 20.46 | **1,356.7** / 15.29 | **1,306.7** / 16.24 | **1,338.5** / 19.69 | 27.48 | 26.16 | 30.55 | 40.01 | **4/4** |
+| `fp8-e4m3` (`FWHT-32`) | 528 B (quant) | 76% (`22.82 GiB`) | **1,359.7** / 20.97 | **1,342.4** / 16.11 | **1,285.9** / 16.10 | **1,315.3** / **21.36** | **28.26** | 25.55 | 32.24 | 39.41 | **4/4** |
+| `hi2-8b` (`lb12`) | 608 B (FP16) | 74% (`23.84 GiB`) | 1,279.5 / **22.12** | 1,262.2 / **16.78** | 1,215.7 / **19.84** | 1,240.9 / 20.39 | 26.74 | **27.23** | **33.87** | **40.69** | **4/4** |
+
+Because quantized `k_pe` passed `4/4` needles through `256K` on both `fp8-e4m3` and `fp8-e5m2` while saving `64 B/row` (`−11%`) and `~3.1 µs` (`~6.5%`), both FP8 tiers keep quantized `k_pe` (`528 B` / `512 B`). Note: `defaultSymmetricPresetOffloadPct` still leaves `fp8-*` at `76%` while `hi2-8b` gets `74%`; lowering `fp8-*` to `<= 74%` is a clean follow-up for `+2–3` extra resident experts/layer.
+
+---
+
+## 6. Phased PR Rollout
 
 | PR | Scope | Status |
 | --- | --- | --- |

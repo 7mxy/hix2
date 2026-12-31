@@ -19,6 +19,12 @@
 #ifndef HIX2_KV_MODE_HI4_KV
 #define HIX2_KV_MODE_HI4_KV 7u
 #endif
+#ifndef HIX2_KV_MODE_FP8_E4M3
+#define HIX2_KV_MODE_FP8_E4M3 8u
+#endif
+#ifndef HIX2_KV_MODE_FP8_E5M2
+#define HIX2_KV_MODE_FP8_E5M2 9u
+#endif
 
 /* Standalone HI2-KV Wave32 encode/decode round-trip verification args. */
 struct Hix2RkvRoundtripArgs {

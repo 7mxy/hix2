@@ -999,6 +999,29 @@ void hix2_qwen4_qsa_attn_prefill_bm16_p1_f16(Hix2Qwen4QsaAttnArgs args) {
         args.sel_blocks_va, args.sel_counts_va, args.out_va, 0ull, 0ull);
 }
 
+extern "C" __global__ __launch_bounds__(128, 4)
+void hix2_qwen4_qsa_attn_prefill_bm16_p1_br4_128t_f16(Hix2Qwen4QsaAttnArgs args) {
+    if constexpr (hix2_kir::kTargetArch.has_wmma_f16) {
+        (void)args;
+        return;
+    } else {
+        if (args.num_kv_heads == 0u || (args.num_q_heads % args.num_kv_heads) != 0u) return;
+        const uint32_t gqa = args.num_q_heads / args.num_kv_heads;
+        const uint32_t t0 = static_cast<uint32_t>(blockIdx.x) * 4u;
+        const uint32_t kh = static_cast<uint32_t>(blockIdx.y);
+        if (t0 >= args.m_tokens || kh >= args.num_kv_heads || args.head_dim != 256u ||
+            gqa == 0u || gqa > 4u || args.kv_mode != HIX2_KV_MODE_INT8_PER32 ||
+            (args.use_sparse & HIX2_QSA_ATTN_SPARSE_BIT) == 0u || args.kv_res_va != 0ull) return;
+        hix2_qsa_prefill_bm16_p1_br4_128t_impl<4096u>(
+            t0, kh,
+            args.m_tokens, args.pos_start, args.seq_len_total, args.num_q_heads, args.num_kv_heads,
+            args.block_size, args.compress_ratio, args.max_sel_blocks, args.use_sparse,
+            args.attn_scale,
+            args.q_va, args.gate_va, args.kv_pool_va, args.block_table_va,
+            args.sel_blocks_va, args.sel_counts_va, args.out_va);
+    }
+}
+
 #if defined(HIX2_RDNA3)
 extern "C" __global__ __launch_bounds__(512, 1)
 #else

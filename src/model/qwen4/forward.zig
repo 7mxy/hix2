@@ -5617,6 +5617,45 @@ pub fn submitQsaAttnPrefillRes(
         return;
     }
 
+    // On RDNA1/2 sparse int8_per32 with gqa <= 4 (e.g., Qwen4-35B-A3B TP=4),
+    // br4_128t uses 4 active waves (zero idle waves vs 50% idle in 256t 2x br4)
+    // and <= 16 KiB LDS (8 CTAs/WGP = 32 active waves/WGP vs 16 today).
+    const is_rdna12_p1_br4: bool = (hal.isRdna2GfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx))) and
+        (use_sparse_i & abi.HIX2_QSA_ATTN_SPARSE_BIT) != 0 and
+        self.cfg.kv_mode == .int8_per32 and
+        n_splits == 1 and
+        kv_res_va == 0 and
+        m_tokens >= 12 and
+        gqa > 0 and gqa <= 4 and
+        D == 256 and
+        rk.k.qsa_attn_prefill_bm16_p1_br4_128t != null);
+    if (is_rdna12_p1_br4) {
+        const qaa = abi.Hix2Qwen4QsaAttnArgs{
+            .q_va = rk.scratch.qsa_q.va + tok_off * @as(u64, h_q * D) * 2,
+            .gate_va = rk.scratch.qsa_gate.va + tok_off * @as(u64, h_q * D) * 2,
+            .kv_pool_va = kv_pool_va,
+            .block_table_va = block_table_va,
+            .sel_blocks_va = sel_blocks_va,
+            .sel_counts_va = sel_counts_va,
+            .out_va = rk.scratch.qsa_attn_out.va + tok_off * @as(u64, h_q * D) * 2,
+            .m_tokens = m_tokens,
+            .pos_start = pos_start,
+            .seq_len_total = seq_len_total,
+            .num_q_heads = h_q,
+            .num_kv_heads = h_kv,
+            .head_dim = D,
+            .block_size = 16,
+            .compress_ratio = i_comp,
+            .max_sel_blocks = max_sel,
+            .use_sparse = use_sparse_i,
+            .attn_scale = attn_scale_qsa,
+            .kv_mode = @backingInt(self.cfg.kv_mode),
+            .kv_res_va = 0,
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_prefill_bm16_p1_br4_128t.?, .{ (m_tokens + 3) / 4, h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qaa), null, opts);
+        return;
+    }
+
     // On RDNA3 sparse int8_per32, bm16 (tile_q=16) unions 16 queries' random top-512 blocks
     // (2.76x slower than br4 tile_q=4 at seq=34K; contig is within 6%).
     const use_bm16: bool = (m_tokens >= 12) and (kv_res_va == 0) and !is_rdna3_sparse_i8;

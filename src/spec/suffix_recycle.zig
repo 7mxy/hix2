@@ -425,6 +425,40 @@ pub const SuffixAutomaton = struct {
         for (toks) |t| self.observe(t);
     }
 
+    /// Observe a prompt token slice into the copy-draft automaton while stripping
+    /// leading line-number prefixes (e.g. `12: `, `   42 | `, `123\t`) after newlines
+    /// so coding/edit prompts retain n-gram matches even when line numbers shift.
+    /// Does NOT modify the caller's real KV/context tokens; target verification keeps
+    /// outputs 100% lossless.
+    pub fn observeSliceLineStripped(self: *SuffixAutomaton, toks: []const u32, filter: LinePrefixTokenFilter) usize {
+        var stripped: usize = 0;
+        var at_bol = true;
+        var i: usize = 0;
+        while (i < toks.len) {
+            if (at_bol) {
+                var j = i;
+                while (j < toks.len and filter.is_indent(filter.ctx, toks[j])) : (j += 1) {}
+                var digits_seen: usize = 0;
+                while (j < toks.len and digits_seen < 7 and filter.is_digit(filter.ctx, toks[j])) : (j += 1) {
+                    digits_seen += 1;
+                }
+                if (digits_seen > 0 and j < toks.len and filter.is_sep(filter.ctx, toks[j])) {
+                    j += 1;
+                    if (j < toks.len and filter.is_space(filter.ctx, toks[j])) j += 1;
+                    stripped += j - i;
+                    i = j;
+                    at_bol = false;
+                    continue;
+                }
+            }
+            const tok = toks[i];
+            self.observe(tok);
+            at_bol = filter.is_newline(filter.ctx, tok);
+            i += 1;
+        }
+        return stripped;
+    }
+
     /// Bounded lookup honoring `budget` (counts transition probes and suffix-link hops).
     /// Early-exits with `budget_exhausted = true` so callers fall through to neural draft
     /// immediately rather than stalling AQL kick.
@@ -819,6 +853,16 @@ pub const SuffixRecyclePool = struct {
         self.slots[slot].observeSlice(prompt_tokens);
     }
 
+    pub fn observePromptLineStripped(
+        self: *SuffixRecyclePool,
+        slot: usize,
+        prompt_tokens: []const u32,
+        filter: LinePrefixTokenFilter,
+    ) usize {
+        if (self.mode == .off or slot >= self.slots.len) return 0;
+        return self.slots[slot].observeSliceLineStripped(prompt_tokens, filter);
+    }
+
     /// Bounded cascade proposal hook with explicit host node-visit budget and
     /// cross-slot recycler isolation toggle (`allow_shared_recycler = false` limits
     /// slot `slot` strictly to its own isolated `SuffixAutomaton`).
@@ -1132,6 +1176,106 @@ pub const SuffixRecyclePool = struct {
         };
     }
 };
+
+/// Tokenizer-agnostic predicate set for stripping editor/tool line-number prefixes
+/// (e.g. `12: `, `   42 | `, `123\t`) when indexing prompts for lossless copy drafting.
+pub const LinePrefixTokenFilter = struct {
+    ctx: ?*const anyopaque = null,
+    is_newline: *const fn (ctx: ?*const anyopaque, tok: u32) bool,
+    is_digit: *const fn (ctx: ?*const anyopaque, tok: u32) bool,
+    is_sep: *const fn (ctx: ?*const anyopaque, tok: u32) bool,
+    is_space: *const fn (ctx: ?*const anyopaque, tok: u32) bool,
+    is_indent: *const fn (ctx: ?*const anyopaque, tok: u32) bool,
+};
+
+const LinePrefixSpan = struct {
+    prefix_end: usize,
+    number: u64,
+};
+
+fn matchLineNumberPrefix(line: []const u8) ?LinePrefixSpan {
+    var i: usize = 0;
+    while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
+    const d_start = i;
+    var num: u64 = 0;
+    while (i < line.len and std.ascii.isDigit(line[i]) and (i - d_start) < 7) : (i += 1) {
+        num = num * 10 + @as(u64, line[i] - '0');
+    }
+    if (i == d_start or i >= line.len) return null;
+    if (line[i] == ':' or line[i] == '|') {
+        i += 1;
+        if (i < line.len and line[i] == ' ') i += 1;
+        return .{ .prefix_end = i, .number = num };
+    }
+    if (line[i] == '\t') {
+        return .{ .prefix_end = i + 1, .number = num };
+    }
+    if (line[i] == ' ') {
+        var j = i;
+        while (j < line.len and line[j] == ' ') : (j += 1) {}
+        if (j < line.len and line[j] == '|') {
+            j += 1;
+            if (j < line.len and line[j] == ' ') j += 1;
+            return .{ .prefix_end = j, .number = num };
+        }
+    }
+    return null;
+}
+
+/// Strip editor/tool line-number prefixes (`12: `, `   42 | `, `123\t`) from raw text
+/// before copy-draft indexing. When `force == false`, strips only when at least 2
+/// consecutive numbered lines increment by +1 (preserving `case 1:`, JSON keys, and
+/// isolated numbered prose).
+pub fn stripLineNumberPrefixesAlloc(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    force: bool,
+) ![]u8 {
+    if (text.len == 0) return try allocator.dupe(u8, "");
+
+    var should_strip = force;
+    if (!should_strip) {
+        var prev_num: ?u64 = null;
+        var it = std.mem.splitScalar(u8, text, '\n');
+        while (it.next()) |raw_line| {
+            const line = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r')
+                raw_line[0 .. raw_line.len - 1]
+            else
+                raw_line;
+            if (matchLineNumberPrefix(line)) |sp| {
+                if (prev_num) |pn| {
+                    if (sp.number == pn +| 1) {
+                        should_strip = true;
+                        break;
+                    }
+                }
+                prev_num = sp.number;
+            } else {
+                prev_num = null;
+            }
+        }
+    }
+    if (!should_strip) return try allocator.dupe(u8, text);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, text.len);
+    var first = true;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw_line| {
+        if (!first) try out.append(allocator, '\n');
+        first = false;
+        const has_cr = raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r';
+        const line = if (has_cr) raw_line[0 .. raw_line.len - 1] else raw_line;
+        if (matchLineNumberPrefix(line)) |sp| {
+            try out.appendSlice(allocator, line[sp.prefix_end..]);
+        } else {
+            try out.appendSlice(allocator, line);
+        }
+        if (has_cr) try out.append(allocator, '\r');
+    }
+    return try out.toOwnedSlice(allocator);
+}
 
 // ---------------------------------------------------------------------------
 // Host unit tests
@@ -1579,4 +1723,81 @@ test "suffix_recycle rotates leftover batch lookup budget across slots to preven
         try std.testing.expectEqual(@as(u64, 1), pool.slotMetrics(s).suffix_steps);
         try std.testing.expectEqual(@as(u64, 1), pool.slotMetrics(s).suffix_budget_exhausted);
     }
+}
+
+test "suffix_recycle stripLineNumberPrefixesAlloc strips monotonic editor prefixes safely" {
+    const a = std.testing.allocator;
+
+    const numbered =
+        "  12: fn add(a: i32, b: i32) i32 {\n" ++
+        "  13:     return a + b;\n" ++
+        "  14: }\n";
+    const stripped = try stripLineNumberPrefixesAlloc(a, numbered, false);
+    defer a.free(stripped);
+    try std.testing.expectEqualStrings(
+        "fn add(a: i32, b: i32) i32 {\n" ++
+            "    return a + b;\n" ++
+            "}\n",
+        stripped,
+    );
+
+    const pipe_crlf = " 100 | const x = 1;\r\n 101 | const y = 2;\r\n";
+    const stripped_pipe = try stripLineNumberPrefixesAlloc(a, pipe_crlf, false);
+    defer a.free(stripped_pipe);
+    try std.testing.expectEqualStrings("const x = 1;\r\nconst y = 2;\r\n", stripped_pipe);
+
+    const non_mono = "1: first\n5: second\n";
+    const kept = try stripLineNumberPrefixesAlloc(a, non_mono, false);
+    defer a.free(kept);
+    try std.testing.expectEqualStrings(non_mono, kept);
+
+    const forced = try stripLineNumberPrefixesAlloc(a, "7\treturn ok;", true);
+    defer a.free(forced);
+    try std.testing.expectEqualStrings("return ok;", forced);
+
+    // Token-level stripping keeps copy-draft matches alive across shifted line numbers.
+    const filter: LinePrefixTokenFilter = .{
+        .is_newline = struct {
+            fn f(_: ?*const anyopaque, t: u32) bool {
+                return t == 999;
+            }
+        }.f,
+        .is_digit = struct {
+            fn f(_: ?*const anyopaque, t: u32) bool {
+                return t >= 100 and t <= 109;
+            }
+        }.f,
+        .is_sep = struct {
+            fn f(_: ?*const anyopaque, t: u32) bool {
+                return t == 998;
+            }
+        }.f,
+        .is_space = struct {
+            fn f(_: ?*const anyopaque, t: u32) bool {
+                return t == 997;
+            }
+        }.f,
+        .is_indent = struct {
+            fn f(_: ?*const anyopaque, t: u32) bool {
+                return t == 996;
+            }
+        }.f,
+    };
+    var sam = try SuffixAutomaton.init(a, .{
+        .max_seq_tokens = 256,
+        .edge_cap = 1024,
+        .min_match_len = 3,
+    });
+    defer sam.deinit();
+    const prompt = [_]u32{
+        996, 101, 102, 998, 997, 10, 20, 999,
+        996, 101, 103, 998, 997, 30, 40, 50,
+        999,
+    };
+    const n_stripped = sam.observeSliceLineStripped(&prompt, filter);
+    try std.testing.expectEqual(@as(usize, 10), n_stripped);
+    var draft: [4]u32 = undefined;
+    const prop = sam.propose(&.{ 10, 20, 999 }, &draft);
+    try std.testing.expectEqual(@as(usize, 3), prop.match_len);
+    try std.testing.expectEqualSlices(u32, &.{ 30, 40, 50, 999 }, draft[0..prop.len]);
 }

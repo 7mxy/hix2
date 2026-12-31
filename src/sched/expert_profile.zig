@@ -499,11 +499,32 @@ pub const ExpertProfile = struct {
     }
 
     pub fn recomputeOrderWithWeights(self: *ExpertProfile, weights: PhaseWeights) !void {
-        if (!self.has_counts) return;
+        return self.recomputeOrderWithTrailingHeat(weights, null, 0);
+    }
+
+    /// Recomputes `order_rows[l]` descending by `weightedLayerScores + trailing_weight * trailing`
+    /// while leaving persisted raw `counts.{prefill,decode,draft}` untouched.
+    pub fn recomputeOrderWithTrailingHeat(
+        self: *ExpertProfile,
+        weights: PhaseWeights,
+        trailing: ?*const TrailingPrefillHeat,
+        trailing_weight: u64,
+    ) !void {
+        const has_trailing = if (trailing) |tr| (tr.has_counts and trailing_weight > 0) else false;
+        if (!self.has_counts and !has_trailing) return;
+        if (trailing) |tr| {
+            if (tr.num_layers != self.num_layers or tr.n_routed_experts != self.n_routed_experts) {
+                return error.ExpertProfileShapeMismatch;
+            }
+        }
         const tmp = try self.allocator.alloc(u64, self.n_routed_experts);
         defer self.allocator.free(tmp);
         for (0..self.num_layers) |li| {
             self.weightedLayerScores(li, weights, tmp);
+            if (has_trailing) {
+                const tr_row = trailing.?.layerSliceConst(li);
+                for (tmp, tr_row) |*dst, tc| dst.* +|= tc *| trailing_weight;
+            }
             const row = self.order_rows[li];
             for (row, 0..) |*slot, ei| slot.* = @intCast(ei);
             std.mem.sort(u32, row, tmp, struct {
@@ -1064,4 +1085,235 @@ test "resolveSidecarPathWithFallback handles writable dir, XDG fallback, HOME fa
     const whr = try estimateBeforeAfterHitRates(t.allocator, &wprof, null, 1);
     try t.expectApproxEqAbs(@as(f64, 0.0), whr.decode_before, 1e-6);
     try t.expectApproxEqAbs(@as(f64, 1.0), whr.decode_after, 1e-6);
+}
+
+/// Rolling recency heat accumulator tracking only the trailing chunk(s) of long prefills
+/// so expert residency tracks the prompt tail (which predicts upcoming decode far better
+/// than early prompt chunks) without perturbing persisted raw `ExpertProfile` counts.
+pub const TrailingPrefillHeat = struct {
+    allocator: std.mem.Allocator,
+    num_layers: usize,
+    n_routed_experts: usize,
+    counts: []u64,
+    has_counts: bool = false,
+    chunks_recorded: u64 = 0,
+
+    pub fn init(allocator: std.mem.Allocator, num_layers: usize, n_routed_experts: usize) !TrailingPrefillHeat {
+        const total = std.math.mul(usize, num_layers, n_routed_experts) catch return error.OutOfMemory;
+        const counts = try allocator.alloc(u64, total);
+        @memset(counts, 0);
+        return .{
+            .allocator = allocator,
+            .num_layers = num_layers,
+            .n_routed_experts = n_routed_experts,
+            .counts = counts,
+        };
+    }
+
+    pub fn deinit(self: *TrailingPrefillHeat) void {
+        self.allocator.free(self.counts);
+        self.* = undefined;
+    }
+
+    pub fn reset(self: *TrailingPrefillHeat) void {
+        @memset(self.counts, 0);
+        self.has_counts = false;
+        self.chunks_recorded = 0;
+    }
+
+    /// Decay existing counts right by `shift` bits (e.g. `shift=1` halves old chunks)
+    /// before recording a new trailing chunk.
+    pub fn beginChunk(self: *TrailingPrefillHeat, decay_shift: u8) void {
+        if (decay_shift >= 64) {
+            @memset(self.counts, 0);
+            self.has_counts = false;
+        } else if (decay_shift > 0) {
+            const sh: u6 = @intCast(decay_shift);
+            var any = false;
+            for (self.counts) |*c| {
+                c.* >>= sh;
+                if (c.* != 0) any = true;
+            }
+            self.has_counts = any;
+        }
+        self.chunks_recorded +|= 1;
+    }
+
+    pub fn layerSliceConst(self: *const TrailingPrefillHeat, layer: usize) []const u64 {
+        return self.counts[layer * self.n_routed_experts ..][0..self.n_routed_experts];
+    }
+
+    pub fn recordSliceMapped(
+        self: *TrailingPrefillHeat,
+        layer: usize,
+        expert_ids: []const u32,
+        perm: ?[]const u32,
+        weight: u64,
+    ) void {
+        if (layer >= self.num_layers or weight == 0) return;
+        const dst = self.counts[layer * self.n_routed_experts ..][0..self.n_routed_experts];
+        for (expert_ids) |raw_id| {
+            if (raw_id >= self.n_routed_experts) continue;
+            const canon_id: usize = if (perm) |p|
+                (if (raw_id < p.len and p[raw_id] < self.n_routed_experts) p[raw_id] else continue)
+            else
+                raw_id;
+            dst[canon_id] +|= weight;
+            self.has_counts = true;
+        }
+    }
+};
+
+test "TrailingPrefillHeat promotes tail-chunk experts without altering raw counts" {
+    const t = std.testing;
+    var prof = try ExpertProfile.init(t.allocator, "deepseek41", 1, 8, 2);
+    defer prof.deinit();
+    prof.recordSliceMapped(.prefill, 0, &.{0}, null, 100); // early prompt chunk
+
+    var trail = try TrailingPrefillHeat.init(t.allocator, 1, 8);
+    defer trail.deinit();
+    trail.beginChunk(64); // early chunk discarded as new chunk arrives
+    trail.recordSliceMapped(0, &.{0}, null, 50);
+    trail.beginChunk(1); // decay old chunk by 2x
+    // Map local ID 1 -> canonical ID 7 via perm.
+    const perm = [_]u32{ 3, 7, 2, 0, 4, 5, 6, 1 };
+    trail.recordSliceMapped(0, &.{1}, &perm, 40);
+
+    try prof.recomputeOrder();
+    try t.expectEqual(@as(u32, 0), prof.order()[0][0]);
+
+    try prof.recomputeOrderWithTrailingHeat(DEFAULT_PHASE_WEIGHTS, &trail, 4);
+    // Expert 7: 0 + 40*4 = 160 vs Expert 0: 100 + 25*4 = 200 -> boost 8 promotes 7 above 0!
+    try prof.recomputeOrderWithTrailingHeat(DEFAULT_PHASE_WEIGHTS, &trail, 8);
+    try t.expectEqual(@as(u32, 7), prof.order()[0][0]);
+    try t.expectEqual(@as(u32, 0), prof.order()[0][1]);
+    // Raw persisted prefill_counts remain strictly untouched.
+    try t.expectEqual(@as(u64, 100), prof.layerCountsSlice(.prefill, 0)[0]);
+    try t.expectEqual(@as(u64, 0), prof.layerCountsSlice(.prefill, 0)[7]);
+}
+
+/// Strict `<0.5 s` startup microbench contract (`768x1` decode + `768x32` prefill)
+/// used to auto-balance the CPU vs PCIe MoE offload split without GPU locks in unit tests.
+pub const BOOT_BENCH_MAX_NS: u64 = 500_000_000;
+pub const BOOT_BENCH_DIM: u32 = 768;
+pub const BOOT_BENCH_M_DECODE: u32 = 1;
+pub const BOOT_BENCH_M_PREFILL: u32 = 32;
+
+pub const BootBenchPath = enum {
+    cpu,
+    pcie,
+};
+
+pub const BootBenchSample = struct {
+    cpu_decode_ns: u64 = 0,
+    pcie_decode_ns: u64 = 0,
+    cpu_prefill_ns: u64 = 0,
+    pcie_prefill_ns: u64 = 0,
+    elapsed_ns: u64 = 0,
+    budget_exceeded: bool = false,
+};
+
+pub const OffloadSplit = struct {
+    decode_cpu_pct: u8 = 0,
+    prefill_cpu_pct: u8 = 0,
+    cpu_faster_decode: bool = false,
+    valid: bool = false,
+};
+
+fn inverseLatencyCpuPct(cpu_ns: u64, pcie_ns: u64) u8 {
+    if (cpu_ns == 0 or pcie_ns == 0) return 0;
+    const sum: u128 = @as(u128, cpu_ns) + @as(u128, pcie_ns);
+    const pct = (@as(u128, pcie_ns) * 100 + (sum / 2)) / sum;
+    return @intCast(@min(@as(u128, 100), pct));
+}
+
+/// Computes an inverse-latency work-balanced CPU vs PCIe split from a boot microbench sample.
+pub fn recommendCpuOffloadSplit(sample: BootBenchSample) OffloadSplit {
+    if (sample.budget_exceeded or
+        sample.cpu_decode_ns == 0 or sample.pcie_decode_ns == 0 or
+        sample.cpu_prefill_ns == 0 or sample.pcie_prefill_ns == 0)
+    {
+        return .{ .valid = false };
+    }
+    return .{
+        .decode_cpu_pct = inverseLatencyCpuPct(sample.cpu_decode_ns, sample.pcie_decode_ns),
+        .prefill_cpu_pct = inverseLatencyCpuPct(sample.cpu_prefill_ns, sample.pcie_prefill_ns),
+        .cpu_faster_decode = sample.cpu_decode_ns < sample.pcie_decode_ns,
+        .valid = true,
+    };
+}
+
+/// Runs the optional `768x1` + `768x32` boot offload microbench under a hard `max_budget_ns`
+/// wall-clock cap (defaults to `BOOT_BENCH_MAX_NS = 500 ms` when `max_budget_ns == 0`).
+pub fn runBootOffloadBench(
+    ctx: ?*anyopaque,
+    run_leg: *const fn (ctx: ?*anyopaque, path: BootBenchPath, m: u32, dim: u32) u64,
+    now_ns: *const fn (ctx: ?*anyopaque) u64,
+    max_budget_ns: u64,
+) BootBenchSample {
+    const budget = if (max_budget_ns == 0) BOOT_BENCH_MAX_NS else max_budget_ns;
+    const t0 = now_ns(ctx);
+    var s: BootBenchSample = .{};
+
+    const legs = [_]struct { path: BootBenchPath, m: u32, dst: *u64 }{
+        .{ .path = .cpu, .m = BOOT_BENCH_M_DECODE, .dst = &s.cpu_decode_ns },
+        .{ .path = .pcie, .m = BOOT_BENCH_M_DECODE, .dst = &s.pcie_decode_ns },
+        .{ .path = .cpu, .m = BOOT_BENCH_M_PREFILL, .dst = &s.cpu_prefill_ns },
+        .{ .path = .pcie, .m = BOOT_BENCH_M_PREFILL, .dst = &s.pcie_prefill_ns },
+    };
+    for (legs) |leg| {
+        const elapsed = now_ns(ctx) -| t0;
+        if (elapsed >= budget) {
+            s.elapsed_ns = elapsed;
+            s.budget_exceeded = true;
+            return s;
+        }
+        leg.dst.* = run_leg(ctx, leg.path, leg.m, BOOT_BENCH_DIM);
+    }
+    s.elapsed_ns = now_ns(ctx) -| t0;
+    if (s.elapsed_ns > budget) s.budget_exceeded = true;
+    return s;
+}
+
+test "BootOffloadBench balances CPU vs PCIe split and enforces 500ms wall cap" {
+    const t = std.testing;
+    const FakeCtx = struct {
+        clock_ns: u64 = 0,
+        step_ns: u64 = 50_000_000,
+        cpu_dec: u64 = 400_000,
+        pcie_dec: u64 = 1_200_000,
+        cpu_pf: u64 = 9_000_000,
+        pcie_pf: u64 = 3_000_000,
+
+        fn run(raw: ?*anyopaque, path: BootBenchPath, m: u32, dim: u32) u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            std.debug.assert(dim == BOOT_BENCH_DIM);
+            self.clock_ns += self.step_ns;
+            if (m == BOOT_BENCH_M_DECODE) return if (path == .cpu) self.cpu_dec else self.pcie_dec;
+            return if (path == .cpu) self.cpu_pf else self.pcie_pf;
+        }
+        fn now(raw: ?*anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return self.clock_ns;
+        }
+    };
+
+    var ctx: FakeCtx = .{};
+    const s = runBootOffloadBench(&ctx, FakeCtx.run, FakeCtx.now, 0);
+    try t.expect(!s.budget_exceeded);
+    try t.expectEqual(@as(u64, 200_000_000), s.elapsed_ns);
+    const split = recommendCpuOffloadSplit(s);
+    try t.expect(split.valid);
+    try t.expect(split.cpu_faster_decode);
+    try t.expectEqual(@as(u8, 75), split.decode_cpu_pct); // 1200 / (400 + 1200)
+    try t.expectEqual(@as(u8, 25), split.prefill_cpu_pct); // 3000 / (9000 + 3000)
+
+    // Budget exceed aborts cleanly and invalidates split recommendation.
+    var slow: FakeCtx = .{ .step_ns = 300_000_000 };
+    const sb = runBootOffloadBench(&slow, FakeCtx.run, FakeCtx.now, BOOT_BENCH_MAX_NS);
+    try t.expect(sb.budget_exceeded);
+    try t.expect(!recommendCpuOffloadSplit(sb).valid);
+
+    // Zero timings fail closed cleanly.
+    try t.expect(!recommendCpuOffloadSplit(.{}).valid);
 }

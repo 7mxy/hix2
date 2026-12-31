@@ -628,6 +628,17 @@ pub const KvState = struct {
     main_kv_sink_vas: [16]u64 = @splat(0),
     main_kv_row_bytes: u32 = 1024,
     kv_ring_active: bool = false,
+    // Holds expert weights instead of a conversation. See Runner.lendKv.
+    lent: bool = false,
+
+    // The history rows of one rank. The rolling windows and the verifier's
+    // backup rows around them are never lent.
+    fn loanRange(self: *const KvState, rank: usize) struct { va: u64, bytes: u64 } {
+        const rkv = &self.ranks[rank];
+        const va = rkv.main_kv_vas[0];
+        std.debug.assert(va > rkv.window_backup_va and va < rkv.verify_comp_kv_va and va % 256 == 0);
+        return .{ .va = va, .bytes = rkv.verify_comp_kv_va - va };
+    }
 
     pub fn estimateBytes(mc: *const model_config.ModelConfig, rcfg: RunnerConfig) usize {
         return estimateBytesForArch(mc, rcfg, arch_spec.specFor(.gfx1030), .kfd_aql);
@@ -2336,6 +2347,9 @@ pub const Runner = struct {
     fitq2_resident_first: bool = false,
     fitq2_frequency: bool = false,
     fitq2_adaptive_loan: bool = false,
+    // Expert pages in idle KV contexts, one plan and one lease set per rank.
+    fitq2_kv_plans: [4]?fitq2_experts.KvLoan.Plan = @splat(null),
+    fitq2_kv_leases: [4]fitq2_experts.KvLoan.Leases = @splat(.{}),
     fitq2_preserve_hot: bool = false,
     fitq2_preserved: [4]u64 = @splat(0),
     fitq2_host_reduce: bool = false,
@@ -2344,6 +2358,8 @@ pub const Runner = struct {
     fitq2_reuse8: bool = false,
     fitq2_row_select: bool = false,
     fitq2_joint16: bool = false,
+    fitq2_solo9: bool = false,
+    fitq2_reference_split: bool = false,
     fitq_trace: ?*FitqTrace = null,
     fitq2_joint_profile: bool = false,
     fitq2_joint_shardq: bool = false,
@@ -4548,6 +4564,69 @@ pub const Runner = struct {
         try self.device.waitSignal(rk.q, rk.sig_ptr, 65_000_000_000);
     }
 
+    /// Lend the history rows of an idle context to the adaptive expert cache.
+    /// The caller must have dropped the conversation first. Returns false when
+    /// this build, model or layout cannot use the pages.
+    pub fn lendKv(self: *Runner, kv: *KvState, context: usize) bool {
+        const Loan = fitq2_experts.KvLoan;
+        if (kv.lent) return true;
+        if (self.ranks.len != 4 or kv.n_ranks != 4 or self.is_metal or kv.kv_mode != .fp16 or kv.kv_ring_active or context >= Loan.max_contexts) return false;
+        for (self.ranks, 0..) |*rk, ri| {
+            const stage = rk.fitq2_decode_stage orelse return false;
+            if (!stage.canLendKv() or rk.w.layers.len != 40) return false;
+            if (self.fitq2_kv_plans[ri] == null) {
+                var strides: [40]u32 = undefined;
+                for (rk.w.layers, &strides) |*lay, *stride| {
+                    if (lay.experts != .fitq2) return false;
+                    stride.* = (lay.experts.fitq2.packed_loan orelse return false).stride;
+                }
+                const default = Loan.Plan.init(&strides, kv.loanRange(ri).bytes);
+                const digits = switch (ri) {
+                    0 => util.env.getSlice(util.env.Names.ds41_fitq2_kv_pages_0),
+                    3 => util.env.getSlice(util.env.Names.ds41_fitq2_kv_pages_3),
+                    else => null,
+                };
+                const plan = if (digits) |spec| Loan.Plan.custom(&strides, default.used, spec) orelse {
+                    std.debug.print("[fitq2-kv-loan] refused invalid page plan for rank {d}\n", .{ri});
+                    return false;
+                } else default;
+                if (plan.total == 0) return false;
+                std.debug.print("[fitq2-kv-loan] rank={d} context_pages={d} context_bytes={d} per_layer={any}\n", .{ ri, plan.total, plan.used, plan.pages });
+                self.fitq2_kv_plans[ri] = plan;
+            }
+            if (self.fitq2_kv_plans[ri].?.used > kv.loanRange(ri).bytes) return false;
+        }
+        for (self.fitq2_kv_leases[0..4], 0..) |*leases, ri| leases.lend(context, kv.loanRange(ri).va);
+        kv.lent = true;
+        return true;
+    }
+
+    /// Take a lent context back. Waits for work that may still read the
+    /// experts, then clears the rows so none of their bytes look like history.
+    pub fn reclaimKv(self: *Runner, kv: *KvState, context: usize) !void {
+        if (!kv.lent) return;
+        for (self.fitq2_kv_leases[0..4]) |*leases| leases.reclaim(context);
+        try self.syncAll();
+        for (self.ranks, 0..) |*rk, ri| {
+            try rk.fitq2_decode_stage.?.zero(self.device, rk.q, kv.loanRange(ri).va, self.fitq2_kv_plans[ri].?.used);
+        }
+        try self.syncAll();
+        // Only now may a forward use the context. On an error above it stays refused.
+        kv.lent = false;
+    }
+
+    fn kvPages(self: *const Runner, rank: usize, layer: usize) ?fitq2_experts.DecodeStage.KvPages {
+        if (rank >= 4 or layer >= 40) return null;
+        const plan = &(self.fitq2_kv_plans[rank] orelse return null);
+        const leases = &self.fitq2_kv_leases[rank];
+        if (!leases.any() or plan.pages[layer] == 0) return null;
+        var out: fitq2_experts.DecodeStage.KvPages = .{ .va = @splat(0), .generation = leases.generation, .pages = plan.pages[layer] };
+        for (leases.base, &out.va) |base, *va| {
+            if (base != 0) va.* = base + plan.offsets[layer];
+        }
+        return out;
+    }
+
     pub fn syncAll(self: *Runner) !void {
         for (self.ranks) |*rk| {
             try self.device.submitBarrier(rk.q, &.{}, rk.sig_ptr);
@@ -4716,14 +4795,21 @@ pub const Runner = struct {
     ) !bool {
         const w = self.ranks.len;
         if (w <= 1 or self.is_metal or self.tp_group == null) return false;
-        const tp = &self.tp_group.?;
-        if (tp.hier_mode == .off or tp.ar_hier_mhc_f16[0] == null) return false;
+        const tp = if (self.fitq2_host_reduce and self.tp_group.?.ar_oneshot_mhc[0] != null) blk: {
+            if (self.fitq2_decode_tp_group) |*alternate| break :blk alternate;
+            return error.UnsupportedTopology;
+        } else &self.tp_group.?;
+        const hier = tp.hier_mode != .off and tp.ar_hier_mhc_f16[0] != null;
+        const flat = tp.ar_oneshot_mhc[0] != null and self.ranks[0].w.quant_mode == .fitq2;
+        if (!hier and !flat) return false;
         var in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
         var res_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
         for (0..w) |ri| {
             in_vas[ri] = self.ranks[ri].delta_va;
             res_vas[ri] = self.ranks[ri].res_va;
         }
+        if (flat and try tp.tryOneShotMhc(in_vas[0..w], res_vas[0..w], gates_vas[0..w], m_tokens, hidden, res_f32 != 0, self.tp_queues[0..w])) return true;
+        if (!hier) return false;
         tp.allReduceMhcCombineF16Async(
             in_vas[0..w],
             null,
@@ -8075,7 +8161,7 @@ pub const Runner = struct {
             } else {
                 if (li == 0) rk.mat_kv_valid = false;
                 const split_k: u32 = selectMlaSplitK(rk.live_cus, n_heads_loc, slot_m, idx_topk, rk.mla_max_split_k);
-                const eff_split_k: u32 = if (slot_m <= 8) split_k else 1;
+                const eff_split_k = soloMlaSplit(self.fitq2_reference_split and !rkv.main_kv_is_i8, rk.live_cus, n_heads_loc, slot_m, idx_topk, rk.mla_max_split_k, if (slot_m <= 8) split_k else 1);
                 const use_i8_mla = rkv.main_kv_is_i8 and rk.k.sparse_mla_mqa8_splitk_i8 != null;
                 var mat_consumers: usize = 0;
                 if (kv_owner_opt) |ko| {
@@ -9063,6 +9149,9 @@ pub const Runner = struct {
         manage_cold_stage: bool,
         run_head: bool,
     ) !void {
+        // Its rows hold expert weights. Running on them would corrupt both.
+        if (kv.lent) return error.KvContextIsLent;
+        if (batch_slots_opt) |bs| for (bs) |ref| if (ref.kv.lent) return error.KvContextIsLent;
         var cur_seg: u8 = 0;
         var seg_splits: [2]usize = .{ 0, 0 };
         const mc = &self.ranks[0].w.mc;
@@ -10097,7 +10186,7 @@ pub const Runner = struct {
                             self.ranks[0].idx_sel_shard_va != 0;
                         const narrow = self.fitq2_narrow_index and !solo and !prefill_shard and !use_cand0 and
                             !self.is_metal and parity_graph == null and !self.fitq2_group_index and
-                            dropped == 0 and total_rows == m_tokens and m_tokens >= 2 and m_tokens <= 7 and
+                            dropped == 0 and total_rows == m_tokens and m_tokens >= 2 and (m_tokens <= 7 or (self.fitq2_solo9 and m_tokens == 9)) and
                             idx_heads == 32 and idx_dim == 128 and idx_topk == 512 and
                             self.ranks[0].k.indexer_score_i8_narrow != null and self.ranks[0].use_i8_idx and
                             self.ranks[0].scores_cap_floats >= @as(usize, m_tokens) * max_c_rows0;
@@ -10954,6 +11043,7 @@ pub const Runner = struct {
                                             ),
                                             .adaptive_loan = self.fitq2_adaptive_loan,
                                             .preserve_hot = preserve,
+                                            .kv_pages = self.kvPages(ri, li),
                                             .frequency = self.fitq2_frequency and self.fitq2_adaptive_loan and self.ranks.len == 4 and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030"),
                                         });
                                         // Grouped GEMV writes only its selected pair positions. Keep the
@@ -12166,7 +12256,8 @@ pub const Runner = struct {
             const n_out: u32 = if (want_all_logits) m_tokens else 1;
             const head_tp = (self.ranks.len > 1 and rk0.w.tp_plan.head_sharded and rk0.k.argmax_pair_f32 != null and self.tp_group != null);
             const lm_batched = (n_out > 1 and n_out <= 8) or
-                wideHead(self.fitq2_head24, self.ranks.len, head_tp, self.fitq2_joint16 and batch_slots_opt != null, n_out);
+                wideHead(self.fitq2_head24, self.ranks.len, head_tp, self.fitq2_joint16 and batch_slots_opt != null, n_out) or
+                (self.fitq2_solo9 and head_tp and n_out == 9);
             if (head_tp) {
                 var val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
                 var id_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
@@ -13890,6 +13981,18 @@ pub const Runner = struct {
         return self.forwardVerifyStepWithAlpha(kv, tokens, start_pos, ngram_opt, out_logits_rows, out_argmax, null);
     }
 
+    // Diagnostic for width-dependent rounding in the native FP16 attention
+    // reduction. Only use the six-row schedule inside a solo verify call.
+    fn soloMlaSplit(requested: bool, cus: u32, heads: u32, rows: u32, keys: u32, max_split: u32, normal: u32) u32 {
+        const scratch_rows = @max(@as(usize, 8), mtp_mod.MAX_DRAFT_BLOCK + 1);
+        if (!requested or rows < 7 or rows > 9 or rows > scratch_rows or heads != 16 or keys != 512 or max_split <= 1) return normal;
+        return selectMlaSplitK(cus, heads, 6, keys, max_split);
+    }
+
+    fn allowSoloNine(requested: bool, tp: usize, rows: usize, cap: usize, active: bool) bool {
+        return requested and tp == 4 and rows == 9 and cap == 24 and active;
+    }
+
     pub fn forwardVerifyStepWithAlpha(
         self: *Runner,
         kv: *KvState,
@@ -13906,6 +14009,30 @@ pub const Runner = struct {
         if (out_logits_rows) |lr| {
             if (lr.len != tokens.len * rk0.w.mc.vocab_size) return error.LengthMismatch;
         }
+        // Experimental single-sequence verification only. Preserve the existing
+        // KV and rollback semantics and restore the flags on every exit.
+        const prev_wide = self.fitq2_joint16;
+        defer self.fitq2_joint16 = prev_wide;
+        const previous_solo = self.fitq2_solo9;
+        defer self.fitq2_solo9 = previous_solo;
+        self.fitq2_solo9 = tokens.len == 9 and !prev_wide and kv.kv_mode == .fp16 and !kv.kv_ring_active and allowSoloNine(
+            util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_solo9) orelse "0"),
+            self.ranks.len,
+            tokens.len,
+            self.rcfg.min_verify_logits_cap,
+            rk0.w.quant_mode == .fitq2 and rk0.w.mc.num_experts_per_tok == 6 and !self.is_metal and
+                self.fitq2_grid24 and self.fitq2_tile_verify and self.fitq2_stage_min_uses == 1 and
+                self.fitq2_adaptive_loan and !self.fitq2_frequency and !self.fitq2_resident_first and
+                tokens.len <= kv.max_verify_tokens and tokens.len <= kv.window_cap and
+                self.device.gfxTarget(rk0.dev_idx) == hal.parseGfxTarget("gfx1030"),
+        );
+        if (self.fitq2_solo9) self.fitq2_joint16 = true;
+        const previous_split = self.fitq2_reference_split;
+        defer self.fitq2_reference_split = previous_split;
+        self.fitq2_reference_split = tokens.len >= 7 and tokens.len <= 9 and !prev_wide and
+            self.ranks.len == 4 and !self.is_metal and rk0.w.quant_mode == .fitq2 and
+            kv.kv_mode == .fp16 and !kv.kv_ring_active and self.device.gfxTarget(rk0.dev_idx) == hal.parseGfxTarget("gfx1030") and
+            (self.fitq2_solo9 or util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_reference_split) orelse "0"));
         self.cancelPrefetchEngram();
         const use_graph = (!self.prof_phases and self.expert_profile_sampler == null and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and rk0.dense_fitq2 == null and rk0.fitq2_decode_stage == null and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap);
         const can_async_engram_v = (use_graph and self.ranks.len == 1 and !self.rcfg.allow_no_engram and rk0.w.engram != null);
@@ -16422,4 +16549,26 @@ test "deepseek41 FITQ2 index scratch bounds partial rows and last speculative bl
         try std.testing.expectError(error.InvalidArgs, indexProjectionOffset(4104, cap - 1, 2, cap, 128));
         try std.testing.expectError(error.InvalidArgs, indexProjectionOffset(4104, cap + 1, 1, cap, 128));
     }
+}
+
+test "C1 nine preserves six-row split order inside allocated scratch only" {
+    const t = std.testing;
+    for (7..10) |n| {
+        const m: u32 = @intCast(n);
+        const normal = if (m == 9) 1 else selectMlaSplitK(72, 16, m, 512, 36);
+        try t.expectEqual(@as(u32, 12), Runner.soloMlaSplit(true, 72, 16, m, 512, 36, normal));
+        try t.expectEqual(normal, Runner.soloMlaSplit(false, 72, 16, m, 512, 36, normal));
+        try t.expectEqual(@as(u32, 8), Runner.soloMlaSplit(true, 72, 16, m, 512, 8, normal));
+    }
+    try t.expectEqual(@as(u32, 1), Runner.soloMlaSplit(true, 72, 16, 10, 512, 36, 1));
+    try t.expectEqual(@as(u32, 1), Runner.soloMlaSplit(true, 72, 8, 9, 512, 36, 1));
+    try t.expectEqual(@as(u32, 1), Runner.soloMlaSplit(true, 72, 16, 9, 64, 36, 1));
+}
+
+test "C1 nine requires TP4 and wide scratch" {
+    for (0..25) |n| try std.testing.expectEqual(n == 9, Runner.allowSoloNine(true, 4, n, 24, true));
+    try std.testing.expect(!Runner.allowSoloNine(false, 4, 9, 24, true));
+    try std.testing.expect(!Runner.allowSoloNine(true, 2, 9, 24, true));
+    try std.testing.expect(!Runner.allowSoloNine(true, 4, 9, 8, true));
+    try std.testing.expect(!Runner.allowSoloNine(true, 4, 9, 24, false));
 }

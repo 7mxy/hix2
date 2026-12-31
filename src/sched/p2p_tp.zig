@@ -290,6 +290,8 @@ pub const TpGroup = struct {
     ar_wht6_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ar_wht6_bf16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ar_hier_f16: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
+    allow_wide_mailbox_mhc: bool = false,
+    ar_oneshot_mhc: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
     ar_hier_mhc_f16: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
     hier_mode: util.env.AutoToggle = .auto,
     hier_prefill_mode: util.env.HierPrefillMode = .auto,
@@ -473,12 +475,15 @@ pub const TpGroup = struct {
             }
         }
 
+        self.allow_wide_mailbox_mhc = util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_fuse_wide) orelse "0");
+        const oneshot_mhc = w == 4 and util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_fuse_oneshot) orelse "0");
         const q_prio: hal.QueuePriority = if (prio_queue) .high else .normal;
         for (0..w) |r| {
             const dev: u32 = @intCast(r);
             self.queues[r] = try device.createQueue(dev, q_prio);
             self.sigs[r] = try device.allocSignal(dev);
             const mod = try device.loadHsacoFile(allocator, io, dev, hsaco_dir, "p2p_allreduce.hsaco");
+            if (oneshot_mhc) self.ar_oneshot_mhc[r] = try device.getKernel(mod, "hix2_p2p_tp4_oneshot_mhc_f16");
             self.ar_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_f16");
             self.ar_ti8_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_ti8_f16");
             self.ar_f32[r] = try device.getKernel(mod, "hix2_p2p_allreduce_f32");
@@ -1322,6 +1327,74 @@ pub const TpGroup = struct {
     ) !void {
         var zeros: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         return self.allReduceMhcCombineF16AsyncImpl(zeros[0..self.world], null, res_vas, gates_vas, m_tokens, hidden, res_is_f32, ext_queues, true);
+    }
+
+    /// Only substitute the flat FP16 reduction when no consumer needs delta.
+    /// Complete all fallback checks before submitting to the first peer.
+    pub fn tryOneShotMhc(
+        self: *TpGroup,
+        in_vas: []const u64,
+        res_vas: []const u64,
+        gates_vas: []const u64,
+        m_tokens: usize,
+        hidden: usize,
+        res_is_f32: bool,
+        ext_queues: []const hal.QueueHandle,
+    ) !bool {
+        if (self.world != 4 or self.ar_oneshot_mhc[0] == null or
+            m_tokens < 6 or m_tokens > 18 or hidden != 5120 or self.max_bytes % 16 != 0) return false;
+        const n_elems = m_tokens * hidden;
+        if (n_elems > self.max_bytes / 2 or self.hierWireModeIfActive(.f16, n_elems) != null) return false;
+        const plan = policy.selectAllReduceStrategy(
+            .f16,
+            @intCast(n_elems),
+            self.world,
+            self.max_bytes,
+            false,
+            self.use_ti8,
+            self.has_asymmetric_shards,
+            self.piecewise_mode,
+            self.coded_mode,
+            self.host_mailbox,
+            self.shard_weights[0..self.world],
+        );
+        // The exact two-piece mailbox path sums ranks 0..3 in FP32 and
+        // rounds to half before mHC. Restrict the alternate staging to
+        // symmetric FP16 mailboxes with space for the complete message.
+        if (m_tokens == 6) {
+            if (plan.kernel != .legacy_one_or_two_shot) return false;
+        } else if (!self.allow_wide_mailbox_mhc or !self.host_mailbox or self.has_asymmetric_shards or
+            self.coded_mode != .off or self.piecewise_mode != .auto or plan.kernel != .pipe_exact or
+            plan.n_pieces != 2) return false;
+        if (in_vas.len < 4 or res_vas.len < 4 or gates_vas.len < 4 or ext_queues.len < 4) return error.InvalidArgs;
+        for (0..4) |r| {
+            if (self.ar_oneshot_mhc[r] == null or (in_vas[r] | res_vas[r]) & 15 != 0 or gates_vas[r] & 3 != 0) return false;
+        }
+        const nblocks = pickBlocks(n_elems * 2, self.world);
+        const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
+        self.handoff_seq +%= 1;
+        const held_n = try self.holdAllLinks(ext_queues, false);
+        var released = false;
+        errdefer if (!released) self.releaseAllLinks(ext_queues, held_n) catch {};
+        for (0..self.world) |r| {
+            const args = abi.Hix2P2pAllReduceMhcArgs{
+                .p2p_state_va = self.state_vas[r],
+                .in_va = in_vas[r],
+                .out_va = 0,
+                .res_va = res_vas[r],
+                .gates_va = gates_vas[r],
+                .n_elems = @intCast(n_elems),
+                .n_blocks = nblocks,
+                .hidden = @intCast(hidden),
+                .res_is_f32 = @intFromBool(res_is_f32),
+                .pad = 0,
+                .pad1 = 0,
+            };
+            _ = try self.dispatchCollectiveKernel(r, self.ar_oneshot_mhc[r].?, nblocks, std.mem.asBytes(&args), ext_queues, null, false, slot_idx);
+        }
+        released = true;
+        try self.releaseAllLinks(ext_queues, held_n);
+        return true;
     }
 
     fn allReduceMhcCombineF16AsyncImpl(

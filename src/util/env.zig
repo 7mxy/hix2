@@ -120,6 +120,13 @@ pub const Names = struct {
     pub const ds41_fitq2_overlap_stage: [:0]const u8 = "HIX2_DS41_FITQ2_OVERLAP_STAGE";
     pub const ds41_fitq2_wide_loan: [:0]const u8 = "HIX2_DS41_FITQ2_WIDE_LOAN";
     pub const ds41_fitq2_hot_loan: [:0]const u8 = "HIX2_DS41_FITQ2_HOT_LOAN";
+    pub const ds41_fitq2_solo9: [:0]const u8 = "HIX2_DS41_FITQ2_SOLO9";
+    pub const ds41_fitq2_reference_split: [:0]const u8 = "HIX2_DS41_FITQ2_REFERENCE_SPLIT";
+    pub const ds41_fitq2_fuse_oneshot: [:0]const u8 = "HIX2_DS41_FITQ2_FUSE_ONESHOT";
+    pub const ds41_fitq2_fuse_wide: [:0]const u8 = "HIX2_DS41_FITQ2_FUSE_WIDE";
+    pub const ds41_fitq2_kv_pages_0: [:0]const u8 = "HIX2_DS41_FITQ2_KV_PAGES_0";
+    pub const ds41_fitq2_kv_pages_3: [:0]const u8 = "HIX2_DS41_FITQ2_KV_PAGES_3";
+    pub const ds41_fitq2_kv_loan: [:0]const u8 = "HIX2_DS41_FITQ2_KV_LOAN";
     pub const dsv41_mega: [:0]const u8 = "HIX2_DSV41_MEGA";
     pub const kir_prefetch: [:0]const u8 = "HIX2_KIR_PREFETCH";
     pub const dsv41_prefill_profile: [:0]const u8 = "HIX2_DSV41_PREFILL_PROFILE";
@@ -207,6 +214,13 @@ pub const HIX2_ENV_DOCS = [_]EnvVarDoc{
     .{ .name = Names.ds41_fitq2_overlap_stage, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "1", .description = "Copy routed FITQ2 experts on a separate queue while running the shared expert" },
     .{ .name = Names.ds41_fitq2_wide_loan, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "1", .description = "Expand the FITQ2 hot loan to eight adaptive slots per layer during decode and verification" },
     .{ .name = Names.ds41_fitq2_hot_loan, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "1", .description = "Retain routed cold FITQ2 experts per layer in borrowed prefill VRAM between decode steps" },
+    .{ .name = Names.ds41_fitq2_solo9, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Allow grouped single-sequence nine-row verification with the six-row FP16 MLA split on V620 TP4" },
+    .{ .name = Names.ds41_fitq2_reference_split, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Use the six-row MLA split for eligible seven to nine row FP16 solo verification" },
+    .{ .name = Names.ds41_fitq2_fuse_oneshot, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Fuse TP4 FP16 one-shot all-reduce and mHC for eligible FITQ2 batches" },
+    .{ .name = Names.ds41_fitq2_fuse_wide, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Extend FITQ2 one-shot mHC fusion to eligible two-piece mailbox reductions" },
+    .{ .name = Names.ds41_fitq2_kv_pages_0, .subsystem = .model_deepseek41, .values = "40 digits 0..4", .default_value = "auto", .description = "Rank zero per-layer page counts for borrowed KV contexts" },
+    .{ .name = Names.ds41_fitq2_kv_pages_3, .subsystem = .model_deepseek41, .values = "40 digits 0..4", .default_value = "auto", .description = "Rank three per-layer page counts for borrowed KV contexts" },
+    .{ .name = Names.ds41_fitq2_kv_loan, .subsystem = .model_deepseek41, .values = "0|1|2|3", .default_value = "0", .description = "Lend up to this many idle KV contexts to adaptive FITQ2 experts during TP4 decode. A lent context forgets its previous conversation" },
     .{ .name = Names.dsv41_mega, .subsystem = .model_deepseek41, .values = "auto|1|0", .default_value = "auto", .description = "Persistent Wave32 decode megakernel on DeepSeek-V4.1 RDNA (A/B toggle)" },
     .{ .name = Names.dsv41_prefill_profile, .subsystem = .model_deepseek41, .values = "0|1", .default_value = "0", .description = "Print per-phase chunk latency breakdown (incl. AR1/AR2) for prefill chunks m>=16 (opt-in)" },
     .{ .name = Names.ds41_fitq2_prefill_tile, .subsystem = .model_deepseek41, .values = "32x64|64x128|16x128|64x64|base", .default_value = "64x128 on gfx1030 TP4, else 32x64", .description = "DeepSeek FITQ2 dense prefill tile on gfx1030 TP4 for compatible projections of at least 128 tokens (explicit 32x64/base/16x128/64x64 overrides supported)" },

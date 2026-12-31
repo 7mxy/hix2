@@ -39,16 +39,31 @@ __device__ __forceinline__ uint64_t adaptive_loan_generation(uint64_t generation
     return (1ull << 63u) | ((generation & generation_mask) << 17u);
 }
 
-template <bool HasLoan, bool AdaptiveLoan = false, bool Frequency = false, uint32_t Threads = HIX2_DS41_FITQ2_STAGE_MAX_PAIRS>
+// Slots past the staging bank live in unused KV contexts.
+__device__ __forceinline__ uint64_t kv_loan_page(const Hix2Ds41Fitq2KvLoanArgs& kv, uint32_t extra, uint32_t slot_bytes) {
+    const uint32_t context = extra / HIX2_DS41_FITQ2_KV_LOAN_PER_CONTEXT;
+    const uint32_t page = extra % HIX2_DS41_FITQ2_KV_LOAN_PER_CONTEXT;
+    const uint64_t base = kv.kv_va[context];
+    return base != 0 && page < kv.kv_pages ? base + static_cast<uint64_t>(page) * slot_bytes : 0ull;
+}
+
+template <bool HasLoan, bool AdaptiveLoan = false, bool Frequency = false, uint32_t Threads = HIX2_DS41_FITQ2_STAGE_MAX_PAIRS, bool KvLoan = false>
 __device__ __forceinline__ void prepare_fitq2_decode(const Hix2Ds41Fitq2DecodeStageArgs& args,
-                                                  const Hix2Ds41Fitq2DecodeLoanArgs& loan) {
+                                                  const Hix2Ds41Fitq2DecodeLoanArgs& loan,
+                                                  const Hix2Ds41Fitq2KvLoanArgs* kv = nullptr) {
+    static_assert(!KvLoan || (HasLoan && AdaptiveLoan && !Frequency), "KV pages need the adaptive LRU loan");
+    constexpr uint32_t kMaxSlots = HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS + (KvLoan ? HIX2_DS41_FITQ2_KV_LOAN_SLOTS : 0u);
+    static_assert(kMaxSlots <= Threads, "One lane per cache slot");
+    // Bank slots come first. Their numbers and tags match the plain loan, so
+    // a turn on either path sees the same bank contents.
+    const uint32_t cache_slots = loan.hot_slots + (KvLoan ? HIX2_DS41_FITQ2_KV_LOAN_SLOTS : 0u);
     __shared__ uint32_t count;
     G_CPTR(uint32_t) routes = reinterpret_cast<G_CPTR(uint32_t)>(args.routes_va);
     G_CPTR(Hix2Ds41Fitq2DecodePage) pages = reinterpret_cast<G_CPTR(Hix2Ds41Fitq2DecodePage)>(args.pages_va);
     G_PTR(uint32_t) copy_list = reinterpret_cast<G_PTR(uint32_t)>(args.copy_list_va);
     const uint32_t pair = threadIdx.x;
     if (pair == 0) count = 0;
-    __shared__ uint32_t adaptive_ids[HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS];
+    __shared__ uint32_t adaptive_ids[kMaxSlots];
     if constexpr (AdaptiveLoan) {
         __shared__ uint32_t candidates[Threads];
         uint32_t candidate = HIX2_MOE_SKIP_EID;
@@ -61,7 +76,7 @@ __device__ __forceinline__ void prepare_fitq2_decode(const Hix2Ds41Fitq2DecodeSt
         __syncthreads();
         // One lane per cache slot. Protect hits before ranking victims.
         // A larger priority evicts first. Slot index breaks ties.
-        __shared__ uint32_t priority[HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS];
+        __shared__ uint32_t priority[kMaxSlots];
         __shared__ uint32_t misses[Threads];
         G_PTR(uint64_t) tags = reinterpret_cast<G_PTR(uint64_t)>(loan.tags_va);
         const uint64_t generation = adaptive_loan_generation(loan.generation);
@@ -88,6 +103,30 @@ __device__ __forceinline__ void prepare_fitq2_decode(const Hix2Ds41Fitq2DecodeSt
             }
             __syncthreads();
         }
+        if constexpr (KvLoan) {
+            if (pair >= loan.hot_slots && pair < cache_slots) {
+                const uint32_t extra = pair - loan.hot_slots;
+                uint32_t id = HIX2_MOE_SKIP_EID;
+                uint32_t rank = 0; // a page that is not lent is never a victim
+                if (kv_loan_page(*kv, extra, args.slot_bytes) != 0) {
+                    G_PTR(uint64_t) kv_tags = reinterpret_cast<G_PTR(uint64_t)>(kv->kv_tags_va);
+                    const uint64_t tag = kv_tags[extra];
+                    const uint32_t age = (tag >> 9u) & 255u;
+                    const bool valid = (tag & ~0x1ffffull) ==
+                        adaptive_loan_generation(kv->kv_generation[extra / HIX2_DS41_FITQ2_KV_LOAN_PER_CONTEXT]);
+                    bool hit = false;
+                    if (valid) {
+                        for (uint32_t i = 0; i < args.pairs; ++i)
+                            hit |= candidates[i] == static_cast<uint32_t>(tag & 511u);
+                    }
+                    if (hit) id = tag & 511u;
+                    rank = hit ? 0u : valid ? age + 1u : 257u;
+                    if (valid && !hit && age < 255u) kv_tags[extra] = tag + 512ull;
+                }
+                adaptive_ids[pair] = id;
+                priority[pair] = rank;
+            }
+        }
         if (pair < loan.hot_slots) {
             const uint64_t tag = tags[pair];
             const uint32_t id = tag & 511u;
@@ -108,7 +147,7 @@ __device__ __forceinline__ void prepare_fitq2_decode(const Hix2Ds41Fitq2DecodeSt
         __syncthreads();
         if (pair < args.pairs) {
             bool miss = candidate != HIX2_MOE_SKIP_EID;
-            for (uint32_t slot = 0; slot < loan.hot_slots && miss; ++slot)
+            for (uint32_t slot = 0; slot < cache_slots && miss; ++slot)
                 miss = adaptive_ids[slot] != candidate;
             for (uint32_t prev = 0; prev < pair && miss; ++prev)
                 miss = candidates[prev] != candidate;
@@ -139,9 +178,9 @@ __device__ __forceinline__ void prepare_fitq2_decode(const Hix2Ds41Fitq2DecodeSt
                     }
                 }
             }
-        } else if (pair < loan.hot_slots && priority[pair] != 0u) {
+        } else if (pair < cache_slots && priority[pair] != 0u) {
             uint32_t rank = 0;
-            for (uint32_t i = 0; i < loan.hot_slots; ++i)
+            for (uint32_t i = 0; i < cache_slots; ++i)
                 rank += priority[i] > priority[pair] || (priority[i] == priority[pair] && i < pair);
             for (uint32_t i = 0; i < args.pairs; ++i) {
                 if (misses[i] == HIX2_MOE_SKIP_EID) continue;
@@ -154,7 +193,7 @@ __device__ __forceinline__ void prepare_fitq2_decode(const Hix2Ds41Fitq2DecodeSt
         }
     }
     if constexpr (HasLoan) {
-        if (pair < loan.hot_slots) {
+        if (pair < cache_slots) {
             copy_list[1 + args.stage_slots + pair] = HIX2_MOE_SKIP_EID;
         }
     }
@@ -180,6 +219,19 @@ __device__ __forceinline__ void prepare_fitq2_decode(const Hix2Ds41Fitq2DecodeSt
                             const uint64_t identity = AdaptiveLoan ? previous & ~(255ull << 9u) : previous;
                             if (previous != tag) tags[i] = tag; // reset age on a hit
                             if (identity != tag) copy_list[1 + args.stage_slots + i] = expert;
+                        }
+                    }
+                    if constexpr (KvLoan) {
+                        for (uint32_t extra = 0; extra < HIX2_DS41_FITQ2_KV_LOAN_SLOTS && stage_va == 0; ++extra) {
+                            if (adaptive_ids[loan.hot_slots + extra] != expert) continue;
+                            stage_va = kv_loan_page(*kv, extra, args.slot_bytes);
+                            G_PTR(uint64_t) kv_tags = reinterpret_cast<G_PTR(uint64_t)>(kv->kv_tags_va);
+                            const uint64_t tag = adaptive_loan_generation(
+                                kv->kv_generation[extra / HIX2_DS41_FITQ2_KV_LOAN_PER_CONTEXT]) | expert;
+                            const uint64_t previous = kv_tags[extra];
+                            if (previous != tag) kv_tags[extra] = tag;
+                            if ((previous & ~(255ull << 9u)) != tag)
+                                copy_list[1 + args.stage_slots + loan.hot_slots + extra] = expert;
                         }
                     }
                 }
@@ -216,7 +268,7 @@ __device__ __forceinline__ void prepare_fitq2_decode(const Hix2Ds41Fitq2DecodeSt
             if ((loan.control & HIX2_DS41_FITQ2_STAGE_PROFILE_FLAG) != 0) {
                 uint32_t bytes = 0;
                 for (uint32_t i = 0; i < copied; ++i) bytes += pages[copy_list[1 + i]].bytes;
-                for (uint32_t i = 0; i < loan.hot_slots; ++i) {
+                for (uint32_t i = 0; i < cache_slots; ++i) {
                     const uint32_t expert = copy_list[1 + args.stage_slots + i];
                     if (expert < args.experts) bytes += pages[expert].bytes;
                 }
@@ -228,11 +280,12 @@ __device__ __forceinline__ void prepare_fitq2_decode(const Hix2Ds41Fitq2DecodeSt
 
 template <bool Pipelined = false, int Part = 0>
 __device__ __forceinline__ void copy_fitq2_decode_page(const Hix2Ds41Fitq2DecodeStageArgs& args,
-                                                   uint32_t expert, uint32_t slot) {
+                                                   uint32_t expert, uint32_t slot, uint64_t dest_va = 0) {
     G_CPTR(Hix2Ds41Fitq2DecodePage) pages = reinterpret_cast<G_CPTR(Hix2Ds41Fitq2DecodePage)>(args.pages_va);
     const Hix2Ds41Fitq2DecodePage page = pages[expert];
     G_CPTR(uint4) __restrict__ source = reinterpret_cast<G_CPTR(uint4)>(page.va);
-    G_PTR(uint4) __restrict__ dest = reinterpret_cast<G_PTR(uint4)>(args.scratch_va + static_cast<uint64_t>(slot) * args.slot_bytes);
+    G_PTR(uint4) __restrict__ dest = reinterpret_cast<G_PTR(uint4)>(
+        dest_va != 0 ? dest_va : args.scratch_va + static_cast<uint64_t>(slot) * args.slot_bytes);
     // Each slab packs gate/up first. The first down byte is its qdata.
     uint32_t vectors = page.bytes / sizeof(uint4);
     if constexpr (Part != 0) {
@@ -317,6 +370,20 @@ __device__ __forceinline__ void group24_fitq2_routes(const Hix2Qwen4MoeGroupSmal
     }
     __syncthreads();
     if (p == 0) *reinterpret_cast<G_PTR(uint32_t)>(args.num_uniq_va) = count;
+}
+
+template <int Part = 0>
+__device__ __forceinline__ void copy_fitq2_kv_loan(const Hix2Ds41Fitq2KvLoanArgs& args) {
+    const uint32_t slot = blockIdx.x;
+    const uint32_t bank = args.loan.stage.stage_slots + args.loan.hot_slots;
+    if (slot < bank) {
+        copy_fitq2_loan<false, Part>(args.loan);
+        return;
+    }
+    const uint32_t expert = reinterpret_cast<G_CPTR(uint32_t)>(args.loan.stage.copy_list_va)[1 + slot];
+    if (expert == HIX2_MOE_SKIP_EID) return;
+    const uint64_t dest = kv_loan_page(args, slot - bank, args.loan.stage.slot_bytes);
+    if (dest != 0) copy_fitq2_decode_page<false, Part>(args.loan.stage, expert, 0, dest);
 }
 
 } // namespace hix2_kir

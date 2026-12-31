@@ -359,6 +359,10 @@ pub const Qwen4Kernels = struct {
     qsa_attn_prefill_split_rkv_4b: ?hal.KernelDesc = null,
     qsa_attn_prefill_rkv_hi4: ?hal.KernelDesc = null,
     qsa_attn_prefill_split_rkv_hi4: ?hal.KernelDesc = null,
+    qsa_attn_2tok_rkv_8b: ?hal.KernelDesc = null,
+    qsa_attn_2tok_rkv_6b: ?hal.KernelDesc = null,
+    qsa_attn_2tok_rkv_5b: ?hal.KernelDesc = null,
+    qsa_attn_2tok_rkv_4b: ?hal.KernelDesc = null,
     qsa_tail_warmup: hal.KernelDesc,
     qsa_miss_plan: hal.KernelDesc,
     qsa_kv_resolve_meta: hal.KernelDesc,
@@ -885,6 +889,10 @@ fn loadQwen4KernelsMetal(
     k.qsa_attn_prefill_split_rkv_4b = device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_prefill_split_rkv_4b") catch null;
     k.qsa_attn_prefill_rkv_hi4 = device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_prefill_rkv_hi4") catch null;
     k.qsa_attn_prefill_split_rkv_hi4 = device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_prefill_split_rkv_hi4") catch null;
+    k.qsa_attn_2tok_rkv_8b = device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_2tok_rkv_8b") catch null;
+    k.qsa_attn_2tok_rkv_6b = device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_2tok_rkv_6b") catch null;
+    k.qsa_attn_2tok_rkv_5b = device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_2tok_rkv_5b") catch null;
+    k.qsa_attn_2tok_rkv_4b = device.getKernel(q4m_mod, "hix2_qwen4_qsa_attn_2tok_rkv_4b") catch null;
     k.router_topk8 = try device.getKernel(q4m_mod, "hix2_qwen4_router_topk8_f32");
     k.router_logits = device.getKernel(q4m_mod, "hix2_qwen4_router_logits_f32") catch std.mem.zeroes(hal.KernelDesc);
     k.router_logits_m8 = device.getKernel(q4m_mod, "hix2_qwen4_router_logits_m8_f32") catch null;

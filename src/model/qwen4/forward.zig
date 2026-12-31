@@ -5302,6 +5302,16 @@ pub fn submitQsaAttnExResPatched(
     );
 }
 
+pub fn qsaRkv2TokKernel(k: *const types.Qwen4Kernels, mode: KvPagerMod.KvCacheMode) ?hal.KernelDesc {
+    return switch (mode) {
+        .hi2_8b => k.qsa_attn_2tok_rkv_8b,
+        .hi2_6b => k.qsa_attn_2tok_rkv_6b,
+        .hi2_5b => k.qsa_attn_2tok_rkv_5b,
+        .hi2_4b, .hi4_kv => k.qsa_attn_2tok_rkv_4b,
+        .fp16, .int8_per32, .fp8_e4m3, .fp8_e5m2 => null,
+    };
+}
+
 pub fn qsaRkvPrefillKernelPair(k: *const types.Qwen4Kernels, mode: KvPagerMod.KvCacheMode) ?struct { attn: hal.KernelDesc, split: hal.KernelDesc } {
     return switch (mode) {
         .hi2_8b => .{ .attn = k.qsa_attn_prefill_rkv_8b orelse return null, .split = k.qsa_attn_prefill_split_rkv_8b orelse return null },
@@ -9523,12 +9533,16 @@ pub fn submitLayerQsa(
 
             const use_sparse_eff_pf: u32 = (use_sparse_i & abi.HIX2_QSA_ATTN_SPARSE_BIT) |
                 (if (isSoloSpecBidirActive(self)) abi.HIX2_QSA_ATTN_BIDIR_BIT else 0);
+            const q2_k_opt: ?hal.KernelDesc = if (self.cfg.kv_mode == .fp16)
+                (if (rk.k.qsa_attn_2tok.symbol_ptr != 0) rk.k.qsa_attn_2tok else null)
+            else
+                qsaRkv2TokKernel(rk.k, self.cfg.kv_mode);
             if (rk.k.is_metal and use_sparse_i != 0 and !isSoloSpecBidirActive(self) and
                 items.len == 1 and len_i >= 8 and graph_cap == null and
                 h_kv > 0 and h_q == h_kv * 8 and D == 256 and i_comp > 0 and max_sel > 0 and max_sel <= 512 and
-                self.cfg.kv_mode == .fp16 and
+                q2_k_opt != null and
                 self.device.gpuInfo(@intCast(rk.dev_idx)).has_nax and
-                rk.k.qsa_union_2tok.symbol_ptr != 0 and rk.k.qsa_attn_2tok.symbol_ptr != 0)
+                rk.k.qsa_union_2tok.symbol_ptr != 0)
             {
                 const n_grp: u32 = (len_i + 1) / 2;
                 const max_u: u32 = max_sel * 2;
@@ -9592,7 +9606,7 @@ pub fn submitLayerQsa(
                             .kv_mode = @backingInt(self.cfg.kv_mode),
                             .kv_res_va = attn_res_va,
                         };
-                        try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_2tok, .{ g_take, h_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&q2_args), null, q_pipe);
+                        try self.device.submitKernelEx(rk.q, q2_k_opt.?, .{ g_take, h_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&q2_args), null, q_pipe);
                         g_off += g_take;
                     }
                     first_attn = false;

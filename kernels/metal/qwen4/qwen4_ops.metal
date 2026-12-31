@@ -8225,3 +8225,334 @@ DEFINE_QSA_RKV_SUITE(5b,  6u, 4u, false)
 DEFINE_QSA_RKV_SUITE(4b,  4u, 4u, false)
 DEFINE_QSA_RKV_SUITE(hi4, 4u, 4u, true)
 #undef DEFINE_QSA_RKV_SUITE
+
+
+// ===========================================================================
+// 2-token (BM=16, BN=128, BK=256) Metal 4 NAX GQA-8 sparse prefill for HI2-KV
+// Reuses hix2_qwen4_qsa_union_2tok and hix2_metal_rkv_gqa.h decode/FWHT32.
+// Q is FWHT32-rotated once on stage into tg_q; K/V decode directly in the
+// FWHT32 domain into tg_kv; inverse FWHT32 runs once in FP32 via tg_kv alias.
+// ===========================================================================
+#if HIX2_METAL_HAS_NAX
+struct Qsa2TokRkvLds {
+    half tg_q[16 * 256];     // 8 KiB
+    half tg_kv[32 * 256];    // 16 KiB (aliased as float[16 * 256] in epilogue)
+    float tg_s[16 * 32];     // 2 KiB
+    half tg_p[16 * 32];      // 1 KiB
+    float tg_alpha[16];      // 64 B
+    float tg_inv_l[16];      // 64 B
+    uint32_t tg_pb[32];      // 128 B
+    uint32_t tg_ps[32];      // 128 B
+    uint32_t tg_kp[32];      // 128 B
+    uint8_t tg_m2[32];       // 32 B
+};
+
+template <uint32_t KBits, uint32_t VBits>
+static inline void qsa_attn_2tok_rkv_impl(
+    constant Hix2Qwen4QsaAttnArgs& args,
+    uint3 bg,
+    uint tid,
+    threadgroup Qsa2TokRkvLds& lds) {
+    const uint grp = bg.x;
+    const uint t0 = grp * 2u;
+    const uint kh = bg.y;
+    const uint M = args.m_tokens;
+    if (t0 >= M || kh >= args.num_kv_heads || args.head_dim != 256u ||
+        args.compress_ratio == 0u || args.block_size == 0u) return;
+
+    const uint R = args.compress_ratio;
+    const uint u_cnt = min(reinterpret_cast<const device uint32_t*>(args.sel_counts_va)[grp], args.max_sel_blocks);
+    const device uint32_t* ub = reinterpret_cast<const device uint32_t*>(args.sel_blocks_va) + uint64_t(grp) * args.max_sel_blocks;
+    const uint sel_items = u_cnt * R;
+    const uint g_cnt = min(2u, M - t0);
+    const uint p_min = args.pos_start + t0;
+    const uint p_max = min(args.pos_start + t0 + g_cnt - 1u, args.seq_len_total > 0u ? (args.seq_len_total - 1u) : 0u);
+    const uint min_tail = ((p_min + 1u) / R) * R;
+    const uint max_end = min(p_max + 1u, args.seq_len_total);
+    const uint tail_len = (max_end > min_tail) ? (max_end - min_tail) : 0u;
+    const uint total_items = sel_items + tail_len;
+
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint g_in_b = lane >> 3;
+    const uint tl = lane & 7u;
+
+    constexpr uint32_t kKBytes = hix2_metal::rkv_gqa_rec_bytes<KBits, 256u>();
+    constexpr uint32_t kVBytes = hix2_metal::rkv_gqa_rec_bytes<VBits, 256u>();
+    const uint64_t pool_recs = uint64_t(args.num_kv_heads) * args.block_size;
+    const uint64_t blk_bytes = pool_recs * (kKBytes + kVBytes);
+    const uint64_t v_blk_off = pool_recs * kKBytes;
+    const device uint32_t* bt = reinterpret_cast<const device uint32_t*>(args.block_table_va);
+    const device int32_t* kv_res = (args.kv_res_va != 0ull)
+        ? reinterpret_cast<const device int32_t*>(args.kv_res_va)
+        : nullptr;
+    const device uint8_t* kv_pool = reinterpret_cast<const device uint8_t*>(args.kv_pool_va);
+    const device uint16_t* q_base = reinterpret_cast<const device uint16_t*>(args.q_va);
+    const float scale_log2 = args.attn_scale * HIX2_LOG2E;
+
+    threadgroup half* tg_q = lds.tg_q;
+    threadgroup half* tg_kv = lds.tg_kv;
+    threadgroup float* tg_s = lds.tg_s;
+    threadgroup half* tg_p = lds.tg_p;
+    threadgroup float* tg_alpha = lds.tg_alpha;
+    threadgroup float* tg_inv_l = lds.tg_inv_l;
+    threadgroup uint32_t* tg_pb = lds.tg_pb;
+    threadgroup uint32_t* tg_ps = lds.tg_ps;
+    threadgroup uint32_t* tg_kp = lds.tg_kp;
+    threadgroup uint8_t* tg_m2 = lds.tg_m2;
+
+    // Stage Q[16, 256] in FWHT32-rotated domain (exact match to qsa_rkv_attn_impl).
+    threadgroup uint2* tg_q_u2 = reinterpret_cast<threadgroup uint2*>(tg_q);
+    #pragma unroll
+    for (uint j = 0u; j < 2u; ++j) {
+        const uint r = wave + j * 8u;
+        const uint q_t = t0 + (r >> 3);
+        const uint q_h = kh * 8u + (r & 7u);
+        const bool q_ok = (q_t < M);
+        const uint64_t q_row_off = (uint64_t(q_t) * args.num_q_heads + q_h) * 256u;
+        #pragma unroll
+        for (uint b = 0u; b < 2u; ++b) {
+            uint2 out_q = uint2(0u, 0u);
+            if (q_ok) {
+                const uint2 qp = *reinterpret_cast<const device uint2*>(q_base + q_row_off + b * 128u + lane * 4u);
+                const float4 qv = hix2_metal::rkv_unpack_u2_f4(qp);
+                float q0 = qv.x, q1 = qv.y, q2 = qv.z, q3 = qv.w;
+                hix2_metal::rkv_fwht32_fwd_b4(q0, q1, q2, q3, b * 4u + g_in_b, lane);
+                out_q = uint2(hix2_metal::rkv_gqa_pack_h2(q0, q1), hix2_metal::rkv_gqa_pack_h2(q2, q3));
+            }
+            tg_q_u2[r * 64u + b * 32u + lane] = out_q;
+        }
+    }
+
+    using PvSpec = hix2_metal::KirMetalNaxTileSpec<16, 128, 32, 8, half, half, float, false, false, true, 1, 0>;
+    using TgMat = metal::tensor<threadgroup half, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 256, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroups<8>> qk_op;
+    PvSpec::op_type pv_op;
+    auto qk_cT = qk_op.get_destination_cooperative_tensor<TgMat, TgMat, float>();
+    auto pv_cT0 = pv_op.get_destination_cooperative_tensor<PvSpec::tg_tensor_a, PvSpec::tg_tensor_b, float>();
+    auto pv_cT1 = pv_op.get_destination_cooperative_tensor<PvSpec::tg_tensor_a, PvSpec::tg_tensor_b, float>();
+    constexpr int PV_CAP = (16 * 128) / 256;
+    uint8_t pv_lm[PV_CAP];
+    #pragma unroll
+    for (uint16_t i = 0u; i < PV_CAP; ++i) {
+        if (pv_cT0.is_valid_element(i)) {
+            pv_cT0[i] = 0.0f;
+            pv_cT1[i] = 0.0f;
+            pv_lm[i] = uint8_t(pv_cT0.get_multidimensional_index(i)[1]);
+        } else {
+            pv_lm[i] = 0u;
+        }
+    }
+
+    float m_cur[2] = { -1.0e30f, -1.0e30f };
+    float l_cur[2] = { 0.0f, 0.0f };
+    TgMat tQ(tg_q, metal::dextents<int32_t, 2>(256, 16), metal::array<int32_t, 2>{1, 256});
+    TgMat tK(tg_kv, metal::dextents<int32_t, 2>(256, 32), metal::array<int32_t, 2>{1, 256});
+    TgMat tP(tg_p, metal::dextents<int32_t, 2>(32, 16), metal::array<int32_t, 2>{1, 32});
+    TgMat tV0(tg_kv, metal::dextents<int32_t, 2>(128, 32), metal::array<int32_t, 2>{1, 256});
+    TgMat tV1(tg_kv + 128u, metal::dextents<int32_t, 2>(128, 32), metal::array<int32_t, 2>{1, 256});
+
+    auto resolve_meta = [&](uint base_idx) {
+        if (tid < 32u) {
+            uint32_t pb_c = 0u;
+            uint32_t ps_c = 0u;
+            uint32_t kp_c = 0xFFFFFFFFu;
+            uint8_t m2 = 0u;
+            const uint idx = base_idx + tid;
+            if (idx < total_items) {
+                if (idx < sel_items) {
+                    const uint32_t ue = ub[idx / R];
+                    kp_c = (ue >> 2) * R + (idx % R);
+                    m2 = uint8_t(ue & 3u);
+                } else {
+                    kp_c = min_tail + (idx - sel_items);
+                    m2 = 0x83u;
+                }
+                if (kp_c < args.seq_len_total) {
+                    uint32_t blk_c = bt[kp_c / args.block_size];
+                    if (kv_res != nullptr) {
+                        const int32_t mapped = kv_res[blk_c];
+                        if (mapped < 0) m2 = 0u;
+                        else blk_c = uint32_t(mapped);
+                    }
+                    pb_c = blk_c;
+                    ps_c = kp_c % args.block_size;
+                } else {
+                    m2 = 0u;
+                }
+            }
+            tg_pb[tid] = pb_c;
+            tg_ps[tid] = ps_c;
+            tg_kp[tid] = kp_c;
+            tg_m2[tid] = m2;
+        }
+    };
+    resolve_meta(0u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup uint2* tg_kv_u2 = reinterpret_cast<threadgroup uint2*>(tg_kv);
+    for (uint base_idx = 0u; base_idx < total_items; base_idx += 32u) {
+        uint32_t pb_r[4];
+        uint32_t ps_r[4];
+        bool ok_r[4];
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint r = wave + j * 8u;
+            ok_r[j] = (tg_m2[r] != 0u);
+            pb_r[j] = tg_pb[r];
+            ps_r[j] = tg_ps[r];
+            uint2 h0 = uint2(0u, 0u), h1 = uint2(0u, 0u);
+            if (ok_r[j]) {
+                const uint64_t intra = uint64_t(kh) * args.block_size + ps_r[j];
+                const device uint8_t* k_rec = kv_pool + uint64_t(pb_r[j]) * blk_bytes + intra * kKBytes;
+                uint32_t kw0 = 0u, kw1 = 0u;
+                float ksc0 = 0.0f, ksc1 = 0.0f;
+                hix2_metal::rkv_decode_x4_i8_dev<KBits, 256u>(k_rec, g_in_b, tl, kw0, ksc0);
+                hix2_metal::rkv_decode_x4_i8_dev<KBits, 256u>(k_rec, 4u + g_in_b, tl, kw1, ksc1);
+                h0 = hix2_metal::rkv_i8x4_to_h2_pair<KBits>(kw0, ksc0);
+                h1 = hix2_metal::rkv_i8x4_to_h2_pair<KBits>(kw1, ksc1);
+            }
+            tg_kv_u2[r * 64u + lane] = h0;
+            tg_kv_u2[r * 64u + 32u + lane] = h1;
+        }
+        const uint32_t kp_l = tg_kp[lane];
+        const uint8_t m2_l = tg_m2[lane];
+        const bool is_tail_l = (m2_l & 0x80u) != 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint16_t i = 0u; i < qk_cT.get_capacity(); ++i) {
+            if (qk_cT.is_valid_element(i)) qk_cT[i] = 0.0f;
+        }
+        qk_op.run(tQ, tK, qk_cT);
+        #pragma unroll
+        for (uint16_t i = 0u; i < qk_cT.get_capacity(); ++i) {
+            if (qk_cT.is_valid_element(i)) {
+                auto cd = qk_cT.get_multidimensional_index(i);
+                tg_s[uint32_t(cd[1]) * 32u + uint32_t(cd[0])] = qk_cT[i];
+            }
+        }
+
+        // Prefetch & decode V[32, 256] into registers while QK finishes writing tg_s.
+        uint2 vh0[4], vh1[4];
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            if (ok_r[j]) {
+                const uint64_t intra = uint64_t(kh) * args.block_size + ps_r[j];
+                const device uint8_t* v_rec = kv_pool + uint64_t(pb_r[j]) * blk_bytes + v_blk_off + intra * kVBytes;
+                uint32_t vw0 = 0u, vw1 = 0u;
+                float vsc0 = 0.0f, vsc1 = 0.0f;
+                hix2_metal::rkv_decode_x4_i8_dev<VBits, 256u>(v_rec, g_in_b, tl, vw0, vsc0);
+                hix2_metal::rkv_decode_x4_i8_dev<VBits, 256u>(v_rec, 4u + g_in_b, tl, vw1, vsc1);
+                vh0[j] = hix2_metal::rkv_i8x4_to_h2_pair<VBits>(vw0, vsc0);
+                vh1[j] = hix2_metal::rkv_i8x4_to_h2_pair<VBits>(vw1, vsc1);
+            } else {
+                vh0[j] = uint2(0u, 0u);
+                vh1[j] = uint2(0u, 0u);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint g = 0u; g < 2u; ++g) {
+            const uint r = wave * 2u + g;
+            const uint tg = r >> 3;
+            const uint p_r = args.pos_start + t0 + tg;
+            const uint ts_r = ((p_r + 1u) / R) * R;
+            const bool vld = (tg < g_cnt) && ((m2_l & (1u << tg)) != 0u) && (kp_l <= p_r) && (!is_tail_l || kp_l >= ts_r);
+            const float s_log2 = vld ? (tg_s[r * 32u + lane] * scale_log2) : -1.0e30f;
+            const float row_max = simd_max(s_log2);
+            float alpha = 1.0f;
+            float p_w = 0.0f;
+            if (row_max > -1.0e29f) {
+                const float m_new = max(m_cur[g], row_max);
+                alpha = (m_cur[g] > -1.0e29f) ? exp2(m_cur[g] - m_new) : 0.0f;
+                p_w = vld ? exp2(s_log2 - m_new) : 0.0f;
+                l_cur[g] = fma(l_cur[g], alpha, simd_sum(p_w));
+                m_cur[g] = m_new;
+            }
+            tg_p[r * 32u + lane] = half(p_w);
+            if (lane == 0u) tg_alpha[r] = alpha;
+        }
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint r = wave + j * 8u;
+            tg_kv_u2[r * 64u + lane] = vh0[j];
+            tg_kv_u2[r * 64u + 32u + lane] = vh1[j];
+        }
+        if (base_idx + 32u < total_items) resolve_meta(base_idx + 32u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint16_t i = 0u; i < PV_CAP; ++i) {
+            if (!pv_cT0.is_valid_element(i)) continue;
+            const float a_r = tg_alpha[pv_lm[i]];
+            pv_cT0[i] *= a_r;
+            pv_cT1[i] *= a_r;
+        }
+        pv_op.run(tP, tV0, pv_cT0);
+        pv_op.run(tP, tV1, pv_cT1);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma unroll
+    for (uint g = 0u; g < 2u; ++g) {
+        if (lane == 0u) tg_inv_l[wave * 2u + g] = (l_cur[g] > 0.0f) ? (1.0f / l_cur[g]) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Reuse dead tg_kv[32*256 half = 16 KiB] as FP32 tg_o[16*256] for exact inverse FWHT32.
+    threadgroup float* tg_o = reinterpret_cast<threadgroup float*>(tg_kv);
+    #pragma unroll
+    for (uint16_t i = 0u; i < PV_CAP; ++i) {
+        if (!pv_cT0.is_valid_element(i)) continue;
+        auto coord = pv_cT0.get_multidimensional_index(i);
+        const uint r = uint(coord[1]);
+        const uint d0 = uint(coord[0]);
+        const float inv_l = tg_inv_l[r];
+        tg_o[r * 256u + d0] = pv_cT0[i] * inv_l;
+        tg_o[r * 256u + 128u + d0] = pv_cT1[i] * inv_l;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const device uint16_t* gate_base = reinterpret_cast<const device uint16_t*>(args.gate_va);
+    device uint16_t* out_base = reinterpret_cast<device uint16_t*>(args.out_va);
+    threadgroup const float4* tg_o_f4 = reinterpret_cast<threadgroup const float4*>(tg_o);
+    #pragma unroll
+    for (uint j = 0u; j < 2u; ++j) {
+        const uint r = wave + j * 8u;
+        const uint tg = r >> 3;
+        if (tg >= g_cnt) continue;
+        const uint qh = kh * 8u + (r & 7u);
+        const uint64_t q_off = (uint64_t(t0 + tg) * args.num_q_heads + qh) * 256u;
+        #pragma unroll
+        for (uint b = 0u; b < 2u; ++b) {
+            const float4 ov = tg_o_f4[r * 64u + b * 32u + lane];
+            float o0 = ov.x, o1 = ov.y, o2 = ov.z, o3 = ov.w;
+            hix2_metal::rkv_fwht32_inv_b4(o0, o1, o2, o3, b * 4u + g_in_b, lane);
+            const uint d = b * 128u + lane * 4u;
+            const float4 gf = hix2_metal::rkv_unpack_u2_f4(*reinterpret_cast<const device uint2*>(gate_base + q_off + d));
+            *reinterpret_cast<device uint2*>(out_base + q_off + d) = uint2(
+                hix2_metal::rkv_gqa_pack_h2(o0 / (1.0f + exp(-gf.x)), o1 / (1.0f + exp(-gf.y))),
+                hix2_metal::rkv_gqa_pack_h2(o2 / (1.0f + exp(-gf.z)), o3 / (1.0f + exp(-gf.w))));
+        }
+    }
+}
+
+#define DEFINE_QSA_2TOK_RKV(SUFFIX, KBITS, VBITS)                             \
+kernel void hix2_qwen4_qsa_attn_2tok_rkv_##SUFFIX(                            \
+    constant Hix2Qwen4QsaAttnArgs& args [[buffer(0)]],                        \
+    uint3 bg [[threadgroup_position_in_grid]],                                \
+    uint tid [[thread_index_in_threadgroup]]) {                               \
+    threadgroup Qsa2TokRkvLds lds;                                            \
+    qsa_attn_2tok_rkv_impl<KBITS, VBITS>(args, bg, tid, lds);                 \
+}
+
+DEFINE_QSA_2TOK_RKV(8b, 8u, 8u)
+DEFINE_QSA_2TOK_RKV(6b, 6u, 6u)
+DEFINE_QSA_2TOK_RKV(5b, 6u, 4u)
+DEFINE_QSA_2TOK_RKV(4b, 4u, 4u)
+#undef DEFINE_QSA_2TOK_RKV
+#endif

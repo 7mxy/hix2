@@ -75,17 +75,20 @@ pub const Overrides = struct {
         if (std.mem.eql(u8, flag, "--max-active-seqs")) self.slots = true;
     }
 
-    pub fn apply(self: Overrides, c: anytype, out: anytype) !void {
+    pub fn apply(self: Overrides, c: anytype, out: anytype, native_d7: bool) !void {
         if (c.fitq2_preset == .off) return;
         if (c.backend_kind != .kfd_aql or c.pp_world != 1 or (c.tp_world_opt orelse 4) != 4) {
             try out.print("The V620 TP4 preset requires KFD, --tp 4 and --pp 1.\n", .{});
             return error.InvalidArgs;
         }
-        if (nativeD7()) {
+        if (native_d7) {
             if (c.fitq2_preset != .c1 or c.speculator_mode != .auto or c.mtp_model_spec != null or c.mtp_steps_explicit) {
                 try out.print("Native D7 requires the C1 preset. Omit --mtp-model and --mtp-steps.\n", .{});
                 return error.InvalidArgs;
             }
+            // The target-only span planner does not budget for the D7 arenas.
+            // At chunk 4096, span 8 would reserve an extra 2568 MiB per rank.
+            if (c.prefill_span_opt == null) c.prefill_span_opt = 1;
         } else if ((c.speculator_mode != .auto and c.speculator_mode != .dspark) or c.mtp_model_spec == null) {
             try out.print("The V620 TP4 preset requires --mtp-model with a DSpark companion.\n", .{});
             return error.InvalidArgs;
@@ -99,7 +102,7 @@ pub const Overrides = struct {
         if (!self.sdma) c.sdma_enabled = true;
         if (!self.utilization) c.gpu_mem_util = 0.98;
         if (!self.slots) c.max_active_seqs = 4;
-        c.speculator_mode = if (nativeD7()) .none else .dspark;
+        c.speculator_mode = if (native_d7) .none else .dspark;
         if (!c.mtp_steps_explicit) c.mtp_steps = .k5;
     }
 };

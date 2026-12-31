@@ -30,6 +30,8 @@ HIX2_DS41_FITQ2_D7_DIR="$PACK" ./zig-out/bin/hix2 serve "$MODEL" --offline \
   --hsaco-dir ./zig-out/hsaco --preset ds41-fitq2-v620-tp4-c1
 ```
 
+D7 defaults to `--prefill-span 1` to leave space for the draft weights. Larger spans allocate extra prefill buffers and may prevent D7 from loading. Explicit span settings take precedence.
+
 Check for `[d7-native] KFD standalone ready`. Omit `--mtp-model` and `--mtp-steps`. Send one request with temperature zero and a limit of 1 through 512 generated tokens. Keep the C1 request defaults. Stop the server after the response. Concurrent requests, repeats, sampling and shorter or longer tokenized prompts are unsupported.
 
 Full-depth prefill remains the default. Adding `--approx-prefill` can change the generated text. Keep that setting identical for separate control runs. This path has no bitwise parity guarantee with the PyTorch drafter. Validate proposals, acceptance, generated token IDs, target verification time and clean shutdown independently.

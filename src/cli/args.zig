@@ -1481,7 +1481,7 @@ pub fn applyArgs(c: *CliConfig, arg_it: anytype, out: anytype) !void {
                 try out.print("Depth 5 requires --preset ds41-fitq2-v620-tp4.\n", .{});
                 return error.InvalidArgs;
             }
-            try preset_overrides.apply(c, out);
+            try preset_overrides.apply(c, out, util_mod.env.fitq2_preset.nativeD7());
         },
         .@"tune-experts" => {
             if (c.model_spec == null or c.model_spec.?.len == 0) {
@@ -3418,6 +3418,21 @@ test "V620 preset applies only to serve and preserves explicit options in either
     try std.testing.expectEqualStrings("1", preset.fallback(c.fitq2_preset, "HIX2_DS41_FITQ2_GROUPED_VERIFY").?);
     try std.testing.expect(preset.fallback(.off, "HIX2_DS41_FITQ2_GROUPED_VERIFY") == null);
     try std.testing.expect(preset.active == .off);
+}
+
+test "D7 leaves room for draft weights and respects explicit prefill spans" {
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const opts: util_mod.env.fitq2_preset.Overrides = .{};
+    for ([_]?usize{ null, 0, 1, 4, 8 }) |span| {
+        var c = CliConfig{ .backend_kind = .kfd_aql, .fitq2_preset = .c1, .prefill_span_opt = span };
+        try opts.apply(&c, &w, true);
+        try std.testing.expectEqual(span orelse 1, c.prefill_span_opt.?);
+        try std.testing.expect(c.speculator_mode == .none and c.moe_offload_pct.? == 79);
+    }
+    var spark = CliConfig{ .backend_kind = .kfd_aql, .fitq2_preset = .c1, .mtp_model_spec = "draft" };
+    try opts.apply(&spark, &w, false);
+    try std.testing.expect(spark.prefill_span_opt == null and spark.speculator_mode == .dspark);
 }
 
 test "V620 preset rejects unknown, repeated and conflicting options" {

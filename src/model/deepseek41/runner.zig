@@ -4239,7 +4239,12 @@ pub const Runner = struct {
                 const fitq = if (rk.engram_fitq2) |*state| state else return error.MissingFitq2Kernels;
                 const input_cols = n_cols * el.embed_head_dim;
                 if (matrix.desc.k_cols != input_cols) return error.InvalidFitq2ProjectionShape;
-                return matrix.submit(self.device, rk.q, &fitq.kernels, fitq.scratch, raw_q_sl.va, input_cols, dst_kv_va, matrix.desc.r_total, m_tokens, .{ .flush_doorbell = false });
+                // Engram WKV bypasses configureFitq2Proj. Its Plain8 rows
+                // must also follow the one-token reduction during verification.
+                // Leave the layer's persistent projection unchanged.
+                var projection = matrix;
+                projection.greedy_order = self.fitq2_ordered_verify;
+                return projection.submit(self.device, rk.q, &fitq.kernels, fitq.scratch, raw_q_sl.va, input_cols, dst_kv_va, matrix.desc.r_total, m_tokens, .{ .flush_doorbell = false });
             },
             .mxfp => |matrix| matrix,
         };

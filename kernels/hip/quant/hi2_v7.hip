@@ -3271,101 +3271,96 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                 }
             }
 
-            const bool rt_ok = (b_rt < n_rt);
-            if constexpr (kMode == 17 || kMode == 18 || kMode == 38 || kMode == 9 || kMode == 0 || kMode == 1) {
+            const bool rt_ok = (hix2_readfirst_u32(b_rt < n_rt ? 1u : 0u) != 0u);
+            const bool full_kt = rt_ok && (kt0 + 3u < n_kt);
+            if constexpr (kMode == 17 || kMode == 18 || kMode == 38 || kMode == 9 || kMode == 1) {
                 auto decode_lo = [&](uint32_t w, uint32_t& q03, uint32_t& q47) __attribute__((always_inline)) {
                     if constexpr (kMode == 17) hix2_v6_decode_cid17_pre(lane, w, q03, q47);
                     else if constexpr (kMode == 18) hix2_v6_decode_cid18_pre(lane, w, q03, q47);
                     else if constexpr (kMode == 38) v7_decode_cid38_pre(lane, w, q03, q47);
                     else if constexpr (kMode == 9) hix2_v6_decode_cid9_pre(lane, w, q03, q47);
-                    else if constexpr (kMode == 0) v7_decode_v6_p3sum_from_w(cid, lane, w, q03, q47);
                     else v7_decode_v6_tri_from_w(cid, lane, w, 0u, q03, q47);
                 };
-                if constexpr (FusedUnrot128) {
-                    #pragma unroll
-                    for (uint32_t kb = 0u; kb < 4u; kb += 2u) {
-                        uint32_t wc[2];
+                if (full_kt) {
+                    if constexpr (FusedUnrot128) {
                         #pragma unroll
-                        for (uint32_t j = 0u; j < 2u; ++j) {
-                            const uint32_t kt = kt0 + kb + j;
-                            wc[j] = (rt_ok && kt < n_kt)
-                                ? v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt, b_rt, n_rt, lane)
-                                : 0u;
+                        for (uint32_t kb = 0u; kb < 4u; kb += 2u) {
+                            uint32_t wc[2];
+                            #pragma unroll
+                            for (uint32_t j = 0u; j < 2u; ++j) {
+                                wc[j] = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt0 + kb + j, b_rt, n_rt, lane);
+                            }
+                            #pragma unroll
+                            for (uint32_t j = 0u; j < 2u; ++j) {
+                                uint32_t q03 = 0u, q47 = 0u;
+                                decode_lo(wc[j], q03, q47);
+                                smem.gemm.sB.store_col_pair(((kb + j) << 2) + (b_kh << 1), b_row, q03, q47);
+                            }
+                        }
+                    } else {
+                        uint32_t wc[4];
+                        #pragma unroll
+                        for (uint32_t j = 0u; j < 4u; ++j) {
+                            wc[j] = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt0 + j, b_rt, n_rt, lane);
                         }
                         #pragma unroll
-                        for (uint32_t j = 0u; j < 2u; ++j) {
+                        for (uint32_t j = 0u; j < 4u; ++j) {
                             uint32_t q03 = 0u, q47 = 0u;
-                            if (rt_ok && (kt0 + kb + j) < n_kt) {
-                                decode_lo(wc[j], q03, q47);
-                            }
-                            const uint32_t kk = ((kb + j) << 2) + (b_kh << 1);
-                            smem.gemm.sB.store_col_pair(kk, b_row, q03, q47);
+                            decode_lo(wc[j], q03, q47);
+                            smem.gemm.sB.store_col_pair((j << 2) + (b_kh << 1), b_row, q03, q47);
                         }
                     }
                 } else {
-                    uint32_t wc[4];
-                    #pragma unroll
-                    for (uint32_t j = 0u; j < 4u; ++j) {
-                        const uint32_t kt = kt0 + j;
-                        wc[j] = (rt_ok && kt < n_kt)
-                            ? v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt, b_rt, n_rt, lane)
-                            : 0u;
-                    }
                     #pragma unroll
                     for (uint32_t j = 0u; j < 4u; ++j) {
                         uint32_t q03 = 0u, q47 = 0u;
                         if (rt_ok && (kt0 + j) < n_kt) {
-                            decode_lo(wc[j], q03, q47);
+                            const uint32_t wc = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt0 + j, b_rt, n_rt, lane);
+                            decode_lo(wc, q03, q47);
                         }
-                        const uint32_t kk = (j << 2) + (b_kh << 1);
-                        smem.gemm.sB.store_col_pair(kk, b_row, q03, q47);
+                        smem.gemm.sB.store_col_pair((j << 2) + (b_kh << 1), b_row, q03, q47);
                     }
                 }
             } else if constexpr (kMode == 2) {
-                if constexpr (FusedUnrot128) {
-                    #pragma unroll
-                    for (uint32_t kb = 0u; kb < 4u; kb += 2u) {
-                        uint32_t w_lo[2], w_hi[2];
+                if (full_kt) {
+                    if constexpr (FusedUnrot128) {
                         #pragma unroll
-                        for (uint32_t j = 0u; j < 2u; ++j) {
-                            const uint32_t kt = kt0 + kb + j;
-                            if (rt_ok && kt < n_kt) {
-                                v7_load_tile_words_var(codes, view, is_soa, use_slc, n_words, kt, b_rt, n_rt, lane, w_lo[j], w_hi[j]);
-                            } else {
-                                w_lo[j] = 0u;
-                                w_hi[j] = 0u;
+                        for (uint32_t kb = 0u; kb < 4u; kb += 2u) {
+                            uint32_t w_lo[2], w_hi[2];
+                            #pragma unroll
+                            for (uint32_t j = 0u; j < 2u; ++j) {
+                                v7_load_tile_words_var(codes, view, is_soa, use_slc, n_words, kt0 + kb + j, b_rt, n_rt, lane, w_lo[j], w_hi[j]);
+                            }
+                            #pragma unroll
+                            for (uint32_t j = 0u; j < 2u; ++j) {
+                                uint32_t q03 = 0u, q47 = 0u;
+                                hix2_v6_decode_cid10_pre_w(lane, w_lo[j], w_hi[j], q03, q47);
+                                smem.gemm.sB.store_col_pair(((kb + j) << 2) + (b_kh << 1), b_row, q03, q47);
                             }
                         }
+                    } else {
+                        uint32_t w_lo[4], w_hi[4];
                         #pragma unroll
-                        for (uint32_t j = 0u; j < 2u; ++j) {
+                        for (uint32_t j = 0u; j < 4u; ++j) {
+                            v7_load_tile_words_var(codes, view, is_soa, use_slc, n_words, kt0 + j, b_rt, n_rt, lane, w_lo[j], w_hi[j]);
+                        }
+                        #pragma unroll
+                        for (uint32_t j = 0u; j < 4u; ++j) {
                             uint32_t q03 = 0u, q47 = 0u;
-                            if (rt_ok && (kt0 + kb + j) < n_kt) {
-                                hix2_v6_decode_cid10_pre_w(lane, w_lo[j], w_hi[j], q03, q47);
-                            }
-                            const uint32_t kk = ((kb + j) << 2) + (b_kh << 1);
-                            smem.gemm.sB.store_col_pair(kk, b_row, q03, q47);
+                            hix2_v6_decode_cid10_pre_w(lane, w_lo[j], w_hi[j], q03, q47);
+                            smem.gemm.sB.store_col_pair((j << 2) + (b_kh << 1), b_row, q03, q47);
                         }
                     }
                 } else {
-                    uint32_t w_lo[4], w_hi[4];
-                    #pragma unroll
-                    for (uint32_t j = 0u; j < 4u; ++j) {
-                        const uint32_t kt = kt0 + j;
-                        if (rt_ok && kt < n_kt) {
-                            v7_load_tile_words_var(codes, view, is_soa, use_slc, n_words, kt, b_rt, n_rt, lane, w_lo[j], w_hi[j]);
-                        } else {
-                            w_lo[j] = 0u;
-                            w_hi[j] = 0u;
-                        }
-                    }
                     #pragma unroll
                     for (uint32_t j = 0u; j < 4u; ++j) {
                         uint32_t q03 = 0u, q47 = 0u;
                         if (rt_ok && (kt0 + j) < n_kt) {
-                            hix2_v6_decode_cid10_pre_w(lane, w_lo[j], w_hi[j], q03, q47);
+                            uint32_t w_lo = 0u, w_hi = 0u;
+                            v7_load_tile_words_var(codes, view, is_soa, use_slc, n_words, kt0 + j, b_rt, n_rt, lane, w_lo, w_hi);
+                            hix2_v6_decode_cid10_pre_w(lane, w_lo, w_hi, q03, q47);
                         }
-                        const uint32_t kk = (j << 2) + (b_kh << 1);
-                        smem.gemm.sB.store_col_pair(kk, b_row, q03, q47);
+                        smem.gemm.sB.store_col_pair((j << 2) + (b_kh << 1), b_row, q03, q47);
                     }
                 }
             } else if constexpr (kMode == 23) {
@@ -3417,19 +3412,22 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                     const uint32_t kw0 = k4 << 2;
                     const uint4 av4 = smem.gemm.sA.load_row_u4(a_m_lane, kw0);
                     const uint32_t aw[4] = {av4.x, av4.y, av4.z, av4.w};
+                    uint4 bc_cur = smem.gemm.sB.load_vec4(kw0, tx);
                     #pragma unroll
                     for (uint32_t k = 0u; k < 4u; ++k) {
-                        const uint4 bc = smem.gemm.sB.load_vec4(kw0 + k, tx);
+                        uint4 bc_nxt{};
+                        if (k < 3u) bc_nxt = smem.gemm.sB.load_vec4(kw0 + k + 1u, tx);
                         const uint32_t a_w = aw[k];
                         #pragma unroll
                         for (int mi = 0; mi < 4; ++mi) {
                             const uint32_t av_r = hix2_kir::kir_readlane_u32(a_w, mi);
-                            acc[mi][0] = hix2_kir::kir_dot4_i8(bc.x, av_r, acc[mi][0]);
-                            acc[mi][1] = hix2_kir::kir_dot4_i8(bc.y, av_r, acc[mi][1]);
-                            acc[mi][2] = hix2_kir::kir_dot4_i8(bc.z, av_r, acc[mi][2]);
-                            acc[mi][3] = hix2_kir::kir_dot4_i8(bc.w, av_r, acc[mi][3]);
+                            acc[mi][0] = hix2_kir::kir_dot4_i8(bc_cur.x, av_r, acc[mi][0]);
+                            acc[mi][1] = hix2_kir::kir_dot4_i8(bc_cur.y, av_r, acc[mi][1]);
+                            acc[mi][2] = hix2_kir::kir_dot4_i8(bc_cur.z, av_r, acc[mi][2]);
+                            acc[mi][3] = hix2_kir::kir_dot4_i8(bc_cur.w, av_r, acc[mi][3]);
                         }
                         hix2_kir::kir_sched_barrier<0>();
+                        bc_cur = bc_nxt;
                     }
                 }
             }

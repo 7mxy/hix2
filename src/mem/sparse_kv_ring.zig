@@ -737,17 +737,35 @@ pub const SparseKvRing = struct {
         return self.layouts[owner_idx];
     }
 
-    fn initOwnerMapsBytes(lo: OwnerLayout, owner_maps: []u8) void {
-        @memset(owner_maps, 0);
-        const res_rel: usize = 0;
-        const sb_rel = lo.slot_block_off - lo.res_off;
-        const res_i32: []i32 = @ptrCast(@alignCast(owner_maps[res_rel..][0..lo.res_stride_bytes]));
-        @memset(res_i32[0..lo.n_host_blocks], -1);
-        const sb_i32: []i32 = @ptrCast(@alignCast(owner_maps[sb_rel..][0..lo.sb_stride_bytes]));
-        @memset(sb_i32[0..lo.n_ring_slots], -1);
+    pub fn initLayerMapsBytes(
+        dst: []u8,
+        res_off: usize,
+        res_stride: usize,
+        n_host_blocks: usize,
+        sb_off: usize,
+        sb_stride: usize,
+        n_ring_slots: usize,
+    ) void {
+        const res_i32: []i32 = @ptrCast(@alignCast(dst[res_off..][0..res_stride]));
+        @memset(res_i32[0..n_host_blocks], -1);
+        const sb_i32: []i32 = @ptrCast(@alignCast(dst[sb_off..][0..sb_stride]));
+        @memset(sb_i32[0..n_ring_slots], -1);
     }
 
-    fn ownerMapsTotalBytes(lo: OwnerLayout) usize {
+    pub fn initOwnerMapsBytes(lo: OwnerLayout, owner_maps: []u8) void {
+        @memset(owner_maps, 0);
+        initLayerMapsBytes(
+            owner_maps,
+            0,
+            lo.res_stride_bytes,
+            lo.n_host_blocks,
+            lo.slot_block_off - lo.res_off,
+            lo.sb_stride_bytes,
+            lo.n_ring_slots,
+        );
+    }
+
+    pub fn ownerMapsTotalBytes(lo: OwnerLayout) usize {
         return (lo.miss_slot_off + lo.ms_stride_bytes) - lo.res_off;
     }
 
@@ -820,6 +838,19 @@ pub const SparseKvRing = struct {
         }
     }
 
+    /// Accumulate a single owner/layer `ctl[0..CTL_LEN]` snapshot into `st`.
+    /// Matches `kernels/hip/common/hix2_kv_ring.h` verbatim.
+    pub fn accumulateCtlStats(st: *Stats, buf: []const i32) void {
+        std.debug.assert(buf.len >= 9);
+        if (buf[3] != 0) st.any_overflow = true;
+        st.total_lookups +|= @intCast(@max(0, buf[4]));
+        st.total_hits +|= @intCast(@max(0, buf[5]));
+        st.total_misses +|= @intCast(@max(0, buf[6]));
+        const u_sz: u32 = @intCast(@max(0, buf[7]));
+        if (u_sz > st.max_working_set_blocks) st.max_working_set_blocks = u_sz;
+        st.total_placed +|= @intCast(@max(0, buf[8]));
+    }
+
     pub fn snapshotOwnerStats(self: *const SparseKvRing, owner_idx: usize) !Stats {
         if (owner_idx >= self.layouts.len) return error.InvalidOwnerIndex;
         const lo = self.layouts[owner_idx];
@@ -830,14 +861,9 @@ pub const SparseKvRing = struct {
             const src: []const i32 = @ptrCast(@alignCast(self.emu_maps.?[lo.ctl_off..][0 .. CTL_LEN * @sizeOf(i32)]));
             @memcpy(&buf, src);
         }
-        return .{
-            .total_lookups = @intCast(@max(0, buf[4])),
-            .total_hits = @intCast(@max(0, buf[5])),
-            .total_misses = @intCast(@max(0, buf[6])),
-            .total_placed = @intCast(@max(0, buf[8])),
-            .any_overflow = (buf[3] != 0),
-            .max_working_set_blocks = @intCast(@max(0, buf[7])),
-        };
+        var st = Stats{};
+        accumulateCtlStats(&st, &buf);
+        return st;
     }
 
     pub fn snapshotStats(self: *const SparseKvRing) !Stats {
@@ -1407,4 +1433,28 @@ test "sparse_kv_ring CLOCK serial oracle: identity, heat decay, overflow, wrapar
     ctl[0] = std.math.maxInt(i32);
     try resolveSerialRef(alloc, &.{30}, res, sb, ss, &ctl, mb, ms);
     try std.testing.expectEqual(@as(i32, 1), ctl[0]);
+}
+
+test "sparse_kv_ring accumulateCtlStats and initLayerMapsBytes" {
+    var st = Stats{};
+    const c1 = [_]i32{ 1, 2, 3, 0, 10, 6, 4, 10, 4, 0, 0, 0, 0, 0, 0, 0 };
+    const c2 = [_]i32{ 2, 0, 1, 1, -5, 3, 2, 14, 1, 0, 0, 0, 0, 0, 0, 0 };
+    SparseKvRing.accumulateCtlStats(&st, &c1);
+    SparseKvRing.accumulateCtlStats(&st, &c2);
+    try std.testing.expectEqual(@as(u64, 10), st.total_lookups);
+    try std.testing.expectEqual(@as(u64, 9), st.total_hits);
+    try std.testing.expectEqual(@as(u64, 6), st.total_misses);
+    try std.testing.expectEqual(@as(u64, 5), st.total_placed);
+    try std.testing.expectEqual(@as(u32, 14), st.max_working_set_blocks);
+    try std.testing.expect(st.any_overflow);
+    try std.testing.expectApproxEqAbs(@as(f64, 9.0 / 15.0), st.hitRate(), 1e-12);
+
+    var buf: [512]u8 align(4) = @splat(0);
+    SparseKvRing.initLayerMapsBytes(&buf, 0, 256, 5, 256, 256, 3);
+    const res: []const i32 = @ptrCast(@alignCast(buf[0..256]));
+    const sb: []const i32 = @ptrCast(@alignCast(buf[256..512]));
+    try std.testing.expectEqualSlices(i32, &.{ -1, -1, -1, -1, -1 }, res[0..5]);
+    try std.testing.expectEqual(@as(i32, 0), res[5]);
+    try std.testing.expectEqualSlices(i32, &.{ -1, -1, -1 }, sb[0..3]);
+    try std.testing.expectEqual(@as(i32, 0), sb[3]);
 }

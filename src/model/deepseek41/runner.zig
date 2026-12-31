@@ -87,6 +87,31 @@ pub fn resolveIndexerSubChunk(
     return mla_kvstream.deriveIndexerSubChunk(spec, Runner.maxCompressedLen(mc, max_seq_len), max_chunk, 0);
 }
 
+/// Whether `forwardSharedTails` / `pairedPrefixes` borrow `cand_mask_va + 320 MiB` (`704 MiB`).
+/// Restricted strictly to `max_seq_len == 262144` with `m == 4096` and `max_comp_len >= 262144`.
+pub fn candMaskNeedsTailBorrow(is_metal: bool, max_seq_len: u32, m: usize, max_comp_len: usize) bool {
+    return !is_metal and max_seq_len == 262144 and m == 4096 and max_comp_len >= 262144;
+}
+
+/// Compute per-rank dense `cand_mask_va` allocation size in bytes.
+/// When compact candidate lists (`cand_idx_va` / `cand_cnt_va` + `indexer_score_i8_compact`)
+/// guarantee no dense `cand_mask` consumer runs, return `0` bytes to eliminate the
+/// `2-4 GiB/rank` blowup at `1M-2M` ctx — unless `candMaskNeedsTailBorrow` requires the
+/// `1024 MiB` region aliased by `forwardSharedTails` / `pairedPrefixes`.
+pub fn candMaskAllocBytes(
+    is_metal: bool,
+    compact_only: bool,
+    max_seq_len: u32,
+    m: usize,
+    max_comp_len: usize,
+) usize {
+    if (candMaskNeedsTailBorrow(is_metal, max_seq_len, m, max_comp_len)) {
+        return m * max_comp_len;
+    }
+    if (compact_only) return 0;
+    return m * max_comp_len;
+}
+
 /// Derive the token sub-chunk size for fused mHC gates + pre_mix + rmsnorm so the
 /// residual stream (`m * hc * hidden * sizeof(elem)`) stays inside the device LLC
 /// across consecutive reads (preventing L3 thrashing at e.g. m=2048 on 128 MiB V620).
@@ -1741,6 +1766,7 @@ pub const RankState = struct {
     scores_cap_floats: usize = 0,
     cand_idx_cap: u32 = 0,
     use_i8_idx: bool = false,
+    cand_mask_compact_only: bool = false,
 
     scratch_arena: VramArena,
     ids_s: VramSlice,
@@ -2740,6 +2766,30 @@ pub const Runner = struct {
         has_mtp: bool,
         quant_mode: weights_mod.QuantMode,
     ) usize {
+        return estimateScratchBytesForInit(
+            mc,
+            rcfg,
+            tp_world,
+            tp_rank,
+            is_metal,
+            has_engram,
+            has_mtp,
+            quant_mode,
+            null,
+        );
+    }
+
+    pub fn estimateScratchBytesForInit(
+        mc: *const model_config.ModelConfig,
+        rcfg: RunnerConfig,
+        tp_world: u32,
+        tp_rank: u32,
+        is_metal: bool,
+        has_engram: bool,
+        has_mtp: bool,
+        quant_mode: weights_mod.QuantMode,
+        cand_mask_bytes_override: ?usize,
+    ) usize {
         const m: usize = rcfg.max_chunk;
         const h: usize = mc.hidden_size; // 5120
         const hc: usize = @max(mc.hc_count, 4);
@@ -2831,7 +2881,10 @@ pub const Runner = struct {
             0;
         const scores_elems: usize = @max(idx_sub_m * max_comp_len, @min(m, 8) * crs_scratch);
         tot += scores_elems * 4 + 256; // scores (sub-batched by derived indexer_sub_chunk, or <=8 * crs)
-        tot += m * max_comp_len + 256; // cand_mask (per-rank runner scratch, not per-slot KvState)
+        const cand_mask_bytes: usize = cand_mask_bytes_override orelse (m * max_comp_len);
+        if (cand_mask_bytes > 0) {
+            tot += cand_mask_bytes + 256; // cand_mask (per-rank runner scratch, not per-slot KvState)
+        }
         if (!is_metal and mc.candidate_source_layer_id >= 0 and mc.candidate_topk_blocks > 0 and mc.candidate_block_size > 0) {
             const cand_cap = @min(max_comp_len, @as(usize, mc.candidate_topk_blocks) * @as(usize, mc.candidate_block_size));
             tot += m * cand_cap * 4 + m * 4 + 512; // compact cand_idx + cand_cnt
@@ -3063,7 +3116,25 @@ pub const Runner = struct {
             else
                 false;
             const decode_stage_bytes = if (fitq2_decode_enabled) fitq2_experts.DecodeStage.scratchBytes(w_r.tp_plan.n_experts_local, w_r.layers.len) else 0;
-            const scratch_bytes = estimateScratchBytesEx(
+            const rk_spec = if (is_metal) arch_spec.specFor(.gfx1030) else arch_spec.specForGfxTarget(device.gfxTarget(dev_i));
+            const is_vulkan = (device.gfxTarget(dev_i) == hal.VULKAN_GFX_TARGET);
+            const cand_idx_cap_u32: u32 = if (!is_metal and w_r.mc.candidate_source_layer_id >= 0 and w_r.mc.candidate_topk_blocks > 0 and w_r.mc.candidate_block_size > 0)
+                @intCast(@min(max_comp_len, @as(usize, w_r.mc.candidate_topk_blocks) * @as(usize, w_r.mc.candidate_block_size)))
+            else
+                0;
+            const use_i8_idx_val = (!is_metal and !is_vulkan and util.env.getDsv41I8IdxMode() != .off and (util.env.getDsv41I8IdxMode() == .on or rk_spec.has_dot4_i8) and k.indexer_quant_i8 != null and (k.indexer_score_i8_bm64 != null or k.indexer_score_i8_bm32_bn64_h4 != null));
+            const cand_mask_compact_only = use_i8_idx_val and
+                cand_idx_cap_u32 > 0 and
+                k.indexer_topk_radix != null and
+                k.indexer_score_i8_compact != null;
+            const cand_mask_bytes = candMaskAllocBytes(
+                is_metal,
+                cand_mask_compact_only,
+                rcfg.max_seq_len,
+                m,
+                max_comp_len,
+            );
+            const scratch_bytes = estimateScratchBytesForInit(
                 &w_r.mc,
                 rcfg,
                 @intCast(w_ranks.len),
@@ -3072,6 +3143,7 @@ pub const Runner = struct {
                 w_r.engram != null,
                 w_r.mtp != null,
                 w_r.quant_mode,
+                cand_mask_bytes,
             ) + decode_stage_bytes;
             const plan_r = w_r.tp_plan;
             const n_heads_loc: usize = plan_r.n_heads_local;
@@ -3194,7 +3266,6 @@ pub const Runner = struct {
             const q_idx_i8_va: u64 = if (!is_metal) (try arena.alloc(m * @as(usize, mc.indexer_n_heads) * @as(usize, mc.indexer_head_dim), 256)).va else 0;
             const q_idx_sc_va: u64 = if (!is_metal) (try arena.alloc(m * @as(usize, mc.indexer_n_heads) * 4, 256)).va else 0;
             const w_idx_va = (try arena.alloc(m * mc.indexer_n_heads * 2, 256)).va;
-            const rk_spec = if (is_metal) arch_spec.specFor(.gfx1030) else arch_spec.specForGfxTarget(device.gfxTarget(dev_i));
             const rk_live_cus: u32 = if (is_metal) rk_spec.default_cus else @max(@as(u32, 1), device.simdCount(dev_i) / @max(rk_spec.simds_per_cu, 1));
             const rk_idx_sub_chunk = resolveIndexerSubChunk(rk_spec, &w_r.mc, rcfg.max_seq_len, rcfg.max_chunk);
             const idx_sub_m: usize = @min(m, rk_idx_sub_chunk);
@@ -3204,11 +3275,7 @@ pub const Runner = struct {
                 0;
             const scores_elems: usize = @max(idx_sub_m * max_comp_len, @min(m, 8) * crs_scratch);
             const scores_va = (try arena.alloc(scores_elems * 4, 256)).va;
-            const cand_mask_va = (try arena.alloc(m * max_comp_len, 256)).va;
-            const cand_idx_cap_u32: u32 = if (!is_metal and mc.candidate_source_layer_id >= 0 and mc.candidate_topk_blocks > 0 and mc.candidate_block_size > 0)
-                @intCast(@min(max_comp_len, @as(usize, mc.candidate_topk_blocks) * @as(usize, mc.candidate_block_size)))
-            else
-                0;
+            const cand_mask_va: u64 = if (cand_mask_bytes > 0) (try arena.alloc(cand_mask_bytes, 256)).va else 0;
             const cand_idx_va: u64 = if (cand_idx_cap_u32 > 0) (try arena.alloc(m * @as(usize, cand_idx_cap_u32) * 4, 256)).va else 0;
             const cand_cnt_va: u64 = if (cand_idx_cap_u32 > 0) (try arena.alloc(m * 4, 256)).va else 0;
             const sel_alloc_rows: usize = computeSelAllocRows(m, w_ranks.len);
@@ -3332,7 +3399,6 @@ pub const Runner = struct {
             const rk_uniq_eids = try allocator.alloc(u32, max_p);
             errdefer allocator.free(rk_uniq_eids);
 
-            const is_vulkan = (device.gfxTarget(dev_i) == hal.VULKAN_GFX_TARGET);
             const fam = if (is_metal) arch_spec.ArchFamily.rdna2 else arch_spec.specForGfxTarget(device.gfxTarget(dev_i)).family;
             ranks[ri] = .{
                 .rank = @intCast(ri),
@@ -3372,7 +3438,8 @@ pub const Runner = struct {
                 .idx_sub_chunk = rk_idx_sub_chunk,
                 .scores_cap_floats = idx_sub_m * max_comp_len,
                 .cand_idx_cap = cand_idx_cap_u32,
-                .use_i8_idx = (!is_metal and !is_vulkan and util.env.getDsv41I8IdxMode() != .off and (util.env.getDsv41I8IdxMode() == .on or rk_spec.has_dot4_i8) and k.indexer_quant_i8 != null and (k.indexer_score_i8_bm64 != null or k.indexer_score_i8_bm32_bn64_h4 != null)),
+                .use_i8_idx = use_i8_idx_val,
+                .cand_mask_compact_only = cand_mask_compact_only,
                 .scratch_arena = arena,
                 .ids_s = ids_s,
                 .res_va = res_va,
@@ -7487,7 +7554,11 @@ pub const Runner = struct {
             const global_m0: u32 = m_start_global + idx_m0;
             const sub_q_va = q_idx_base + @as(u64, idx_m0) * idx_heads * idx_dim * 2;
             const sub_w_va = rk.w_idx_va + @as(u64, global_m0) * idx_heads * 2;
-            const sub_cand_va = rk.cand_mask_va + @as(u64, global_m0) * cand_mask_stride;
+            const sub_cand_va: u64 = if (rk.cand_mask_va != 0) rk.cand_mask_va + @as(u64, global_m0) * cand_mask_stride else 0;
+            if (rk.cand_mask_compact_only and use_cand != 0 and !use_compact_score) {
+                return error.InvalidArgs;
+            }
+            const write_dense_cand = is_cand_src and !rk.cand_mask_compact_only and sub_cand_va != 0;
             const cand_row = if (self.tail_pass) |step| blk: {
                 if (li < 20 or step.prefix) break :blk global_m0;
                 if ((use_cand != 0 and !use_compact_score) or cand_mask_stride > 73728 or max_c_rows > 73728)
@@ -7503,7 +7574,7 @@ pub const Runner = struct {
                 try self.sub(rk, rk.k.indexer_topk_radix.?, .{ sub_m, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkRadixArgs{
                     .scores_va = rk.scores_va,
                     .out_indices_va = sub_sel_va,
-                    .out_cand_va = if (is_cand_src) sub_cand_va else 0,
+                    .out_cand_va = if (write_dense_cand) sub_cand_va else 0,
                     .in_cand_idx_va = 0,
                     .in_cand_cnt_va = 0,
                     .out_cand_idx_va = if (is_cand_src) sub_cand_idx_va else 0,
@@ -7702,7 +7773,7 @@ pub const Runner = struct {
                     try self.sub(rk, rk.k.indexer_topk_radix.?, .{ sub_m, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkRadixArgs{
                         .scores_va = rk.scores_va,
                         .out_indices_va = sub_sel_va,
-                        .out_cand_va = if (is_cand_src) sub_cand_va else 0,
+                        .out_cand_va = if (write_dense_cand) sub_cand_va else 0,
                         .in_cand_idx_va = if (use_compact_cand) sub_cand_idx_va else 0,
                         .in_cand_cnt_va = if (use_compact_cand) sub_cand_cnt_va else 0,
                         .out_cand_idx_va = if (is_cand_src) sub_cand_idx_va else 0,
@@ -7730,7 +7801,7 @@ pub const Runner = struct {
                     try self.sub(rk, rk.k.indexer_topk, .{ sub_m, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkArgs{
                         .scores_va = rk.scores_va,
                         .out_indices_va = sub_sel_va,
-                        .out_cand_va = if (is_cand_src) sub_cand_va else 0,
+                        .out_cand_va = if (write_dense_cand) sub_cand_va else 0,
                         .m_tokens = sub_m,
                         .score_stride = max_c_rows,
                         .start_pos = sub_start_pos,
@@ -16930,4 +17001,48 @@ test "ds41ShouldBypassIndexer matches score-free topk_radix identity exits" {
     try t.expect(!KvState.ds41ShouldBypassIndexer(false, false, false, false, false, false, false, 128, 512, 64, 8));
     try t.expect(!KvState.ds41ShouldBypassIndexer(false, false, false, true, true, false, false, 128, 512, 64, 8));
     try t.expect(!KvState.ds41ShouldBypassIndexer(false, false, false, true, false, false, true, 128, 512, 64, 8));
+}
+
+test "deepseek41 candMaskAllocBytes drops 1M-2M dense scratch on compact RDNA paths" {
+    const t = std.testing;
+    const m2k: usize = 2048;
+    const m4k: usize = 4096;
+    const c1m: usize = 1_048_576;
+    const c2m: usize = 2_097_152;
+    const c262k: usize = 262_144;
+
+    // 1M & 2M ctx on compact RDNA: 0 B (saves 2 GiB and 4 GiB per rank).
+    try t.expectEqual(@as(usize, 0), candMaskAllocBytes(false, true, 1_048_576, m2k, c1m));
+    try t.expectEqual(@as(usize, 0), candMaskAllocBytes(false, true, 2_097_152, m2k, c2m));
+    try t.expectEqual(@as(usize, 2 * 1024 * 1024 * 1024), candMaskAllocBytes(false, false, 1_048_576, m2k, c1m));
+    try t.expectEqual(@as(usize, 4 * 1024 * 1024 * 1024), candMaskAllocBytes(false, false, 2_097_152, m2k, c2m));
+
+    // Preserve 1024 MiB borrowed tail region strictly for 262K m=4096 non-Metal.
+    try t.expect(candMaskNeedsTailBorrow(false, 262_144, m4k, c262k));
+    try t.expectEqual(m4k * c262k, candMaskAllocBytes(false, true, 262_144, m4k, c262k));
+    try t.expect(!candMaskNeedsTailBorrow(true, 262_144, m4k, c262k));
+    try t.expect(!candMaskNeedsTailBorrow(false, 262_144, m2k, c262k));
+    try t.expectEqual(@as(usize, 0), candMaskAllocBytes(false, true, 262_144, m2k, c262k));
+
+    // Verify estimateScratchBytesForInit reflects the exact VRAM reclaimed at 1M ctx.
+    var mc = model_config.defaultsForArch(.deepseek41);
+    mc.hidden_size = 5120;
+    mc.num_attention_heads = 64;
+    mc.head_dim = 512;
+    mc.q_lora_rank = 1536;
+    mc.o_lora_rank = 512;
+    mc.intermediate_size = 2304;
+    mc.shared_expert_intermediate_size = 2304;
+    mc.n_routed_experts = 384;
+    mc.kv_source_layer_ids_len = 1;
+    mc.kv_source_layer_ids[0] = 3;
+    mc.compress_ratios[3] = 1;
+    mc.candidate_source_layer_id = 20;
+    mc.candidate_topk_blocks = 256;
+    mc.candidate_block_size = 64;
+    const rcfg1m = RunnerConfig{ .max_seq_len = 1_048_576, .max_chunk = 2048 };
+    const full = Runner.estimateScratchBytesForInit(&mc, rcfg1m, 4, 0, false, false, false, .fitq2, null);
+    const compact = Runner.estimateScratchBytesForInit(&mc, rcfg1m, 4, 0, false, false, false, .fitq2, 0);
+    try t.expectEqual(m2k * Runner.maxCompressedLen(&mc, 1_048_576) + 256, full - compact);
+    try t.expect(full - compact >= 2 * 1024 * 1024 * 1024);
 }

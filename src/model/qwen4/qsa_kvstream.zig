@@ -3,6 +3,7 @@ const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
 const sdma = @import("../../hal/sdma.zig");
 const KvPagerMod = @import("../../mem/kv_pager.zig");
+const sparse_kv_ring = @import("../../mem/sparse_kv_ring.zig");
 
 comptime {
     if (@sizeOf(abi.Hix2Qwen4QsaKvResolveItem) != 40) @compileError("Hix2Qwen4QsaKvResolveItem must be 40 bytes");
@@ -12,7 +13,7 @@ comptime {
     if (@sizeOf(abi.Hix2Qwen4QsaKvResetRingArgs) != 40) @compileError("Hix2Qwen4QsaKvResetRingArgs must be 40 bytes");
 }
 
-pub const CTL_LEN: usize = 16;
+pub const CTL_LEN: usize = sparse_kv_ring.CTL_LEN;
 
 pub const Config = struct {
     dev_idx: u32 = 0,
@@ -57,11 +58,7 @@ pub const Stats = struct {
     sdma_stage_copies: u64 = 0,
 };
 
-pub fn pow2Ceil(n: usize) usize {
-    var p: usize = 1;
-    while (p < n and p < (@as(usize, 1) << 30)) : (p <<= 1) {}
-    return p;
-}
+pub const pow2Ceil = sparse_kv_ring.pow2Ceil;
 
 /// Minimum safe VRAM ring slots so one decoding/verifying batch of `max_seqs`
 /// does not overflow a single layer's ring.
@@ -128,35 +125,7 @@ pub fn computeEffectiveRingSlotsEx(
     return @min(clamped, n_host_blocks);
 }
 
-pub fn readLinuxMemAvailableBytes() ?u64 {
-    if (comptime @import("builtin").os.tag != .linux) return null;
-    var fd_buf: [64]u8 = undefined;
-    _ = &fd_buf;
-    const path: [*:0]const u8 = "/proc/meminfo";
-    const rc = std.os.linux.open(path, .{ .ACCMODE = .RDONLY }, 0);
-    const s_rc: isize = @bitCast(rc);
-    if (s_rc < 0) return null;
-    const fd: std.os.linux.fd_t = @intCast(s_rc);
-    defer _ = std.os.linux.close(fd);
-
-    var buf: [4096]u8 = undefined;
-    const r_rc = std.os.linux.read(fd, &buf, buf.len);
-    const r_s: isize = @bitCast(r_rc);
-    if (r_s <= 0) return null;
-    const content = buf[0..@intCast(r_s)];
-
-    var lines = std.mem.splitScalar(u8, content, '\n');
-    while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, "MemAvailable:")) {
-            const rest = std.mem.trimStart(u8, line["MemAvailable:".len..], " \t");
-            var it = std.mem.tokenizeScalar(u8, rest, ' ');
-            const num_s = it.next() orelse return null;
-            const kb = std.fmt.parseInt(u64, num_s, 10) catch return null;
-            return kb * 1024;
-        }
-    }
-    return null;
-}
+pub const readLinuxMemAvailableBytes = sparse_kv_ring.readLinuxMemAvailableBytes;
 
 pub fn stageBytesFor(stage_cap_blocks: usize, block_bytes: usize) usize {
     return std.mem.alignForward(usize, stage_cap_blocks * block_bytes, 4096);
@@ -519,10 +488,7 @@ pub const QsaKvStream = struct {
             @memset(init_maps, 0);
             for (0..cfg.num_qsa_layers) |l| {
                 const lo = layer_offs[l];
-                const res_i32: []i32 = @ptrCast(@alignCast(init_maps[lo.res_off..][0..res_stride]));
-                @memset(res_i32[0..cfg.n_host_blocks], -1);
-                const sb_i32: []i32 = @ptrCast(@alignCast(init_maps[lo.slot_block_off..][0..sb_stride]));
-                @memset(sb_i32[0..cfg.n_ring_slots], -1);
+                sparse_kv_ring.SparseKvRing.initLayerMapsBytes(init_maps, lo.res_off, res_stride, cfg.n_host_blocks, lo.slot_block_off, sb_stride, cfg.n_ring_slots);
             }
             const sm_i32: []i32 = @ptrCast(@alignCast(init_maps[stage_map_off..][0..res_stride]));
             @memset(sm_i32[0..cfg.n_host_blocks], -1);
@@ -558,10 +524,7 @@ pub const QsaKvStream = struct {
             emu_maps_opt = mp;
             for (0..cfg.num_qsa_layers) |l| {
                 const lo = layer_offs[l];
-                const res_i32: []i32 = @ptrCast(@alignCast(mp[lo.res_off..][0..res_stride]));
-                @memset(res_i32[0..cfg.n_host_blocks], -1);
-                const sb_i32: []i32 = @ptrCast(@alignCast(mp[lo.slot_block_off..][0..sb_stride]));
-                @memset(sb_i32[0..cfg.n_ring_slots], -1);
+                sparse_kv_ring.SparseKvRing.initLayerMapsBytes(mp, lo.res_off, res_stride, cfg.n_host_blocks, lo.slot_block_off, sb_stride, cfg.n_ring_slots);
             }
             const sm_i32: []i32 = @ptrCast(@alignCast(mp[stage_map_off..][0..res_stride]));
             @memset(sm_i32[0..cfg.n_host_blocks], -1);
@@ -1123,240 +1086,29 @@ pub const QsaKvStream = struct {
     pub fn checkOverflowAndSyncStats(self: *QsaKvStream, device: hal.DeviceHAL) !bool {
         const mb = self.maps_vram_buf orelse return false;
         const cbuf = self.ctl_read_buf orelse return false;
-        var ov = false;
-        var sum_lookups: u64 = 0;
-        var sum_hits: u64 = 0;
-        var sum_claims: u64 = 0;
-        var sum_placed: u64 = 0;
-        var mx_union: u32 = 0;
+        var agg = sparse_kv_ring.Stats{};
         for (0..self.cfg.num_qsa_layers) |l| {
             var tmp: [CTL_LEN]i32 = undefined;
             try device.copyD2H(std.mem.sliceAsBytes(&tmp), mb, self.layer_offs[l].ctl_off);
-            if (tmp[3] != 0) ov = true;
-            sum_lookups +|= @intCast(@max(tmp[4], 0));
-            sum_hits +|= @intCast(@max(tmp[5], 0));
-            sum_claims +|= @intCast(@max(tmp[6], 0));
-            sum_placed +|= @intCast(@max(tmp[8], 0));
-            const u32v: u32 = @intCast(@max(tmp[7], 0));
-            if (u32v > mx_union) mx_union = u32v;
+            sparse_kv_ring.SparseKvRing.accumulateCtlStats(&agg, &tmp);
             _ = cbuf;
         }
-        self.stats.total_lookups = sum_lookups;
-        self.stats.total_hits = sum_hits;
-        self.stats.total_misses = sum_claims;
-        self.stats.total_placed = sum_placed;
-        self.stats.max_union_blocks = mx_union;
-        if (ov) self.stats.overflow_events += 1;
-        return ov;
+        self.stats.total_lookups = agg.total_lookups;
+        self.stats.total_hits = agg.total_hits;
+        self.stats.total_misses = agg.total_misses;
+        self.stats.total_placed = agg.total_placed;
+        self.stats.max_union_blocks = agg.max_working_set_blocks;
+        if (agg.any_overflow) self.stats.overflow_events += 1;
+        return agg.any_overflow;
     }
 };
 
 // ===========================================================================
 // Pure-Zig Deterministic Serial CLOCK Reference (Oracle for GPU parity tests)
-// Matches hix2_qwen4_qsa_kv_resolve_meta bit-for-bit.
+// Shared with `src/mem/sparse_kv_ring.zig`; matches `hix2_kv_ring.h` bit-for-bit.
 // ===========================================================================
 
-fn heatUp(h: i32) i32 {
-    return if (h < 0) 1 else if (h < 3) h + 1 else 3;
-}
-
-fn heatDown(h: i32) i32 {
-    return if (h > 0) (h >> 1) else 0;
-}
-
-pub fn resolveSerialRef(
-    allocator: std.mem.Allocator,
-    block_ids_in: []const i32,
-    res: []i32,
-    slot_block: []i32,
-    slot_state: []i32,
-    ctl: []i32,
-    miss_block: []i32,
-    miss_slot: []i32,
-) !void {
-    const blocks: usize = res.len;
-    const slots: usize = slot_block.len;
-    std.debug.assert(slot_state.len >= slots * 2);
-    std.debug.assert(ctl.len >= CTL_LEN);
-
-    const epoch: i32 = ctl[0] + 1;
-    var hand: usize = if (ctl[1] >= 0 and @as(usize, @intCast(ctl[1])) < slots)
-        @intCast(ctl[1])
-    else
-        0;
-    ctl[2] = 0;
-
-    var claims_list = std.ArrayList(i32).empty;
-    defer claims_list.deinit(allocator);
-
-    var lookups: i32 = 0;
-    var hits: i32 = 0;
-
-    for (block_ids_in) |b_raw| {
-        if (b_raw < 0 or @as(usize, @intCast(b_raw)) >= blocks) continue;
-        const b: usize = @intCast(b_raw);
-        lookups += 1;
-        const s = res[b];
-        if (s >= 0 and @as(usize, @intCast(s)) < slots) {
-            const su: usize = @intCast(s);
-            if (slot_state[su * 2] != epoch) {
-                slot_state[su * 2] = epoch;
-                slot_state[su * 2 + 1] = heatUp(slot_state[su * 2 + 1]);
-                hits += 1;
-            }
-        } else if (s == -1) {
-            res[b] = -2;
-            try claims_list.append(allocator, b_raw);
-        }
-    }
-
-    const claims: usize = claims_list.items.len;
-    const want: usize = @min(claims, slots);
-    ctl[0] = epoch;
-    ctl[4] += lookups;
-    ctl[5] += hits;
-    ctl[6] += @intCast(claims);
-    const u_sz: i32 = hits + @as(i32, @intCast(claims));
-    if (u_sz > ctl[7]) ctl[7] = u_sz;
-
-    if (claims == 0) return;
-
-    std.sort.heap(i32, claims_list.items, {}, std.sort.asc(i32));
-    for (0..want) |i| {
-        miss_block[i] = claims_list.items[i];
-        miss_slot[i] = -1;
-    }
-    var overflow = false;
-    if (claims > want) {
-        for (want..claims) |i| {
-            const b: usize = @intCast(claims_list.items[i]);
-            if (res[b] == -2) res[b] = -1;
-        }
-        overflow = true;
-    }
-
-    var free_left: usize = 0;
-    for (0..slots) |s| {
-        if (slot_block[s] < 0 and slot_state[s * 2] != epoch) free_left += 1;
-    }
-
-    var placed: usize = 0;
-    var k: usize = 0;
-
-    // Pass A: identity when free
-    if (free_left > 0 and miss_block[0] < @as(i32, @intCast(slots))) {
-        while (k < want and miss_block[k] < @as(i32, @intCast(slots))) : (k += 1) {
-            const b_i = miss_block[k];
-            const b: usize = @intCast(b_i);
-            var victim: ?usize = null;
-            if (slot_state[b * 2] != epoch and (slot_block[b] < 0 or slot_block[b] == b_i)) {
-                victim = b;
-            }
-            if (victim == null and free_left > 0) {
-                var h = hand;
-                for (0..slots) |_| {
-                    const s = h;
-                    h = if (h + 1 == slots) 0 else h + 1;
-                    if (slot_state[s * 2] == epoch) continue;
-                    if (slot_block[s] >= 0) continue;
-                    victim = s;
-                    hand = h;
-                    break;
-                }
-                if (victim == null) free_left = 0;
-            }
-            if (victim == null) {
-                for (0..3 * slots) |_| {
-                    const s = hand;
-                    hand = if (hand + 1 == slots) 0 else hand + 1;
-                    if (slot_state[s * 2] == epoch) continue;
-                    const old = slot_block[s];
-                    if (old >= 0 and @as(usize, @intCast(old)) < blocks and slot_state[s * 2 + 1] > 0) {
-                        slot_state[s * 2 + 1] = heatDown(slot_state[s * 2 + 1]);
-                        continue;
-                    }
-                    victim = s;
-                    break;
-                }
-            }
-            const s = victim orelse {
-                overflow = true;
-                break;
-            };
-            const old = slot_block[s];
-            if (old < 0 and free_left > 0) free_left -= 1;
-            if (old >= 0 and @as(usize, @intCast(old)) < blocks) res[@intCast(old)] = -1;
-            slot_block[s] = b_i;
-            slot_state[s * 2] = epoch;
-            slot_state[s * 2 + 1] = heatUp(slot_state[s * 2 + 1]);
-            res[b] = @intCast(s);
-            miss_slot[k] = @intCast(s);
-            placed += 1;
-        }
-    }
-
-    // Pass B + C: free slots first, then CLOCK sweep
-    if (!overflow or placed == k) {
-        while (k < want) : (k += 1) {
-            const b_i = miss_block[k];
-            const b: usize = @intCast(b_i);
-            var victim: ?usize = null;
-            if (free_left > 0) {
-                var scanned: usize = 0;
-                while (scanned < slots) : (scanned += 1) {
-                    const s = hand;
-                    hand = if (hand + 1 == slots) 0 else hand + 1;
-                    if (slot_state[s * 2] != epoch and slot_block[s] < 0) {
-                        victim = s;
-                        free_left -= 1;
-                        break;
-                    }
-                }
-                if (victim == null) free_left = 0;
-            }
-            if (victim == null) {
-                for (0..3 * slots) |_| {
-                    const s = hand;
-                    hand = if (hand + 1 == slots) 0 else hand + 1;
-                    if (slot_state[s * 2] == epoch) continue;
-                    const old = slot_block[s];
-                    if (old >= 0 and @as(usize, @intCast(old)) < blocks and slot_state[s * 2 + 1] > 0) {
-                        slot_state[s * 2 + 1] = heatDown(slot_state[s * 2 + 1]);
-                        continue;
-                    }
-                    victim = s;
-                    break;
-                }
-            }
-            const s = victim orelse {
-                overflow = true;
-                break;
-            };
-            const old = slot_block[s];
-            if (old >= 0 and @as(usize, @intCast(old)) < blocks) res[@intCast(old)] = -1;
-            slot_block[s] = b_i;
-            slot_state[s * 2] = epoch;
-            slot_state[s * 2 + 1] = heatUp(slot_state[s * 2 + 1]);
-            res[b] = @intCast(s);
-            miss_slot[k] = @intCast(s);
-            placed += 1;
-        }
-    }
-
-    if (overflow or placed < claims) {
-        for (placed..want) |ki| {
-            const b_i = miss_block[ki];
-            if (b_i >= 0 and @as(usize, @intCast(b_i)) < blocks) {
-                const bu: usize = @intCast(b_i);
-                if (res[bu] == -2) res[bu] = -1;
-            }
-        }
-        ctl[3] = 1;
-    }
-    ctl[1] = @intCast(hand);
-    ctl[2] = @intCast(placed);
-    ctl[8] += @intCast(placed);
-}
+pub const resolveSerialRef = sparse_kv_ring.resolveSerialRef;
 
 // ===========================================================================
 // CPU Unit Tests

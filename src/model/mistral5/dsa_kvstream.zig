@@ -9,18 +9,14 @@
 const std = @import("std");
 const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
+const sparse_kv_ring = @import("../../mem/sparse_kv_ring.zig");
 const types = @import("types.zig");
 
-pub const CTL_LEN: usize = 12;
+pub const CTL_LEN: usize = sparse_kv_ring.CTL_LEN;
+pub const Stats = sparse_kv_ring.Stats;
+pub const readLinuxMemAvailableBytes = sparse_kv_ring.readLinuxMemAvailableBytes;
 
-pub const LayerOffsets = struct {
-    res_off: usize,
-    slot_block_off: usize,
-    slot_state_off: usize,
-    ctl_off: usize,
-    miss_block_off: usize,
-    miss_slot_off: usize,
-};
+pub const LayerOffsets = sparse_kv_ring.OwnerLayout;
 
 pub const Config = struct {
     dev_idx: u32 = 0,
@@ -31,23 +27,6 @@ pub const Config = struct {
     n_ring_slots: usize,
     max_items: usize = 16,
     vram_kind: hal.MemKind = .device_cached,
-};
-
-pub const Stats = struct {
-    total_lookups: u64 = 0,
-    total_hits: u64 = 0,
-    total_misses: u64 = 0,
-    total_placed: u64 = 0,
-    any_overflow: bool = false,
-    max_working_set_blocks: u32 = 0,
-
-    pub fn hitRate(self: Stats) f64 {
-        // Both total_hits and total_misses count deduplicated per-epoch block events;
-        // total_lookups counts raw token probes prior to per-epoch block deduplication.
-        const distinct_blocks = self.total_hits + self.total_misses;
-        if (distinct_blocks == 0) return 0.0;
-        return @as(f64, @floatFromInt(self.total_hits)) / @as(f64, @floatFromInt(distinct_blocks));
-    }
 };
 
 pub const StreamPlan = struct {
@@ -62,24 +41,6 @@ pub const StreamPlan = struct {
 
 pub inline fn blockPairBytes(head_dim: u32, kv_mode: types.KvCacheMode) usize {
     return @intCast(types.kvPoolBlockBytesK(kv_mode, head_dim) + types.kvPoolBlockBytesV(kv_mode, head_dim));
-}
-
-pub fn readLinuxMemAvailableBytes() ?u64 {
-    const file = std.Io.Dir.openFileAbsolute(std.Options.debug_io, "/proc/meminfo", .{}) catch return null;
-    defer file.close(std.Options.debug_io);
-    var buf: [4096]u8 = undefined;
-    const n = file.readPositionalAll(std.Options.debug_io, &buf, 0) catch return null;
-    var lines = std.mem.splitScalar(u8, buf[0..n], '\n');
-    while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, "MemAvailable:")) {
-            const rest = std.mem.trim(u8, line["MemAvailable:".len..], " \t\r");
-            var it = std.mem.tokenizeAny(u8, rest, " \t");
-            const num_str = it.next() orelse return null;
-            const kb = std.fmt.parseInt(u64, num_str, 10) catch return null;
-            return kb * 1024;
-        }
-    }
-    return null;
 }
 
 pub fn computeMinSafeRingSlots(
@@ -112,10 +73,12 @@ pub fn estimateMapsBytes(num_layers: usize, n_host_blocks: usize, n_ring_slots: 
     const sb_stride = std.mem.alignForward(usize, n_ring_slots * @sizeOf(i32), 256);
     const ss_stride = std.mem.alignForward(usize, n_ring_slots * 2 * @sizeOf(i32), 256);
     const ctl_stride = std.mem.alignForward(usize, CTL_LEN * @sizeOf(i32), 256);
-    const mb_stride = sb_stride;
+    // Size miss_block to pow2Ceil(n_ring_slots) so bitonic sort in hix2_kv_ring.h
+    // stays strictly in-bounds for non-power-of-two ring capacities.
+    const mb_stride = std.mem.alignForward(usize, sparse_kv_ring.pow2Ceil(n_ring_slots) * @sizeOf(i32), 256);
     const ms_stride = sb_stride;
     const per_layer = res_stride + sb_stride + ss_stride + ctl_stride + mb_stride + ms_stride;
-    return std.mem.alignForward(usize, num_layers * per_layer, 4096);
+    return std.mem.alignForward(usize, num_layers * per_layer, sparse_kv_ring.GPU_PAGE_BYTES);
 }
 
 pub fn planFromParams(
@@ -171,34 +134,25 @@ pub const DsaKvStream = struct {
             return error.InvalidDsaKvStreamConfig;
         }
         const blk_b = blockPairBytes(cfg.head_dim, cfg.kv_mode);
-        const host_layer_stride = std.mem.alignForward(usize, cfg.n_host_blocks * blk_b, 256);
-        const ring_layer_stride = std.mem.alignForward(usize, cfg.n_ring_slots * blk_b, 256);
-        const host_total_bytes = std.mem.alignForward(usize, cfg.num_layers * host_layer_stride, 4096);
-        const vram_pool_bytes = std.mem.alignForward(usize, cfg.num_layers * ring_layer_stride, 4096);
-
-        const res_stride = std.mem.alignForward(usize, cfg.n_host_blocks * @sizeOf(i32), 256);
-        const sb_stride = std.mem.alignForward(usize, cfg.n_ring_slots * @sizeOf(i32), 256);
-        const ss_stride = std.mem.alignForward(usize, cfg.n_ring_slots * 2 * @sizeOf(i32), 256);
-        const ctl_stride = std.mem.alignForward(usize, CTL_LEN * @sizeOf(i32), 256);
-        const mb_stride = sb_stride;
-        const ms_stride = sb_stride;
-
-        const layer_offs = try allocator.alloc(LayerOffsets, cfg.num_layers);
-        errdefer allocator.free(layer_offs);
-
-        var cur: usize = 0;
-        for (0..cfg.num_layers) |l| {
-            layer_offs[l] = .{
-                .res_off = cur,
-                .slot_block_off = cur + res_stride,
-                .slot_state_off = cur + res_stride + sb_stride,
-                .ctl_off = cur + res_stride + sb_stride + ss_stride,
-                .miss_block_off = cur + res_stride + sb_stride + ss_stride + ctl_stride,
-                .miss_slot_off = cur + res_stride + sb_stride + ss_stride + ctl_stride + mb_stride,
+        const owner_specs = try allocator.alloc(sparse_kv_ring.OwnerSpec, cfg.num_layers);
+        defer allocator.free(owner_specs);
+        for (owner_specs) |*os| {
+            os.* = .{
+                .n_host_blocks = cfg.n_host_blocks,
+                .n_ring_slots = cfg.n_ring_slots,
+                .block_bytes = blk_b,
             };
-            cur += res_stride + sb_stride + ss_stride + ctl_stride + mb_stride + ms_stride;
         }
-        const maps_total_bytes = std.mem.alignForward(usize, cur, 4096);
+        const built = try sparse_kv_ring.buildOwnerLayouts(allocator, owner_specs);
+        const layer_offs = built.layouts;
+        errdefer allocator.free(layer_offs);
+        const host_layer_stride = layer_offs[0].host_stride_bytes;
+        const ring_layer_stride = layer_offs[0].ring_stride_bytes;
+        const host_total_bytes: usize = @intCast(built.sizes.host_total_bytes);
+        const vram_pool_bytes: usize = @intCast(built.sizes.vram_ring_bytes);
+        const res_stride = layer_offs[0].res_stride_bytes;
+        const sb_stride = layer_offs[0].sb_stride_bytes;
+        const maps_total_bytes: usize = @intCast(built.sizes.vram_maps_bytes);
         const resolve_items_bytes = std.mem.alignForward(usize, cfg.max_items * @sizeOf(abi.Hix2Mistral5DsaKvResolveItem), 256);
 
         const host_resolve_items = try allocator.alloc(abi.Hix2Mistral5DsaKvResolveItem, cfg.max_items);
@@ -257,10 +211,7 @@ pub const DsaKvStream = struct {
         @memset(init_maps, 0);
         for (0..self.cfg.num_layers) |l| {
             const lo = self.layer_offs[l];
-            const res_i32: []i32 = @ptrCast(@alignCast(init_maps[lo.res_off..][0..self.res_stride_bytes]));
-            @memset(res_i32[0..self.cfg.n_host_blocks], -1);
-            const sb_i32: []i32 = @ptrCast(@alignCast(init_maps[lo.slot_block_off..][0..self.sb_stride_bytes]));
-            @memset(sb_i32[0..self.cfg.n_ring_slots], -1);
+            sparse_kv_ring.SparseKvRing.initOwnerMapsBytes(lo, init_maps[lo.res_off..][0..sparse_kv_ring.SparseKvRing.ownerMapsTotalBytes(lo)]);
         }
         try self.device.copyH2D(self.maps_vram_buf, 0, init_maps);
     }
@@ -285,13 +236,7 @@ pub const DsaKvStream = struct {
         var buf: [CTL_LEN]i32 = @splat(0);
         for (0..self.cfg.num_layers) |l| {
             try self.device.copyD2H(std.mem.sliceAsBytes(&buf), self.maps_vram_buf, self.layer_offs[l].ctl_off);
-            if (buf[3] != 0) st.any_overflow = true;
-            st.total_lookups +|= @intCast(@max(0, buf[4]));
-            st.total_hits +|= @intCast(@max(0, buf[5]));
-            st.total_misses +|= @intCast(@max(0, buf[6]));
-            const u_sz: u32 = @intCast(@max(0, buf[7]));
-            if (u_sz > st.max_working_set_blocks) st.max_working_set_blocks = u_sz;
-            st.total_placed +|= @intCast(@max(0, buf[8]));
+            sparse_kv_ring.SparseKvRing.accumulateCtlStats(&st, &buf);
         }
         return st;
     }

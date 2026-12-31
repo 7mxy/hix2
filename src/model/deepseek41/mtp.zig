@@ -1947,10 +1947,10 @@ const MtpRankView = struct {
     }
 };
 
-// The packed 20-row draft path uses the MXFP companion's GEMV kernels.
-// Bundled FITQ2 drafts keep the upstream projection and scratch path.
+// Enable the packed 20-row draft path for both MXFP and bundled FITQ2 companions.
 pub fn batchEligible(bundled_fitq2: bool, world: u32, block: u32, sharded: bool, stages: usize, top_k: u32, cap: usize) bool {
-    return !bundled_fitq2 and world == 4 and sharded and block == 5 and stages == 3 and top_k == 3 and cap >= 20;
+    _ = bundled_fitq2;
+    return world == 4 and sharded and block == 5 and stages == 3 and top_k == 3 and cap >= 20;
 }
 
 /// GEMV and GEMM have different reduction trees. Keep the GEMV path for
@@ -2008,7 +2008,7 @@ pub const DraftBatch = struct {
 
 test "deepseek41 FITQ2 batched DSpark restricts sharding and isolates lanes" {
     try std.testing.expect(batchEligible(false, 4, 5, true, 3, 3, 20));
-    try std.testing.expect(!batchEligible(true, 4, 5, true, 3, 3, 4096));
+    try std.testing.expect(batchEligible(true, 4, 5, true, 3, 3, 4096));
     for ([_]u32{ 1, 2, 3, 8 }) |tp| try std.testing.expect(!batchEligible(false, tp, 5, true, 3, 3, 4096));
     try std.testing.expect(!batchEligible(false, 4, 5, false, 3, 3, 4096));
     try std.testing.expect(!batchEligible(false, 4, 6, true, 3, 3, 4096));
@@ -2743,7 +2743,7 @@ pub const MtpRuntime = struct {
             }
         }
 
-        if (b > 8)
+        if (b > 8 and st_w.wq_a_fitq == null)
             try batchMatmul(self.device, rv.q, rv.mk, st_w.wq_a, rv.norm_out_va, b, rv.qr_va)
         else
             try rv.launchMat(self.allocator, self.device, st_w.wq_a, st_w.wq_a_fitq, rv.norm_out_va, b, rv.qr_va, cap_patches, cap_graph, null, @intCast(si));
@@ -2760,7 +2760,7 @@ pub const MtpRuntime = struct {
             .out_is_f32 = 0,
             .eps = eps,
         });
-        if (b > 8)
+        if (b > 8 and st_w.wq_b_fitq == null)
             try batchMatmul(self.device, rv.q, rv.mk, st_w.wq_b, rv.qr_va, b, rv.q_va)
         else
             try rv.launchMat(self.allocator, self.device, st_w.wq_b, st_w.wq_b_fitq, rv.qr_va, b, rv.q_va, cap_patches, cap_graph, null, @intCast(si));
@@ -2791,7 +2791,7 @@ pub const MtpRuntime = struct {
             }
         }
 
-        if (b > 8)
+        if (b > 8 and st_w.wkv_fitq == null)
             try batchMatmul(self.device, rv.q, rv.mk, st_w.wkv, rv.norm_out_va, b, rv.draft_kv_va)
         else
             try rv.launchMat(self.allocator, self.device, st_w.wkv, st_w.wkv_fitq, rv.norm_out_va, b, rv.draft_kv_va, cap_patches, cap_graph, null, @intCast(si));
@@ -2939,7 +2939,7 @@ pub const MtpRuntime = struct {
                 });
             }
         }
-        if (b > 8)
+        if (b > 8 and st_w.wo_b_fitq == null)
             try batchMatmul(self.device, rv.q, rv.mk, st_w.wo_b, rv.grouped_va, b, rv.delta_va)
         else
             try rv.launchMat(self.allocator, self.device, st_w.wo_b, st_w.wo_b_fitq, rv.grouped_va, b, rv.delta_va, cap_patches, cap_graph, null, @intCast(si));
@@ -3315,8 +3315,7 @@ pub const MtpRuntime = struct {
             delta[ri] = rv.delta_va;
             for (inp.kv[ri][0..inp.n], 0..) |m_kv, lane| {
                 const main_x = rv.main_x_va + lane * h * 2;
-                try launchMxfp8Matmul(self.device, rv.q, rv.mk, rv.mw.main_proj, m_kv.last_main_hidden_va, 1, main_x);
-                try self.recordDraftPatchAt(ri, true, .last_main_hidden, 0, if (rv.mw.main_proj.is_mxfp4) @offsetOf(abi.Hix2Mxfp4GemmArgs, "a_va") else @offsetOf(abi.Hix2Mxfp8GemmArgs, "a_va"));
+                try rv.launchMat(self.allocator, self.device, rv.mw.main_proj, rv.mw.main_proj_fitq, m_kv.last_main_hidden_va, 1, main_x, &self.draft_patches[ri], &(self.draft_graphs[ri].?), .last_main_hidden, 0);
                 try rv.sub(self.device, rv.bk.rmsnorm, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
                     .x_va = main_x,
                     .w_va = rv.mw.main_norm_va,

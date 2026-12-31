@@ -106,6 +106,8 @@ pub const Overrides = struct {
 pub fn requestDefaults(mode: Mode, s: anytype) void {
     if (mode == .off) return;
     s.hix2_draft_depth = 5;
+    s.hix2_fitq2_draft_three = true;
+    s.hix2_fitq2_expert48 = true;
     s.hix2_fitq2_adaptive_loan = true;
     s.hix2_fitq2_host_reduce = true;
     s.hix2_fitq2_stage_min_uses = 1;
@@ -188,6 +190,8 @@ test "fitq2_preset symmetric_pcie overrides ASYM_PAIRS and c1 enables joint veri
     try std.testing.expect(fallback(.off, "HIX2_DS41_FITQ2_ASYM_PAIRS") == null);
     var opts: struct {
         hix2_draft_depth: u32 = 0,
+        hix2_fitq2_draft_three: bool = false,
+        hix2_fitq2_expert48: bool = false,
         hix2_fitq2_adaptive_loan: bool = false,
         hix2_fitq2_host_reduce: bool = false,
         hix2_fitq2_stage_min_uses: u32 = 0,

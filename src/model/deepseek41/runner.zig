@@ -10065,7 +10065,7 @@ pub const Runner = struct {
                                         const use_i8_idx_now = !self.is_metal and rk.use_i8_idx and idx_dim == 128 and idx_heads <= 32 and rkv.index_k_i8_vas[kv_owner] != 0 and rk.q_idx_i8_va != 0;
                                         if (self.fitq2_group_index and use_i8_idx_now and parity_graph == null and
                                             rk.k.indexer_topk_radix != null and max_c_rows_batch <= cand_mask_stride_batch and
-                                            max_c_rows_b > idx_topk and idx_heads == 32 and idx_dim == 128 and idx_topk == 512)
+                                            max_c_rows_b > 0 and idx_heads == 32 and idx_dim == 128 and idx_topk == 512)
                                         {
                                             span = jointIndexSpan(bs, si, end, cand_mask_stride_batch, rk.scores_cap_floats);
                                             const tag: usize = @intFromBool(is_source);

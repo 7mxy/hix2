@@ -4779,10 +4779,10 @@ pub const Runner = struct {
         if (w <= 1) return;
         var vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
         for (0..w) |ri| vas[ri] = getVa(&self.ranks[ri]);
-        const tp = if (self.fitq2_host_reduce) blk: {
-            if (self.fitq2_decode_tp_group) |*alternate| break :blk alternate;
-            return error.UnsupportedTopology;
-        } else &self.tp_group.?;
+        const tp = if (self.fitq2_host_reduce)
+            if (self.fitq2_decode_tp_group) |*alternate| alternate else &self.tp_group.?
+        else
+            &self.tp_group.?;
         try tp.allReduceF16Async(vas[0..w], vas[0..w], n_elems, self.tp_queues[0..w]);
     }
 
@@ -4795,10 +4795,10 @@ pub const Runner = struct {
     ) !bool {
         const w = self.ranks.len;
         if (w <= 1 or self.is_metal or self.tp_group == null) return false;
-        const tp = if (self.fitq2_host_reduce and self.tp_group.?.ar_oneshot_mhc[0] != null) blk: {
-            if (self.fitq2_decode_tp_group) |*alternate| break :blk alternate;
-            return error.UnsupportedTopology;
-        } else &self.tp_group.?;
+        const tp = if (self.fitq2_host_reduce and self.tp_group.?.ar_oneshot_mhc[0] != null)
+            if (self.fitq2_decode_tp_group) |*alternate| alternate else &self.tp_group.?
+        else
+            &self.tp_group.?;
         const hier = tp.hier_mode != .off and tp.ar_hier_mhc_f16[0] != null;
         const flat = tp.ar_oneshot_mhc[0] != null and self.ranks[0].w.quant_mode == .fitq2;
         if (!hier and !flat) return false;
@@ -7642,10 +7642,22 @@ pub const Runner = struct {
         if (!self.fitq2_joint_mla or self.ranks.len != 4 or rk.w.quant_mode != .fitq2 or
             self.is_metal or self.device.gfxTarget(rk.dev_idx) != hal.parseGfxTarget("gfx1030") or
             bs.len < 4 or bs.len > 24 or bs[0].verify_rows < 2) return false;
-        const i8_main = bs[0].kv.ranks[ri].main_kv_is_i8;
+        const first_rkv = &bs[0].kv.ranks[ri];
+        const is_rkv = first_rkv.main_kv_is_rkv;
+        const rkv_mode = first_rkv.kv_mode;
+        const i8_main = !is_rkv and first_rkv.main_kv_is_i8;
         if (i8_main and (rk.k.kv_quant_i8_g32 == null or rk.k.sparse_mla_mqa8_splitk_i8 == null))
             return error.MissingFitq2Kernels;
-        const mqa_k = if (i8_main) rk.k.sparse_mla_mqa8_splitk_i8.? else rk.k.sparse_mla_mqa8_splitk orelse return false;
+        const rkv_mla_k: ?hal.KernelDesc = if (is_rkv) switch (rkv_mode) {
+            .hi2_8b => rk.k.sparse_mla_rkv_8b,
+            .hi2_6b => rk.k.sparse_mla_rkv_6b,
+            .hi2_5b => rk.k.sparse_mla_rkv_5b,
+            .hi2_4b => rk.k.sparse_mla_rkv_4b,
+            .hi4_kv => rk.k.sparse_mla_rkv_hi4,
+            else => null,
+        } else null;
+        if (is_rkv and rkv_mla_k == null) return false;
+        const mqa_k: hal.KernelDesc = if (is_rkv) rkv_mla_k.? else if (i8_main) rk.k.sparse_mla_mqa8_splitk_i8.? else rk.k.sparse_mla_mqa8_splitk orelse return false;
         const reduce = rk.k.sparse_mla_splitk_reduce orelse return false;
         const mc = &self.ranks[0].w.mc;
         const head_dim = mc.head_dim;
@@ -7662,6 +7674,7 @@ pub const Runner = struct {
         const capacity = @as(u64, rk.mla_max_split_k) * @max(@as(usize, 8), mtp_mod.MAX_DRAFT_BLOCK + 1);
         var range: JointMlaRange = .{};
         var args: [4]abi.Hix2Ds41SparseMlaMqaArgs = undefined;
+        var rkv_args: [4]abi.Hix2Ds41SparseMlaRkvArgs = undefined;
         var wins: [4]abi.Hix2Ds41KvWindowStoreArgs = undefined;
         var ropes: [4]abi.Hix2Ds41RopeArgs = undefined;
         var count: usize = 0;
@@ -7675,7 +7688,7 @@ pub const Runner = struct {
             const slot_pos = ref.start_pos;
             const slot_kv = ref.kv;
             const rkv = &slot_kv.ranks[ri];
-            if (rkv.kv_stream != null or rkv.main_kv_is_rkv or rkv.main_kv_is_i8 != i8_main or slot_m > slot_kv.window_cap) return false;
+            if (rkv.kv_stream != null or rkv.main_kv_is_rkv != is_rkv or (is_rkv and rkv.kv_mode != rkv_mode) or rkv.main_kv_is_i8 != i8_main or slot_m > slot_kv.window_cap) return false;
             const eff_split_k = selectMlaSplitK(rk.live_cus, n_heads_loc, slot_m, idx_topk, rk.mla_max_split_k);
             const offset = (range.take(capacity, slot_m, eff_split_k) orelse return false) * n_heads_loc;
             const slot_q_va = rk.q_va + si * n_heads_loc * head_dim * 2;
@@ -7683,16 +7696,19 @@ pub const Runner = struct {
             const slot_o_va = rk.o_va + si * n_heads_loc * head_dim * 2;
             const win_layer_va = rkv.window_va + li * slot_kv.window_cap * head_dim * 2;
             const sel_base_va: u64 = if (lay.index_source_slot) |io_slot| rk.selected_slots[io_slot] + si * idx_topk * 4 else 0;
+            const main_va = if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0;
+            const part_o_va = rk.mla_part_o_va + offset * head_dim * 4;
+            const part_lse_va = rk.mla_part_lse_va + offset * 8;
             args[count] = abi.Hix2Ds41SparseMlaMqaArgs{
                 .q_va = slot_q_va,
                 .window_va = win_layer_va,
                 .recent_kv_va = slot_kv_va,
-                .main_kv_va = if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0,
+                .main_kv_va = main_va,
                 .selected_va = sel_base_va,
                 .sink_va = lay.attn_sink_va,
                 .out_va = slot_o_va,
-                .partial_o_va = rk.mla_part_o_va + offset * head_dim * 4,
-                .partial_lse_va = rk.mla_part_lse_va + offset * 8,
+                .partial_o_va = part_o_va,
+                .partial_lse_va = part_lse_va,
                 .m_tokens = slot_m,
                 .start_pos = slot_pos,
                 .n_heads = n_heads_loc,
@@ -7706,6 +7722,36 @@ pub const Runner = struct {
                 .scale = mla_scale,
                 .pad0 = if (i8_main) abi.HIX2_DS41_MLA_FLAG_MAIN_KV_I8 else 0,
             };
+            if (is_rkv) {
+                rkv_args[count] = abi.Hix2Ds41SparseMlaRkvArgs{
+                    .q_va = slot_q_va,
+                    .window_va = win_layer_va,
+                    .recent_kv_va = slot_kv_va,
+                    .main_kv_va = main_va,
+                    .sink_kv_va = if (kv_owner_opt) |ko| rkv.main_kv_sink_vas[ko] else 0,
+                    .selected_va = sel_base_va,
+                    .sink_va = lay.attn_sink_va,
+                    .out_va = slot_o_va,
+                    .partial_o_va = part_o_va,
+                    .partial_lse_va = part_lse_va,
+                    .m_tokens = slot_m,
+                    .start_pos = slot_pos,
+                    .n_heads = n_heads_loc,
+                    .head_dim = head_dim,
+                    .rope_dim = mc.qk_rope_head_dim,
+                    .window_cap = slot_kv.window_cap,
+                    .ratio = ratio,
+                    .selected_k = idx_topk,
+                    .selected_stride = idx_topk,
+                    .prefill_kv_len = slot_m,
+                    .split_k = eff_split_k,
+                    .scale = mla_scale,
+                    .kv_mode = @backingInt(rkv.kv_mode),
+                    .row_bytes = rkv.main_kv_row_bytes,
+                    .sink_rows = @intCast(RKV_SINK_ROWS),
+                    .pad0 = 0,
+                };
+            }
             wins[count] = abi.Hix2Ds41KvWindowStoreArgs{
                 .kv_va = slot_kv_va,
                 .window_va = win_layer_va,
@@ -7767,7 +7813,11 @@ pub const Runner = struct {
         }
         // First packet of each phase waits for the entire preceding phase.
         // Within each phase the four slots have disjoint write ranges.
-        for (args[0..count], 0..) |a, i| try self.issueMla(rk, mqa_k, .{ (n_heads_loc + 7) / 8, a.m_tokens, a.split_k }, 256, a, i == 0);
+        if (is_rkv) {
+            for (rkv_args[0..count], 0..) |a, i| try self.issueMla(rk, mqa_k, .{ (n_heads_loc + 7) / 8, a.m_tokens, a.split_k }, 256, a, i == 0);
+        } else {
+            for (args[0..count], 0..) |a, i| try self.issueMla(rk, mqa_k, .{ (n_heads_loc + 7) / 8, a.m_tokens, a.split_k }, 256, a, i == 0);
+        }
         for (args[0..count], 0..) |a, i| try self.issueMla(rk, reduce, .{ n_heads_loc, a.m_tokens, 1 }, 256, a, i == 0);
         for (wins[0..count]) |w| try self.issueMla(rk, rk.k.kv_window_store, .{ w.m_tokens, (head_dim + 255) / 256, 1 }, 256, w, false);
         for (ropes[0..count], 0..) |r, i| try self.issueMla(rk, rk.k.rope_partial, .{ n_heads_loc, r.m_tokens, 1 }, 32, r, i == 0);

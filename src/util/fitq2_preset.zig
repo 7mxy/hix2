@@ -62,7 +62,8 @@ const defaults = std.StaticStringMap([]const u8).initComptime(.{
 pub fn fallback(mode: Mode, key: [*:0]const u8) ?[]const u8 {
     if (mode == .off) return null;
     const k = std.mem.span(key);
-    if (symmetric_pcie and std.mem.eql(u8, k, "HIX2_DS41_FITQ2_ASYM_PAIRS")) return "0";
+    if (symmetric_pcie and (std.mem.eql(u8, k, "HIX2_DS41_FITQ2_ASYM_PAIRS") or
+        std.mem.eql(u8, k, "HIX2_DS41_FITQ2_DECODE_MAILBOX"))) return "0";
     return defaults.get(k);
 }
 
@@ -186,9 +187,12 @@ test "fitq2_preset symmetric_pcie overrides ASYM_PAIRS and c1 enables joint veri
     defer symmetric_pcie = prev;
     symmetric_pcie = false;
     try std.testing.expectEqualStrings("1", fallback(.c1, "HIX2_DS41_FITQ2_ASYM_PAIRS").?);
+    try std.testing.expectEqualStrings("1", fallback(.c1, "HIX2_DS41_FITQ2_DECODE_MAILBOX").?);
     symmetric_pcie = true;
     try std.testing.expectEqualStrings("0", fallback(.c1, "HIX2_DS41_FITQ2_ASYM_PAIRS").?);
+    try std.testing.expectEqualStrings("0", fallback(.c1, "HIX2_DS41_FITQ2_DECODE_MAILBOX").?);
     try std.testing.expect(fallback(.off, "HIX2_DS41_FITQ2_ASYM_PAIRS") == null);
+    try std.testing.expect(fallback(.off, "HIX2_DS41_FITQ2_DECODE_MAILBOX") == null);
     var opts: struct {
         hix2_draft_depth: u32 = 0,
         hix2_fitq2_draft_three: bool = false,
@@ -232,7 +236,7 @@ test "fitq2_preset symmetric_pcie overrides ASYM_PAIRS and c1 enables joint veri
         hix2_fitq2_resident_first: bool = true,
         hix2_fitq2_narrow_index: bool = false,
         hix2_fitq2_gate_norm: bool = true,
-        hix2_fitq2_limit_gate: bool = true,
+        hix2_fitq2_limit_gate: bool = false,
         hix2_fitq2_pf_fences: bool = true,
         hix2_fitq2_rope_batch: bool = false,
         hix2_fitq2_align_group: bool = false,

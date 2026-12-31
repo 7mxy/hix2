@@ -3015,10 +3015,8 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 try out.print("Error: --speculator dspine2 uses 100% lossless full-depth prefill; remove --approx-prefill\n", .{});
                 return error.InvalidArgs;
             }
-            // Milestone 1 exact-parity target is fp16; hi2-8b (lb12, exact FP16 k_pe) is the
-            // planned Milestone 2 compressed KV pairing once fp16 parity is verified.
-            if (dsv41_kv_ring != 0 or dsv41_kv_i8 or dsv41_kv_mode != .fp16) {
-                try out.print("Error: --speculator dspine2 Milestone 1 requires --kv-cache fp16 (hi2-8b pairing planned for Milestone 2)\n", .{});
+            if (dsv41_kv_ring != 0 or dsv41_kv_i8 or (dsv41_kv_mode != .fp16 and dsv41_kv_mode != .hi2_8b)) {
+                try out.print("Error: --speculator dspine2 supports --kv-cache fp16 or hi2-8b\n", .{});
                 return error.InvalidArgs;
             }
             const dir = dspine2_model_spec orelse {
@@ -3233,7 +3231,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             ) struct { kv: u64, scratch: u64, floor: u64 } {
                 const rc = ds41_runner.RunnerConfig{
                     .fitq2_index_scratch = ds41_runner.fitq2IndexScratch(mc_ptr, tp_world, qm == .fitq2, !is_mtl and target_spec.id == .gfx1030, kv_res_toks, kv_i8_en),
-                    .min_verify_logits_cap = if (tp_world == 4 and qm == .fitq2 and util_mod.env.parseBoolTrue(util_mod.env.getSlice("HIX2_DS41_FITQ2_JOINT24") orelse "0")) 24 else if (has_dspine2) 8 else 1,
+                    .min_verify_logits_cap = if (tp_world == 4 and qm == .fitq2 and util_mod.env.parseBoolTrue(util_mod.env.getSlice("HIX2_DS41_FITQ2_JOINT24") orelse "0")) 24 else if (has_dspine2) 24 else 1,
                     .max_seq_len = max_s,
                     .max_chunk = chk,
                     .prefill_span = span,

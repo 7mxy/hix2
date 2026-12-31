@@ -1353,7 +1353,7 @@ test "FITQ2 mixed prompt always leaves a full suffix and makes progress" {
 
 const d7mod = @import("d7.zig");
 pub const DeepSeek41Engine = struct {
-    d7: ?d7mod.Probe = null,
+    d7_slots: [4]?d7mod.Probe = @splat(null),
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
     cfg: EngineConfig,
@@ -1651,7 +1651,7 @@ pub const DeepSeek41Engine = struct {
         }
         const rcfg = ds41_runner.RunnerConfig{
             .fitq2_index_scratch = ds41_runner.fitq2IndexScratch(&mc, tp_world, w_ranks[0].quant_mode == .fitq2, backend_kind == .kfd_aql and device.gfxTarget(dev_indices[0]) == hal.parseGfxTarget("gfx1030"), eff_kv_ring, eff_kv_i8),
-            .min_verify_logits_cap = if (!cfg.fitq2_request_depth and tp_world == 4 and cfg.max_active_seqs >= 2) 24 else if (joint24) 24 else if (cfg.fitq2_request_depth and tp_world == 4 and w_ranks[0].quant_mode == .fitq2 and util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_JOINT16") orelse "0")) 16 else if (cfg.dspine2_model_spec != null) 8 else 1,
+            .min_verify_logits_cap = if (!cfg.fitq2_request_depth and tp_world == 4 and cfg.max_active_seqs >= 2) 24 else if (joint24 or (cfg.dspine2_model_spec != null and tp_world == 4 and cfg.max_active_seqs >= 2)) 24 else if (cfg.fitq2_request_depth and tp_world == 4 and w_ranks[0].quant_mode == .fitq2 and util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_JOINT16") orelse "0")) 16 else if (cfg.dspine2_model_spec != null) 8 else 1,
             .max_seq_len = cfg.max_seq_len,
             .max_chunk = cfg.max_chunk,
             .prefill_span = cfg.prefill_span,
@@ -1911,7 +1911,7 @@ pub const DeepSeek41Engine = struct {
         if (cfg.dspine2_model_spec) |draft_dir| {
             if (backend_kind != .kfd_aql or tp_world != 4 or
                 mc.num_hidden_layers != 40 or mc.hidden_size != 5120 or mc.vocab_size != 129280 or
-                rcfg.kv_mode != .fp16 or rcfg.kv_resident_tokens != 0 or
+                (rcfg.kv_mode != .fp16 and rcfg.kv_mode != .hi2_8b) or rcfg.kv_resident_tokens != 0 or
                 mtp_rt_opt != null or w_ranks[0].quant_mode != .fitq2 or w_ranks[0].mtp != null)
             {
                 return error.InvalidD7;
@@ -2030,10 +2030,8 @@ pub const DeepSeek41Engine = struct {
                     if (pk.*) |*mk| mk.reset();
                 }
                 sl.history.clearRetainingCapacity();
-                if (self.d7 != null) {
-                    self.d7 = null;
-                    self.rn.d7_prompt = 0;
-                }
+                if (sl.slot_idx < 4) self.d7_slots[sl.slot_idx] = null;
+                self.rn.d7_prompt = if (self.anyD7Active()) 1 else 0;
                 self.total_requests_cancelled += 1;
                 return true;
             }
@@ -2304,32 +2302,22 @@ pub const DeepSeek41Engine = struct {
                 }
             }
             const sl = tgt orelse break;
-            if (self.rn.d7_native != null) {
-                var any_active = false;
-                for (self.slots) |*s_chk| {
-                    if (s_chk.in_use) {
-                        any_active = true;
-                        break;
-                    }
-                }
-                if (any_active) break;
-            }
+            if (self.rn.d7_native != null and sl.slot_idx >= 4) break;
             if (sl.kv.lent) try self.rn.reclaimKv(&sl.kv, sl.slot_idx);
             const wr = self.waiting.orderedRemove(0);
             defer self.allocator.free(wr.prompt_tokens);
             if (self.rn.d7_native) |native| {
-                // Milestone 1 runs one active DSpine2 request at a time with dynamic prompt >= 128.
+                // Supports up to 4 concurrent DSpine2 slots via per-slot capture rings.
                 // Prompts < 128 tokens or non-greedy sampling fall back cleanly to AR decode.
-                if (util.sampling.isGreedy(wr.sampling) and !wr.sampling.hix2_fitq2_sixth and
+                if (sl.slot_idx < 4 and util.sampling.isGreedy(wr.sampling) and !wr.sampling.hix2_fitq2_sixth and
                     d7mod.supported(wr.prompt_tokens.len, self.cfg.max_seq_len))
                 {
-                    try native.resetForRequest(wr.prompt_tokens.len);
-                    self.d7 = .{ .prompt_len = wr.prompt_tokens.len };
-                    self.rn.d7_prompt = wr.prompt_tokens.len;
-                } else {
-                    self.d7 = null;
-                    self.rn.d7_prompt = 0;
+                    try native.resetForRequestSlot(sl.slot_idx, wr.prompt_tokens.len);
+                    self.d7_slots[sl.slot_idx] = .{ .prompt_len = wr.prompt_tokens.len };
+                } else if (sl.slot_idx < 4) {
+                    self.d7_slots[sl.slot_idx] = null;
                 }
+                self.rn.d7_prompt = if (self.anyD7Active()) 1 else 0;
             }
 
             // Preserve any un-snapshotted evicted prefix (e.g. prompt + generated reply for multi-turn chat)
@@ -2439,12 +2427,15 @@ pub const DeepSeek41Engine = struct {
         }.check);
     }
 
+    fn anyD7Active(self: *const DeepSeek41Engine) bool {
+        for (self.d7_slots) |ds| if (ds != null) return true;
+        return false;
+    }
+
     fn finishSlot(self: *DeepSeek41Engine, sl: *Slot, tok: ?u32, reason: []const u8) !void {
         sl.in_use = false;
-        if (self.d7 != null) {
-            self.d7 = null;
-            self.rn.d7_prompt = 0;
-        }
+        if (sl.slot_idx < 4) self.d7_slots[sl.slot_idx] = null;
+        self.rn.d7_prompt = if (self.anyD7Active()) 1 else 0;
         self.tick += 1;
         sl.last_used = self.tick;
         sl.spec_sched.observeRetire(&self.spec_prior);
@@ -2462,7 +2453,9 @@ pub const DeepSeek41Engine = struct {
     }
 
     fn emitSlotToken(self: *DeepSeek41Engine, sl: *Slot, tok: u32, pos_after: usize) !bool {
-        if (self.d7) |*probe| try probe.check(sl.generated_count, tok);
+        if (sl.slot_idx < 4) {
+            if (self.d7_slots[sl.slot_idx]) |*probe| try probe.check(sl.generated_count, tok);
+        }
         sl.generated_count += 1;
         const is_eos = self.eos.contains(sl.eos_token_id, tok);
         const max_hit = (sl.sampling.max_tokens > 0 and sl.generated_count >= sl.sampling.max_tokens) or
@@ -3116,12 +3109,199 @@ pub const DeepSeek41Engine = struct {
         std.debug.print("[fitq2-draft-seed] offset={d} rank={d} pos={d} s0={x} s1={x} s2={x} last={x}\n", .{ token_offset, rank, state.next_main_pos, sig[0], sig[1], sig[2], sig[3] });
     }
 
+    fn stepD7BatchTurn(self: *DeepSeek41Engine) !bool {
+        if (self.rn.d7_native == null or self.rn.ranks.len != 4 or self.rn.verify_logits_cap < 12) return false;
+        const n_slots = self.slots.len;
+        const Seg = struct {
+            idx: usize,
+            off: usize = 0,
+            width: usize = 0,
+            ids: [d7mod.MAX_DRAFT_TOKENS]u32 = @splat(0),
+            k: usize = 0,
+        };
+        var segs: [4]Seg = undefined;
+        var n: usize = 0;
+        for (0..n_slots) |off| {
+            if (n >= 4) break;
+            const idx = (self.rr_cursor + off) % n_slots;
+            const sl = &self.slots[idx];
+            if (!slotReadyToDecode(sl) or sl.slot_idx >= 4 or self.d7_slots[sl.slot_idx] == null) continue;
+            if (!util.sampling.isGreedy(sl.sampling)) continue;
+            const rem_gen: usize = if (sl.sampling.max_tokens > 0) (sl.sampling.max_tokens -| sl.generated_count) else std.math.maxInt(usize);
+            const rem_ctx: usize = self.cfg.max_seq_len -| (sl.processed_pos + 1);
+            if (@min(rem_gen -| 1, rem_ctx -| 1) < 1) continue;
+            segs[n] = .{ .idx = idx };
+            n += 1;
+        }
+        if (n < 2) return false;
+
+        const row_budget: usize = @min(@as(usize, 24), self.rn.verify_logits_cap);
+        const per_slot_rows: usize = @min(@as(usize, 6), row_budget / n);
+        if (per_slot_rows < 2) return false;
+        const max_k_slot: usize = per_slot_rows - 1;
+
+        var refs: [24]ds41_runner.BatchSlotRef = undefined;
+        var tokens: [24]u32 = undefined;
+        var greedy: [24]u32 = undefined;
+        var used: usize = 0;
+        const t_d0 = std.Io.Timestamp.now(self.rn.io, .awake);
+        for (segs[0..n]) |*seg| {
+            const sl = &self.slots[seg.idx];
+            const p_pos = sl.processed_pos;
+            const anchor_tok = sl.history.items[p_pos];
+            const rem_gen: usize = if (sl.sampling.max_tokens > 0) (sl.sampling.max_tokens -| sl.generated_count) else std.math.maxInt(usize);
+            const rem_ctx: usize = self.cfg.max_seq_len -| (p_pos + 1);
+            const eff_k = @min(max_k_slot, @min(rem_gen -| 1, rem_ctx -| 1));
+            try self.d7_slots[sl.slot_idx].?.validateAnchor(p_pos - sl.orig_prompt_len, anchor_tok);
+            seg.ids = try self.rn.d7DraftSlot(sl.slot_idx, &sl.kv, p_pos, anchor_tok);
+            seg.k = eff_k;
+            seg.off = used;
+            seg.width = eff_k + 1;
+            tokens[used] = anchor_tok;
+            @memcpy(tokens[used + 1 ..][0..eff_k], seg.ids[0..eff_k]);
+            for (0..seg.width) |j| {
+                refs[used + j] = .{
+                    .kv = &sl.kv,
+                    .start_pos = @intCast(p_pos + j),
+                    .ngram = &sl.ngram,
+                    .verify_rows = if (j == 0) @intCast(seg.width) else 0,
+                    .d7_slot = @intCast(sl.slot_idx),
+                };
+            }
+            used += seg.width;
+        }
+        const t_d1 = std.Io.Timestamp.now(self.rn.io, .awake);
+        {
+            const prev_d7p = self.rn.d7_prompt;
+            const prev_shard = self.rn.fitq2_joint_shardq;
+            const prev_grid = self.rn.fitq2_grid24;
+            const prev_head = self.rn.fitq2_head24;
+            const prev_adaptive = self.rn.fitq2_adaptive_loan;
+            const prev_compact = self.rn.fitq2_compact_groups;
+            const prev_expert48 = self.rn.fitq2_expert48;
+            const prev_tile = self.rn.fitq2_tile_verify;
+            const prev_plain8 = self.rn.fitq2_plain8;
+            const prev_reuse8 = self.rn.fitq2_reuse8;
+            const prev_row_sel = self.rn.fitq2_row_select;
+            const prev_bc = self.rn.fitq2_byte_cache;
+            const prev_gf = self.rn.fitq2_gate_first;
+            const prev_rf = self.rn.fitq2_resident_first;
+            const prev_freq = self.rn.fitq2_frequency;
+            const prev_pi = self.rn.fitq2_pair_issue;
+            const prev_cb = self.rn.fitq2_copy_blocks;
+            const prev_host = self.rn.fitq2_host_reduce;
+            const prev_mc = self.rn.fitq2_mask_copy;
+            const prev_de = self.rn.fitq2_defer_engram;
+            const prev_ni = self.rn.fitq2_narrow_index;
+            const prev_gn = self.rn.fitq2_gate_norm;
+            const prev_lg = self.rn.fitq2_limit_gate;
+            defer self.rn.d7_prompt = prev_d7p;
+            defer self.rn.fitq2_joint_shardq = prev_shard;
+            defer self.rn.fitq2_grid24 = prev_grid;
+            defer self.rn.fitq2_head24 = prev_head;
+            defer self.rn.fitq2_adaptive_loan = prev_adaptive;
+            defer self.rn.fitq2_compact_groups = prev_compact;
+            defer self.rn.fitq2_expert48 = prev_expert48;
+            defer self.rn.fitq2_tile_verify = prev_tile;
+            defer self.rn.fitq2_plain8 = prev_plain8;
+            defer self.rn.fitq2_reuse8 = prev_reuse8;
+            defer self.rn.fitq2_row_select = prev_row_sel;
+            defer self.rn.fitq2_byte_cache = prev_bc;
+            defer self.rn.fitq2_gate_first = prev_gf;
+            defer self.rn.fitq2_resident_first = prev_rf;
+            defer self.rn.fitq2_frequency = prev_freq;
+            defer self.rn.fitq2_pair_issue = prev_pi;
+            defer self.rn.fitq2_copy_blocks = prev_cb;
+            defer self.rn.fitq2_host_reduce = prev_host;
+            defer self.rn.fitq2_mask_copy = prev_mc;
+            defer self.rn.fitq2_defer_engram = prev_de;
+            defer self.rn.fitq2_narrow_index = prev_ni;
+            defer self.rn.fitq2_gate_norm = prev_gn;
+            defer self.rn.fitq2_limit_gate = prev_lg;
+            self.rn.d7_prompt = 0; // batch path dispatches strictly via refs[si].d7_slot
+            if (self.w.quant_mode == .fitq2 and !self.rn.is_metal and
+                self.rn.device.gfxTarget(self.rn.ranks[0].dev_idx) == hal.parseGfxTarget("gfx1030"))
+            {
+                var use_mc = true;
+                var use_de = true;
+                var use_gn = true;
+                var use_lg = true;
+                for (segs[0..n]) |seg| {
+                    const s = self.slots[seg.idx].sampling;
+                    use_mc = use_mc and s.hix2_fitq2_mask_copy;
+                    use_de = use_de and s.hix2_fitq2_defer_engram;
+                    use_gn = use_gn and s.hix2_fitq2_gate_norm;
+                    use_lg = use_lg and s.hix2_fitq2_limit_gate;
+                }
+                self.rn.fitq2_joint_shardq = self.rn.rcfg.min_verify_logits_cap >= 24;
+                self.rn.fitq2_grid24 = self.rn.rcfg.min_verify_logits_cap >= 24;
+                self.rn.fitq2_head24 = self.rn.rcfg.min_verify_logits_cap >= 24;
+                self.rn.fitq2_adaptive_loan = true;
+                self.rn.fitq2_compact_groups = true;
+                self.rn.fitq2_expert48 = true;
+                self.rn.fitq2_tile_verify = true;
+                self.rn.fitq2_plain8 = true;
+                self.rn.fitq2_reuse8 = false;
+                self.rn.fitq2_row_select = false;
+                self.rn.fitq2_byte_cache = false;
+                self.rn.fitq2_mask_copy = use_mc;
+                self.rn.fitq2_defer_engram = use_de;
+                self.rn.fitq2_narrow_index = true;
+                self.rn.fitq2_gate_norm = use_gn;
+                self.rn.fitq2_limit_gate = use_lg;
+                self.rn.fitq2_gate_first = true;
+                self.rn.fitq2_resident_first = false;
+                self.rn.fitq2_frequency = false;
+                self.rn.fitq2_pair_issue = true;
+                self.rn.fitq2_copy_blocks = 16;
+                if (self.rn.fitq2_decode_tp_group != null) self.rn.fitq2_host_reduce = true;
+            }
+            try self.rn.forwardBatchStep(refs[0..used], tokens[0..used], greedy[0..used], true);
+        }
+        const t_d2 = std.Io.Timestamp.now(self.rn.io, .awake);
+        var kept_sum: usize = 0;
+        for (segs[0..n]) |seg| {
+            const sl = &self.slots[seg.idx];
+            const pos = sl.processed_pos;
+            const vr = spec.driver.verifyGreedyPreds(seg.ids[0..seg.k], greedy[seg.off .. seg.off + seg.width]);
+            const n_acc = vr.n_accepted;
+            const tail_tok = vr.bonus_or_fix_tok;
+            const trim = self.stopTrimAcceptedCount(sl, pos, seg.ids[0..n_acc]);
+            const keep_acc = trim.keep_acc;
+            sl.spec_sched.observe(@intCast(n_acc), @intCast(seg.k));
+            self.total_mtp_drafted += seg.k;
+            self.total_mtp_accepted += n_acc;
+            self.total_mtp_verify_steps += 1;
+            self.total_decode_steps += keep_acc + 1;
+            kept_sum += keep_acc + 1;
+            if (keep_acc < seg.k) {
+                try self.rn.restoreVerifyBackup(&sl.kv, @intCast(pos), @intCast(keep_acc), @intCast(seg.k));
+                sl.ngram.truncate(pos + keep_acc + 1);
+            }
+            sl.processed_pos = pos + keep_acc + 1;
+            for (0..n_acc) |ai| {
+                if (try self.emitSlotToken(sl, seg.ids[ai], pos + ai + 1)) break;
+            }
+            if (sl.in_use and !trim.stopped_in_drafts) {
+                _ = try self.emitSlotToken(sl, tail_tok, pos + n_acc + 1);
+            }
+        }
+        if (self.rn.prof_phases or self.mtp_prof) {
+            const d_ms = @as(f64, @floatFromInt(t_d0.durationTo(t_d1).nanoseconds)) / 1.0e6;
+            const v_ms = @as(f64, @floatFromInt(t_d1.durationTo(t_d2).nanoseconds)) / 1.0e6;
+            std.debug.print("[D7-BATCH-PROF] n={d} rows={d} kept={d} draft={d:.2}ms verify={d:.2}ms sum={d:.2}ms\n", .{ n, used, kept_sum, d_ms, v_ms, d_ms + v_ms });
+        }
+        self.rr_cursor = (segs[n - 1].idx + 1) % n_slots;
+        return true;
+    }
+
     fn stepD7Turn(self: *DeepSeek41Engine, active_dec: u32) !bool {
+        _ = active_dec;
         const n = self.slots.len;
         for (0..n) |off| {
             const idx = (self.rr_cursor + off) % n;
             const sl = &self.slots[idx];
-            if (!slotReadyToDecode(sl)) continue;
+            if (!slotReadyToDecode(sl) or sl.slot_idx >= 4 or self.d7_slots[sl.slot_idx] == null) continue;
             const p_pos = sl.processed_pos;
             const anchor_tok = sl.history.items[p_pos];
             const rem_gen: usize = if (sl.sampling.max_tokens > 0)
@@ -3132,15 +3312,15 @@ pub const DeepSeek41Engine = struct {
             const max_k_avail: usize = @min(rem_gen -| 1, rem_ctx -| 1);
             const eff_k: usize = @min(max_k_avail, d7mod.MAX_DRAFT_TOKENS);
             if (eff_k == 0) return false;
-            if (!util.sampling.isGreedy(sl.sampling) or active_dec != 1 or self.rn.ranks.len != 4 or
+            if (!util.sampling.isGreedy(sl.sampling) or self.rn.ranks.len != 4 or
                 p_pos < sl.orig_prompt_len or self.rn.verify_logits_cap < 8 or
                 sl.kv.max_verify_tokens < 8 or sl.kv.window_cap < 8 or self.cfg.max_chunk < 8)
             {
                 return error.InvalidD7;
             }
             const t_d0 = std.Io.Timestamp.now(self.rn.io, .awake);
-            try self.d7.?.validateAnchor(p_pos - sl.orig_prompt_len, anchor_tok);
-            const ids = try self.rn.d7Draft(&sl.kv, p_pos, anchor_tok);
+            try self.d7_slots[sl.slot_idx].?.validateAnchor(p_pos - sl.orig_prompt_len, anchor_tok);
+            const ids = try self.rn.d7DraftSlot(sl.slot_idx, &sl.kv, p_pos, anchor_tok);
             const t_d1 = std.Io.Timestamp.now(self.rn.io, .awake);
 
             var verify_toks: [d7mod.MAX_DRAFT_TOKENS + 1]u32 = undefined;
@@ -3149,6 +3329,12 @@ pub const DeepSeek41Engine = struct {
             @memcpy(verify_toks[1 .. 1 + eff_k], ids[0..eff_k]);
             const m_ver = eff_k + 1;
             {
+                const prev_d7s = self.rn.d7_active_slot;
+                const prev_d7p = self.rn.d7_prompt;
+                defer self.rn.d7_active_slot = prev_d7s;
+                defer self.rn.d7_prompt = prev_d7p;
+                self.rn.d7_active_slot = sl.slot_idx;
+                self.rn.d7_prompt = sl.orig_prompt_len;
                 const min_uses = self.rn.fitq2_stage_min_uses;
                 const adaptive = self.rn.fitq2_adaptive_loan;
                 const host_reduce = self.rn.fitq2_host_reduce;
@@ -3263,7 +3449,10 @@ pub const DeepSeek41Engine = struct {
         if (self.cfg.fitq2_request_depth) return self.stepDecodeTurnTp4();
         const n = self.slots.len;
         const active_dec = self.activeDecodeCount();
-        if (self.d7 != null) if (try self.stepD7Turn(active_dec)) return true;
+        if (self.anyD7Active()) {
+            if (try self.stepD7BatchTurn()) return true;
+            if (try self.stepD7Turn(active_dec)) return true;
+        }
         if (try self.stepJointVerify(active_dec)) return true;
         for (0..n) |off| {
             const idx = (self.rr_cursor + off) % n;
@@ -3527,7 +3716,10 @@ pub const DeepSeek41Engine = struct {
     fn stepDecodeTurnTp4(self: *DeepSeek41Engine) !bool {
         const n = self.slots.len;
         const active_dec = self.activeDecodeCount();
-        if (self.d7 != null) if (try self.stepD7Turn(active_dec)) return true;
+        if (self.anyD7Active()) {
+            if (try self.stepD7BatchTurn()) return true;
+            if (try self.stepD7Turn(active_dec)) return true;
+        }
         if (try self.stepPresetJointVerify(active_dec)) return true;
         for (0..n) |off| {
             const idx = (self.rr_cursor + off) % n;
@@ -4232,11 +4424,25 @@ pub const DeepSeek41Engine = struct {
                 try self.rn.forwardPrefixStep(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.prompt_tail.?.prefix_layers, next_hint, sl.sampling.steer_alpha);
                 break :blk_ap 0;
             } else if (use_span) blk_sp: {
+                const prev_d7s = self.rn.d7_active_slot;
+                const prev_d7p = self.rn.d7_prompt;
+                defer self.rn.d7_active_slot = prev_d7s;
+                defer self.rn.d7_prompt = prev_d7p;
+                self.rn.d7_active_slot = sl.slot_idx;
+                self.rn.d7_prompt = if (sl.slot_idx < 4 and self.d7_slots[sl.slot_idx] != null) sl.orig_prompt_len else 0;
                 const sp = try self.rn.forwardSpanStepOpts(&sl.kv, toks, @intCast(start_pos), &sl.ngram, sl.sampling.steer_alpha, capture_span_taps, mtp_min_tail);
                 span_tap_start_rel = sp.tap_start_rel;
                 span_tap_len = sp.tap_len;
                 break :blk_sp sp.next_tok;
-            } else try self.rn.forwardStepWithPrefetchOpts(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null, next_hint, sl.sampling.steer_alpha, cap_resid_here);
+            } else blk_d7pf: {
+                const prev_d7s = self.rn.d7_active_slot;
+                const prev_d7p = self.rn.d7_prompt;
+                defer self.rn.d7_active_slot = prev_d7s;
+                defer self.rn.d7_prompt = prev_d7p;
+                self.rn.d7_active_slot = sl.slot_idx;
+                self.rn.d7_prompt = if (sl.slot_idx < 4 and self.d7_slots[sl.slot_idx] != null) sl.orig_prompt_len else 0;
+                break :blk_d7pf try self.rn.forwardStepWithPrefetchOpts(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null, next_hint, sl.sampling.steer_alpha, cap_resid_here);
+            };
             if (use_span) {
                 if (capture_span_taps and span_tap_len > 0) {
                     if (self.mtp_rt) |*mr| {
@@ -4437,6 +4643,12 @@ pub const DeepSeek41Engine = struct {
                 const was_wide_sp = self.rn.fitq2_wide_groups;
                 defer self.rn.fitq2_wide_groups = was_wide_sp;
                 if (sl.sampling.hix2_fitq2_wide_prefill and self.rn.ranks.len == 4 and self.w.quant_mode == .fitq2) self.rn.fitq2_wide_groups = true;
+                const prev_d7s = self.rn.d7_active_slot;
+                const prev_d7p = self.rn.d7_prompt;
+                defer self.rn.d7_active_slot = prev_d7s;
+                defer self.rn.d7_prompt = prev_d7p;
+                self.rn.d7_active_slot = sl.slot_idx;
+                self.rn.d7_prompt = if (sl.slot_idx < 4 and self.d7_slots[sl.slot_idx] != null) sl.orig_prompt_len else 0;
                 const sp = try self.rn.forwardSpanStepOpts(&sl.kv, span_toks, @intCast(span_start_pos), &sl.ngram, sl.sampling.steer_alpha, capture_span_taps, mtp_min_tail);
                 if (capture_span_taps and sp.tap_len > 0) {
                     if (self.mtp_rt) |*mr| {
@@ -4573,7 +4785,15 @@ pub const DeepSeek41Engine = struct {
                     sl.sampling.hix2_fitq2_tail_cone and !mixed and sl.cached_prompt_tokens == 0;
                 try self.rn.forwardPromptPrefix(&sl.kv, toks, @intCast(start_pos), &sl.ngram, next_hint, layers);
                 break :blk null;
-            } else try self.rn.forwardStepWithPrefetch(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null, next_hint);
+            } else blk_d7pf2: {
+                const prev_d7s = self.rn.d7_active_slot;
+                const prev_d7p = self.rn.d7_prompt;
+                defer self.rn.d7_active_slot = prev_d7s;
+                defer self.rn.d7_prompt = prev_d7p;
+                self.rn.d7_active_slot = sl.slot_idx;
+                self.rn.d7_prompt = if (sl.slot_idx < 4 and self.d7_slots[sl.slot_idx] != null) sl.orig_prompt_len else 0;
+                break :blk_d7pf2 try self.rn.forwardStepWithPrefetch(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null, next_hint);
+            };
             // Shortened chunks have no draft taps. The full suffix covers the draft KV window.
             if (prefix_layers == null) if (self.mtp_rt) |*mr| {
                 if (sl.mtp_kv) |*mk| {

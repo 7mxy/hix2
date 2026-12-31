@@ -3391,7 +3391,367 @@ pub const VulkanHal = struct {
         defer self.mutex.unlock();
         _ = try self.submitCopyListInternal(dev, segs, wait_sigs, VK_NULL_HANDLE, 0, true, done_sig);
     }
+
+    /// Loads and validates a combined `hix2-kir-vulkan-bundle/1` SPIR-V 1.6 module
+    /// + JSON manifest into one `VkShaderModule` and per-kernel `VkComputePipeline`
+    /// handles backed by `ds.pipeline_cache` and exact `push_const_range_bytes`.
+    /// Caller must call `bundle.deinit()` before `self.halHandle().deinit()`.
+    pub fn loadKirTier1Bundle(
+        self: *VulkanHal,
+        dev: u32,
+        manifest_json: []const u8,
+        spv_bytes: []const u8,
+    ) !KirTier1Bundle {
+        if (dev >= self.num_devs or !self.devs[dev].active) return error.InvalidGpu;
+
+        var manifest = try parseKirBundleManifest(self.allocator, manifest_json);
+        errdefer manifest.deinit(self.allocator);
+
+        const ds = &self.devs[dev];
+        try validateKirBundleForDevice(
+            &manifest,
+            spv_bytes,
+            ds.caps.api_version,
+            ds.caps.max_push_constants_size,
+            ds.caps.max_compute_shared_mem_size,
+        );
+
+        const aligned = try self.allocator.alignedAlloc(u32, .@"4", spv_bytes.len / 4);
+        defer self.allocator.free(aligned);
+        @memcpy(std.mem.sliceAsBytes(aligned), spv_bytes);
+
+        const sci: VkShaderModuleCreateInfo = .{
+            .codeSize = spv_bytes.len,
+            .pCode = aligned.ptr,
+        };
+        var shader_module: VkShaderModule = VK_NULL_HANDLE;
+        const sres = ds.api.create_shader_module(ds.dev, &sci, null, &shader_module);
+        if (sres != VK_SUCCESS) return mapVkErr(sres);
+        errdefer ds.api.destroy_shader_module(ds.dev, shader_module, null);
+
+        var pipelines = try self.allocator.alloc(KirBundlePipeline, manifest.entries.len);
+        var built_count: usize = 0;
+        errdefer {
+            for (pipelines[0..built_count]) |p| {
+                ds.api.destroy_pipeline(ds.dev, p.pipeline, null);
+                ds.api.destroy_pipeline_layout(ds.dev, p.layout, null);
+            }
+            self.allocator.free(pipelines);
+        }
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        for (manifest.entries, 0..) |entry, i| {
+            const pc_range: VkPushConstantRange = .{
+                .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+                .offset = 0,
+                .size = entry.push_const_range_bytes,
+            };
+            const pl_ci: VkPipelineLayoutCreateInfo = .{
+                .pushConstantRangeCount = if (entry.push_const_range_bytes > 0) 1 else 0,
+                .pPushConstantRanges = if (entry.push_const_range_bytes > 0) @ptrCast(&pc_range) else null,
+            };
+            var layout: VkPipelineLayout = VK_NULL_HANDLE;
+            const lres = ds.api.create_pipeline_layout(ds.dev, &pl_ci, null, &layout);
+            if (lres != VK_SUCCESS) return mapVkErr(lres);
+            errdefer ds.api.destroy_pipeline_layout(ds.dev, layout, null);
+
+            var name_z_buf: [128]u8 = undefined;
+            if (entry.name.len + 1 > name_z_buf.len) return error.InvalidKirManifest;
+            @memcpy(name_z_buf[0..entry.name.len], entry.name);
+            name_z_buf[entry.name.len] = 0;
+            const name_z: [*:0]const u8 = @ptrCast(&name_z_buf[0]);
+
+            var req_sg: VkPipelineShaderStageRequiredSubgroupSizeCreateInfo = .{
+                .requiredSubgroupSize = FORCED_SUBGROUP_SIZE,
+            };
+            const stage: VkPipelineShaderStageCreateInfo = .{
+                .pNext = if (ds.caps.force_wave32) &req_sg else null,
+                .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                .module = shader_module,
+                .pName = name_z,
+            };
+            const cp_ci: VkComputePipelineCreateInfo = .{
+                .stage = stage,
+                .layout = layout,
+            };
+            var pipeline: VkPipeline = VK_NULL_HANDLE;
+            const pres = ds.api.create_compute_pipelines(ds.dev, ds.pipeline_cache, 1, @ptrCast(&cp_ci), null, @ptrCast(&pipeline));
+            if (pres != VK_SUCCESS) return mapVkErr(pres);
+
+            pipelines[i] = .{
+                .name = entry.name,
+                .pipeline = pipeline,
+                .layout = layout,
+                .block_threads = entry.block_threads,
+                .lds_bytes = entry.lds_bytes,
+                .bda_pointer_params = entry.bda_pointer_params,
+                .scalar_params = entry.scalar_params,
+                .push_const_bytes = entry.push_const_bytes,
+                .push_const_range_bytes = entry.push_const_range_bytes,
+            };
+            built_count += 1;
+        }
+
+        return .{
+            .vk = self,
+            .dev = dev,
+            .allocator = self.allocator,
+            .manifest = manifest,
+            .shader_module = shader_module,
+            .pipelines = pipelines,
+        };
+    }
 };
+
+// ---------------------------------------------------------------------------
+// Zero-ROCm `hix2-kir` Tier 1 Vulkan bundle manifest & pipeline registry
+// ---------------------------------------------------------------------------
+
+pub const KIR_BUNDLE_FORMAT = "hix2-kir-vulkan-bundle/1";
+pub const KIR_TIER1_EXPECTED_COUNT: usize = 43;
+
+pub const KirBundleError = error{
+    InvalidKirManifest,
+    UnsupportedKirWaveSize,
+    DuplicateKirKernelName,
+    InvalidKirPushConstLayout,
+    InvalidKirSpirv,
+    KirPushConstTooLarge,
+    KirSharedMemTooLarge,
+};
+
+pub const KirBundleEntry = struct {
+    name: []u8,
+    group: []u8,
+    block_threads: u32,
+    lds_bytes: u32,
+    num_params: u32,
+    bda_pointer_params: u32,
+    scalar_params: u32,
+    push_const_bytes: u32,
+    push_const_range_bytes: u32,
+};
+
+pub const KirBundleManifest = struct {
+    wave_size: u32,
+    entries: []KirBundleEntry,
+
+    pub fn deinit(self: *KirBundleManifest, allocator: std.mem.Allocator) void {
+        for (self.entries) |e| {
+            allocator.free(e.name);
+            allocator.free(e.group);
+        }
+        allocator.free(self.entries);
+        self.entries = &.{};
+    }
+
+    pub fn find(self: *const KirBundleManifest, name: []const u8) ?*const KirBundleEntry {
+        for (self.entries) |*e| {
+            if (std.mem.eql(u8, e.name, name)) return e;
+        }
+        return null;
+    }
+};
+
+pub const KirBundlePipeline = struct {
+    name: []const u8,
+    pipeline: VkPipeline,
+    layout: VkPipelineLayout,
+    block_threads: u32,
+    lds_bytes: u32,
+    bda_pointer_params: u32,
+    scalar_params: u32,
+    push_const_bytes: u32,
+    push_const_range_bytes: u32,
+};
+
+pub const KirTier1Bundle = struct {
+    vk: *VulkanHal,
+    dev: u32,
+    allocator: std.mem.Allocator,
+    manifest: KirBundleManifest,
+    shader_module: VkShaderModule,
+    pipelines: []KirBundlePipeline,
+
+    pub fn find(self: *const KirTier1Bundle, name: []const u8) ?*const KirBundlePipeline {
+        for (self.pipelines) |*p| {
+            if (std.mem.eql(u8, p.name, name)) return p;
+        }
+        return null;
+    }
+
+    pub fn verifyHandles(self: *const KirTier1Bundle) bool {
+        if (self.shader_module == VK_NULL_HANDLE or self.pipelines.len == 0) return false;
+        for (self.pipelines) |p| {
+            if (p.pipeline == VK_NULL_HANDLE or p.layout == VK_NULL_HANDLE) return false;
+        }
+        return true;
+    }
+
+    pub fn deinit(self: *KirTier1Bundle) void {
+        if (self.dev < self.vk.num_devs and self.vk.devs[self.dev].active) {
+            const ds = &self.vk.devs[self.dev];
+            self.vk.mutex.lock();
+            for (self.pipelines) |p| {
+                if (p.pipeline != VK_NULL_HANDLE) ds.api.destroy_pipeline(ds.dev, p.pipeline, null);
+                if (p.layout != VK_NULL_HANDLE) ds.api.destroy_pipeline_layout(ds.dev, p.layout, null);
+            }
+            if (self.shader_module != VK_NULL_HANDLE) ds.api.destroy_shader_module(ds.dev, self.shader_module, null);
+            self.vk.mutex.unlock();
+        }
+        self.allocator.free(self.pipelines);
+        self.pipelines = &.{};
+        self.shader_module = VK_NULL_HANDLE;
+        self.manifest.deinit(self.allocator);
+    }
+};
+
+fn isValidKirIdent(name: []const u8) bool {
+    if (name.len == 0 or name.len >= 128) return false;
+    for (name, 0..) |ch, i| {
+        const is_alpha = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or ch == '_';
+        const is_digit = ch >= '0' and ch <= '9';
+        if (i == 0 and !is_alpha) return false;
+        if (!is_alpha and !is_digit) return false;
+    }
+    return true;
+}
+
+fn jsonObjGetU32(obj: std.json.ObjectMap, key: []const u8) ?u32 {
+    const val = obj.get(key) orelse return null;
+    if (val != .integer) return null;
+    if (val.integer < 0 or val.integer > std.math.maxInt(u32)) return null;
+    return @intCast(val.integer);
+}
+
+fn jsonObjGetStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const val = obj.get(key) orelse return null;
+    if (val != .string) return null;
+    return val.string;
+}
+
+/// Parses and strictly validates a `hix2-kir-vulkan-bundle/1` JSON manifest
+/// emitted by `tools/kir/ir/vulkan_bundle.zig`.
+pub fn parseKirBundleManifest(
+    allocator: std.mem.Allocator,
+    json_bytes: []const u8,
+) (std.mem.Allocator.Error || KirBundleError)!KirBundleManifest {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidKirManifest,
+    };
+    defer parsed.deinit();
+
+    if (parsed.value != .object) return error.InvalidKirManifest;
+    const root = parsed.value.object;
+
+    const fmt = jsonObjGetStr(root, "format") orelse return error.InvalidKirManifest;
+    if (!std.mem.eql(u8, fmt, KIR_BUNDLE_FORMAT)) return error.InvalidKirManifest;
+
+    const wave_size = jsonObjGetU32(root, "wave_size") orelse return error.InvalidKirManifest;
+    if (wave_size != FORCED_SUBGROUP_SIZE) return error.UnsupportedKirWaveSize;
+
+    const kernel_count = jsonObjGetU32(root, "kernel_count") orelse return error.InvalidKirManifest;
+    const kernels_val = root.get("kernels") orelse return error.InvalidKirManifest;
+    if (kernels_val != .array) return error.InvalidKirManifest;
+    const items = kernels_val.array.items;
+    if (items.len == 0 or items.len != kernel_count) return error.InvalidKirManifest;
+
+    var entries = try allocator.alloc(KirBundleEntry, items.len);
+    var filled: usize = 0;
+    errdefer {
+        for (entries[0..filled]) |e| {
+            allocator.free(e.name);
+            allocator.free(e.group);
+        }
+        allocator.free(entries);
+    }
+
+    for (items, 0..) |item, i| {
+        if (item != .object) return error.InvalidKirManifest;
+        const obj = item.object;
+
+        const name = jsonObjGetStr(obj, "name") orelse return error.InvalidKirManifest;
+        const group = jsonObjGetStr(obj, "group") orelse return error.InvalidKirManifest;
+        if (!isValidKirIdent(name) or group.len == 0) return error.InvalidKirManifest;
+
+        for (entries[0..filled]) |prev| {
+            if (std.mem.eql(u8, prev.name, name)) return error.DuplicateKirKernelName;
+        }
+
+        const block_threads = jsonObjGetU32(obj, "block_threads") orelse return error.InvalidKirManifest;
+        if (block_threads == 0 or (block_threads % FORCED_SUBGROUP_SIZE) != 0) return error.UnsupportedKirWaveSize;
+
+        const lds_bytes = jsonObjGetU32(obj, "lds_bytes") orelse return error.InvalidKirManifest;
+        const num_params = jsonObjGetU32(obj, "num_params") orelse return error.InvalidKirManifest;
+        const bda_ptr_params = jsonObjGetU32(obj, "bda_pointer_params") orelse return error.InvalidKirManifest;
+        const scalar_params = jsonObjGetU32(obj, "scalar_params") orelse return error.InvalidKirManifest;
+        const push_const_bytes = jsonObjGetU32(obj, "push_const_bytes") orelse return error.InvalidKirManifest;
+        const push_const_range_bytes = jsonObjGetU32(obj, "push_const_range_bytes") orelse return error.InvalidKirManifest;
+
+        // Enforce exact `emit_spirv.zig` BDA PushConstant accounting invariants.
+        const sum_params = std.math.add(u32, bda_ptr_params, scalar_params) catch return error.InvalidKirPushConstLayout;
+        if (num_params != sum_params) return error.InvalidKirPushConstLayout;
+        const ptr_min = std.math.mul(u32, bda_ptr_params, 8) catch return error.InvalidKirPushConstLayout;
+        const sc_min = std.math.mul(u32, scalar_params, 2) catch return error.InvalidKirPushConstLayout;
+        const min_bytes = std.math.add(u32, ptr_min, sc_min) catch return error.InvalidKirPushConstLayout;
+        if (push_const_bytes < min_bytes) return error.InvalidKirPushConstLayout;
+        const aligned_pc = std.mem.alignForward(u32, push_const_bytes, 4);
+        if (push_const_range_bytes != aligned_pc) return error.InvalidKirPushConstLayout;
+
+        const name_dup = try allocator.dupe(u8, name);
+        errdefer allocator.free(name_dup);
+        const group_dup = try allocator.dupe(u8, group);
+        entries[i] = .{
+            .name = name_dup,
+            .group = group_dup,
+            .block_threads = block_threads,
+            .lds_bytes = lds_bytes,
+            .num_params = num_params,
+            .bda_pointer_params = bda_ptr_params,
+            .scalar_params = scalar_params,
+            .push_const_bytes = push_const_bytes,
+            .push_const_range_bytes = push_const_range_bytes,
+        };
+        filled += 1;
+    }
+
+    return .{ .wave_size = wave_size, .entries = entries };
+}
+
+/// Validates that a parsed `hix2-kir` bundle fits a target Vulkan device's limits.
+pub fn validateKirBundleForDevice(
+    manifest: *const KirBundleManifest,
+    spv_bytes: []const u8,
+    api_version: u32,
+    max_push_constants_size: u32,
+    max_compute_shared_mem_size: u32,
+) KirBundleError!void {
+    if (!isSpirvVersionSupported(spv_bytes, api_version)) return error.InvalidKirSpirv;
+    for (manifest.entries) |e| {
+        if (e.push_const_range_bytes > max_push_constants_size) return error.KirPushConstTooLarge;
+        if (e.lds_bytes > max_compute_shared_mem_size) return error.KirSharedMemTooLarge;
+    }
+}
+
+/// Standalone smoke helper for live Mesa RADV / Vulkan bring-up: creates a
+/// `VulkanHal`, loads all pipelines described by `(manifest_json, spv_bytes)`,
+/// verifies every pipeline/layout handle is non-null, and tears down cleanly.
+/// Returns `error.VulkanUnavailable` cleanly on hosts without a Vulkan ICD.
+pub fn runKirTier1BundleSmoke(
+    allocator: std.mem.Allocator,
+    manifest_json: []const u8,
+    spv_bytes: []const u8,
+) !usize {
+    const vk = try VulkanHal.create(allocator);
+    defer vk.halHandle().deinit();
+    var bundle = try vk.loadKirTier1Bundle(0, manifest_json, spv_bytes);
+    defer bundle.deinit();
+    if (!bundle.verifyHandles()) return error.InvalidKirSpirv;
+    return bundle.pipelines.len;
+}
 
 // ---------------------------------------------------------------------------
 // ABI & CPU-only unit tests (zero ICD / GPU required)
@@ -3644,5 +4004,62 @@ test "VulkanHal.create returns VulkanUnavailable cleanly when no Vulkan ICD is i
         vh.halHandle().deinit();
     } else |err| {
         try std.testing.expectEqual(error.VulkanUnavailable, err);
+    }
+}
+
+test "KirTier1Bundle manifest parsing, BDA PushConstant validation, and device limits" {
+    const allocator = std.testing.allocator;
+    const valid_json =
+        \\{"format":"hix2-kir-vulkan-bundle/1","wave_size":32,"kernel_count":3,"kernels":[
+        \\{"name":"rms_norm_f16","group":"shared_ops","block_threads":256,"lds_bytes":32,"num_params":5,"bda_pointer_params":3,"scalar_params":2,"push_const_bytes":32,"push_const_range_bytes":32},
+        \\{"name":"fitq2_dot4_gemm_f16","group":"tier1_k3c","block_threads":128,"lds_bytes":128,"num_params":8,"bda_pointer_params":5,"scalar_params":3,"push_const_bytes":52,"push_const_range_bytes":52},
+        \\{"name":"hy41_mla_scale_norm_f16","group":"model_other","block_threads":256,"lds_bytes":1056,"num_params":10,"bda_pointer_params":3,"scalar_params":7,"push_const_bytes":52,"push_const_range_bytes":52}
+        \\]}
+    ;
+
+    var m = try parseKirBundleManifest(allocator, valid_json);
+    defer m.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, 32), m.wave_size);
+    try std.testing.expectEqual(@as(usize, 3), m.entries.len);
+    const rms = m.find("rms_norm_f16") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 32), rms.push_const_range_bytes);
+    try std.testing.expectEqual(@as(u32, 3), rms.bda_pointer_params);
+    try std.testing.expectEqual(@as(u32, 2), rms.scalar_params);
+    try std.testing.expect(m.find("missing_kernel") == null);
+
+    // Valid SPIR-V 1.6 header passes on Vulkan 1.3 and rejects Vulkan 1.2.
+    var spv16: [20]u8 = @splat(0);
+    std.mem.writeInt(u32, spv16[0..4], SPIRV_MAGIC, .little);
+    std.mem.writeInt(u32, spv16[4..8], 0x0001_0600, .little);
+    try validateKirBundleForDevice(&m, &spv16, VK_API_VERSION_1_3, 256, 32 * 1024);
+    try std.testing.expectError(error.InvalidKirSpirv, validateKirBundleForDevice(&m, &spv16, VK_API_VERSION_1_2, 256, 32 * 1024));
+    try std.testing.expectError(error.KirPushConstTooLarge, validateKirBundleForDevice(&m, &spv16, VK_API_VERSION_1_3, 48, 32 * 1024));
+    try std.testing.expectError(error.KirSharedMemTooLarge, validateKirBundleForDevice(&m, &spv16, VK_API_VERSION_1_3, 256, 512));
+
+    // Reject wrong format, wrong wave_size, count mismatch, duplicate name, bad PushConstant layout.
+    try std.testing.expectError(error.InvalidKirManifest, parseKirBundleManifest(allocator,
+        \\{"format":"wrong/1","wave_size":32,"kernel_count":0,"kernels":[]}
+    ));
+    try std.testing.expectError(error.UnsupportedKirWaveSize, parseKirBundleManifest(allocator,
+        \\{"format":"hix2-kir-vulkan-bundle/1","wave_size":64,"kernel_count":0,"kernels":[]}
+    ));
+    try std.testing.expectError(error.InvalidKirManifest, parseKirBundleManifest(allocator,
+        \\{"format":"hix2-kir-vulkan-bundle/1","wave_size":32,"kernel_count":2,"kernels":[{"name":"a","group":"g","block_threads":32,"lds_bytes":0,"num_params":1,"bda_pointer_params":1,"scalar_params":0,"push_const_bytes":8,"push_const_range_bytes":8}]}
+    ));
+    try std.testing.expectError(error.DuplicateKirKernelName, parseKirBundleManifest(allocator,
+        \\{"format":"hix2-kir-vulkan-bundle/1","wave_size":32,"kernel_count":2,"kernels":[{"name":"a","group":"g","block_threads":32,"lds_bytes":0,"num_params":1,"bda_pointer_params":1,"scalar_params":0,"push_const_bytes":8,"push_const_range_bytes":8},{"name":"a","group":"g","block_threads":32,"lds_bytes":0,"num_params":1,"bda_pointer_params":1,"scalar_params":0,"push_const_bytes":8,"push_const_range_bytes":8}]}
+    ));
+    try std.testing.expectError(error.InvalidKirPushConstLayout, parseKirBundleManifest(allocator,
+        \\{"format":"hix2-kir-vulkan-bundle/1","wave_size":32,"kernel_count":1,"kernels":[{"name":"a","group":"g","block_threads":32,"lds_bytes":0,"num_params":2,"bda_pointer_params":1,"scalar_params":1,"push_const_bytes":4,"push_const_range_bytes":4}]}
+    ));
+    try std.testing.expectError(error.InvalidKirPushConstLayout, parseKirBundleManifest(allocator,
+        \\{"format":"hix2-kir-vulkan-bundle/1","wave_size":32,"kernel_count":1,"kernels":[{"name":"a","group":"g","block_threads":32,"lds_bytes":0,"num_params":2,"bda_pointer_params":1,"scalar_params":1,"push_const_bytes":10,"push_const_range_bytes":10}]}
+    ));
+
+    // Smoke helper handles CPU-only hosts without a Vulkan ICD cleanly.
+    if (runKirTier1BundleSmoke(allocator, valid_json, &spv16)) |_| {
+        // Real ICD path validated by caller on Vulkan hardware.
+    } else |err| {
+        try std.testing.expect(err == error.VulkanUnavailable or err == error.InvalidKirSpirv);
     }
 }

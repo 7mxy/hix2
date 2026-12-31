@@ -2925,7 +2925,18 @@ __device__ __forceinline__ void v7_gemm_sdot4_bm64_bn64_run(Hix2Hi2V7MatmulArgs 
     }
 }
 
+// Workgroup LDS-only barrier without global/L0 cache invalidation (__syncthreads emits
+// buffer_gl0_inv + s_waitcnt_vscnt on RDNA1/2, stalling the plain8 K-loop every 64 K).
+__device__ __forceinline__ void v7_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
 // Unified Wave32 SGPR-readlane plain8 dense GEMM (BN=64 -> 8x2, v=41; BN=128 -> 8x4, v=58, 16w/simd).
+// On L3-less RDNA1 (2 MiB L2), grouping 2 M-tiles across N keeps both X and W L2-hot (+6..18%).
 template <uint32_t BN>
 __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm64_rl_run(Hix2Hi2V7MatmulArgs args) {
     static_assert(BN == 64u || BN == 128u, "BN must be 64 or 128");
@@ -2934,8 +2945,19 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm64_rl_run(Hix2Hi2V7Matmul
     constexpr uint32_t TX_SHIFT = (BN == 128u) ? 2u : 1u;
 
     const uint32_t tid = threadIdx.x;
-    const uint32_t n0 = blockIdx.x << N_SHIFT;
-    const uint32_t m0 = blockIdx.y << 6;
+    uint32_t bx = blockIdx.x;
+    uint32_t by = blockIdx.y;
+    if constexpr (hix2_kir::kTargetArch.l3_infinity_cache_mb == 0) {
+        int tm = 0, tn = 0;
+        const int ntm = static_cast<int>(gridDim.y);
+        const int ntn = static_cast<int>(gridDim.x);
+        const int lb = static_cast<int>(blockIdx.y) * ntn + static_cast<int>(blockIdx.x);
+        hix2_kir::kir_rasterize_tile<2>(lb, ntm, ntn, tm, tn);
+        by = static_cast<uint32_t>(tm);
+        bx = static_cast<uint32_t>(tn);
+    }
+    const uint32_t n0 = bx << N_SHIFT;
+    const uint32_t m0 = by << 6;
 
     G_CPTR(Hix2Hi2V7Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(args.desc_va);
     const uint32_t r_total = hix2_readfirst_u32(desc->r_total);
@@ -3083,7 +3105,7 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm64_rl_run(Hix2Hi2V7Matmul
         uint4 w1_p = make_uint4(0u, 0u, 0u, 0u);
         issue_full_tile(0u, w0_p, w1_p);
         store_tile_smem(0u, w0_p, w1_p);
-        __syncthreads();
+        v7_lds_barrier();
         uint32_t st = 0u;
         for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
             const bool has_next = (kt0 + 4u < n_kt);
@@ -3094,15 +3116,15 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm64_rl_run(Hix2Hi2V7Matmul
             if (has_next) {
                 st ^= 1u;
                 store_tile_smem(st, w0_p, w1_p);
-                __syncthreads();
+                v7_lds_barrier();
             }
         }
     } else {
         for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
             load_tail_tile_to_smem(0u, kt0);
-            __syncthreads();
+            v7_lds_barrier();
             compute_tile(0u, kt0, (m0 + 64u <= args.m_tokens), (kt0 + 4u <= n_kt));
-            __syncthreads();
+            v7_lds_barrier();
         }
     }
 

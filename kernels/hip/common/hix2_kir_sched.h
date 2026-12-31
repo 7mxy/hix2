@@ -556,6 +556,16 @@ __device__ __forceinline__ void kir_store_tile_abb_lds(
     }
 }
 
+// LDS-only workgroup barrier without global L0 invalidate (__syncthreads emits
+// buffer_gl0_inv + s_waitcnt_vscnt on RDNA1/2, stalling pure-LDS K-loops).
+__device__ __forceinline__ void kir_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
 template <int BM, int NBUF, class GLoadFn, class LStoreFn, class ComputeFn>
 __device__ __forceinline__ void kir_run_k_loop(
     int kt0,
@@ -567,18 +577,18 @@ __device__ __forceinline__ void kir_run_k_loop(
         if (kt0 >= kt1) return;
         gload(kt0);
         lstore(0);
-        __syncthreads();
+        kir_lds_barrier();
         int kt = kt0;
         if constexpr (BM >= 128) {
             for (; kt + 1 < kt1; kt += 2) {
                 gload(kt + 1);
                 compute(0);
                 lstore(1);
-                __syncthreads();
+                kir_lds_barrier();
                 if (kt + 2 < kt1) gload(kt + 2);
                 compute(1);
                 if (kt + 2 < kt1) lstore(0);
-                __syncthreads();
+                kir_lds_barrier();
             }
             if (kt < kt1) compute(0);
         } else {
@@ -586,17 +596,17 @@ __device__ __forceinline__ void kir_run_k_loop(
                 gload(kt + 1);
                 compute(0);
                 lstore(1);
-                __syncthreads();
+                kir_lds_barrier();
                 gload(kt + 2);
                 compute(1);
                 lstore(0);
-                __syncthreads();
+                kir_lds_barrier();
             }
             if (kt + 1 < kt1) {
                 gload(kt + 1);
                 compute(0);
                 lstore(1);
-                __syncthreads();
+                kir_lds_barrier();
                 compute(1);
             } else {
                 compute(0);
@@ -606,9 +616,9 @@ __device__ __forceinline__ void kir_run_k_loop(
         for (int kt = kt0; kt < kt1; ++kt) {
             gload(kt);
             lstore(0);
-            __syncthreads();
+            kir_lds_barrier();
             compute(0);
-            if (kt + 1 < kt1) __syncthreads();
+            if (kt + 1 < kt1) kir_lds_barrier();
         }
     }
 }

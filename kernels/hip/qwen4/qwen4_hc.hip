@@ -6,6 +6,7 @@
 #include "hix2_kir_mma.h"
 #include "hix2_kir_norm.h"
 #include "hix2_kir_reduce.h"
+#include "hix2_kir_sched.h"
 
 using v2u32 = uint32_t __attribute__((ext_vector_type(2)));
 
@@ -221,7 +222,7 @@ void hix2_qwen4_hc_combine_norm_f16(Hix2Qwen4HcCombineNormArgs args) {
         const float wsum = hix2_kir::wave_sum_f32(sq_local);
         const uint32_t slot = c_idx & 7u;
         if (lane == 0u) lds_red[slot][wave] = wsum;
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         return lds_red[slot][0] + lds_red[slot][1] + lds_red[slot][2] + lds_red[slot][3] +
                lds_red[slot][4] + lds_red[slot][5] + lds_red[slot][6] + lds_red[slot][7];
     };
@@ -279,7 +280,7 @@ void hix2_qwen4_hc_combine_norm_f16(Hix2Qwen4HcCombineNormArgs args) {
             }
             const float wsum = hix2_kir::wave_sum_f32(sq_local);
             if (lane == 0u) lds_red[c][sub_wave] = wsum;
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             const float tot_sq = lds_red[c][0] + lds_red[c][1];
             const float inv_rms = rsqrtf(tot_sq / static_cast<float>(H) + args.eps);
             #pragma unroll
@@ -485,7 +486,7 @@ static __device__ __forceinline__ float hc_quant_inj_finalize_256(
             for (uint32_t cn = 0u; cn < 4u; ++cn) lds_inj[cn][wave] = inj_acc[cn];
         }
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     const float tok_am = fmaxf(
         fmaxf(fmaxf(lds_max[0], lds_max[1]), fmaxf(lds_max[2], lds_max[3])),
         fmaxf(fmaxf(lds_max[4], lds_max[5]), fmaxf(lds_max[6], lds_max[7])));
@@ -560,7 +561,7 @@ void hix2_qwen4_hc_combine_norm_quant_inj_f16(Hix2Qwen4HcCombineNormQuantInjArgs
         }
         sq = hix2_kir::wave_sum_f32(sq);
         if (lane == 0u) lds_sq1[wave] = sq;
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         const float tot_sq = lds_sq1[0] + lds_sq1[1] + lds_sq1[2] + lds_sq1[3] +
                              lds_sq1[4] + lds_sq1[5] + lds_sq1[6] + lds_sq1[7];
         const float inv_rms = rsqrtf(tot_sq / static_cast<float>(H) + args.eps);
@@ -584,7 +585,7 @@ void hix2_qwen4_hc_combine_norm_quant_inj_f16(Hix2Qwen4HcCombineNormQuantInjArgs
         }
         am = hix2_kir::wave_max_f32(am);
         if (lane == 0u) lds_max[wave] = am;
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         const float tok_am = fmaxf(
             fmaxf(fmaxf(lds_max[0], lds_max[1]), fmaxf(lds_max[2], lds_max[3])),
             fmaxf(fmaxf(lds_max[4], lds_max[5]), fmaxf(lds_max[6], lds_max[7])));
@@ -673,7 +674,7 @@ void hix2_qwen4_hc_combine_norm_quant_inj_f16(Hix2Qwen4HcCombineNormQuantInjArgs
         }
         const float wsum = hix2_kir::wave_sum_f32(sq_local);
         if (lane == 0u) lds_red[c][sub_wave] = wsum;
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         const float tot_sq = lds_red[c][0] + lds_red[c][1];
         const float inv_rms = rsqrtf(tot_sq / static_cast<float>(H) + args.eps);
 
@@ -901,7 +902,7 @@ __device__ __forceinline__ void qwen4_hc_down_silu_inj_v4(
         #pragma unroll
         for (int ti = 0; ti < NM; ++ti) lds_red[red_slot][hwave][ti] = acc[ti];
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     if (active && htid < static_cast<uint32_t>(NM)) {
         const uint32_t ti = htid;
         float sum = 0.0f;
@@ -1868,7 +1869,7 @@ void hix2_qwen4_hc_quant_rows_i8(Hix2Qwen4HcQuantRowsI8Args args) {
         }
         am = hix2_kir::wave_max_f32(am);
         if (lane == 0u) lds_max[wave] = am;
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         const float tok_am = fmaxf(
             fmaxf(fmaxf(lds_max[0], lds_max[1]), fmaxf(lds_max[2], lds_max[3])),
             fmaxf(fmaxf(lds_max[4], lds_max[5]), fmaxf(lds_max[6], lds_max[7])));
@@ -2214,7 +2215,7 @@ __device__ __forceinline__ void qwen4_hc_up_gate_mix_i8_run(
     }
 
     if (cached_a) {
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
     } else if (tid < BM) {
         // Ensure sh_xsc is visible before first epilogue (next __syncthreads() covers it anyway).
     }
@@ -2235,7 +2236,7 @@ __device__ __forceinline__ void qwen4_hc_up_gate_mix_i8_run(
         #pragma nounroll
         for (int kt = 0; kt < nk; ++kt) {
             store_b_regs(pb0, pb1);
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
 
             const int next_kt = kt + 1;
             if (next_kt < nk) {
@@ -2343,13 +2344,13 @@ __device__ __forceinline__ void qwen4_hc_up_gate_mix_i8_run(
             }
 
             if (next_kt < nk) {
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
                 if (!cached_a) {
                     const int rem_q = ((K - next_kt * 64) + 15) >> 4;
                     load_a_chunk(next_kt * 4, (rem_q < 4) ? rem_q : 4, 0);
                 }
             } else if (hc + 1 < HC) {
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
                 if (!cached_a) {
                     load_a_chunk(0, 4, 0);
                 }
@@ -3085,12 +3086,12 @@ __device__ __forceinline__ void qwen4_hc_down_silu_inj_i8_run(
 
     #pragma nounroll
     for (int kt = kt_begin; kt < kt_end; ++kt) {
-        if (kt > kt_begin) __syncthreads();
+        if (kt > kt_begin) hix2_kir::kir_lds_barrier();
         if (a_active) {
             qwen4_hc_store_lds<kBkWords, BM, BK, kABytesPerT>(s_a, a_row, a_seg, p_a);
         }
         qwen4_hc_store_lds<kBkWords, kLdsCols, BK, kBBytesPerT>(lds_w, b_row, b_seg, p_b);
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         if (kt + 1 < kt_end) {
             if (a_active) {

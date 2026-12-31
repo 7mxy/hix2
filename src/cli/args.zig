@@ -886,10 +886,15 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         };
     } else if (std.mem.eql(u8, sp.flag, "--mtp-steps")) {
         const ms_s = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
-        c.mtp_steps = if (c.command == .serve and std.mem.eql(u8, ms_s, "5")) .k5 else spec.parseMtpStepsMode(ms_s) catch {
-            try out.print("Error: unknown --mtp-steps '{s}' (expected auto, 1, 2, 3 or 5 with the V620 preset)\n", .{ms_s});
-            return error.InvalidArgs;
-        };
+        c.mtp_steps = if (c.command == .serve and std.mem.eql(u8, ms_s, "4"))
+            .k4
+        else if (c.command == .serve and std.mem.eql(u8, ms_s, "5"))
+            .k5
+        else
+            spec.parseMtpStepsMode(ms_s) catch {
+                try out.print("Error: unknown --mtp-steps '{s}' (expected auto, 1, 2, 3, 4, or 5 with the V620 preset)\n", .{ms_s});
+                return error.InvalidArgs;
+            };
         c.mtp_steps_explicit = true;
     } else if (std.mem.eql(u8, sp.flag, "--no-vision")) {
         if (sp.eq_val != null) return error.InvalidArgs;
@@ -2672,6 +2677,13 @@ test "applyArgs supports --speculator and --mtp-model and rejects invalid values
     {
         var c = CliConfig{};
         const argv = [_][]const u8{ "serve", "/tmp/m5.hix2pack", "--mtp-steps", "4" };
+        var it = SliceArgIter{ .items = &argv };
+        try applyArgs(&c, &it, &disc.writer);
+        try std.testing.expectEqual(spec.MtpStepsMode.k4, c.mtp_steps);
+    }
+    {
+        var c = CliConfig{};
+        const argv = [_][]const u8{ "serve", "/tmp/m5.hix2pack", "--mtp-steps", "6" };
         var it = SliceArgIter{ .items = &argv };
         try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &disc.writer));
     }

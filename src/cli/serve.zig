@@ -2548,8 +2548,10 @@ fn resolveFitq2AutoPrefillSpan(
     min_pool: u64,
 ) !u32 {
     const mib: u64 = 1024 * 1024;
-    // Keep meaningful VRAM residency alongside span scratch (e.g. >= 12 GiB pool when available).
-    const pref_pool_floor: u64 = @max(min_pool, @min(@as(u64, 12 * 1024) * mib, budget / 2));
+    // Keep meaningful VRAM residency alongside span scratch (12 GiB default; 10 GiB when the
+    // V620 TP4 preset already reserves ~8 GiB in its adaptive staging bank).
+    const cap_gib: u64 = if (util_mod.env.fitq2_preset.active != .off) 10 else 12;
+    const pref_pool_floor: u64 = @max(min_pool, @min(cap_gib * 1024 * mib, budget / 2));
     for ([_]u32{ 8, 4, 2 }) |cand| {
         const span_b: u64 = ds41_runner.Runner.estimateSpanScratchBytes(mc, max_chunk, cand);
         const floor = fixed_floor_no_span +| span_b;
@@ -2951,7 +2953,11 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     const dsv41_kv_i8: bool = (dsv41_kv_ring == 0) and (!dsv41_kv_rkv) and (c.topo.backend != .metal) and (req_kv_mode == .int8_per32 or util_mod.env.getDsv41KvI8Mode() == .on);
     const dsv41_kv_mode: kv_conv_pager.KvCacheMode = if (dsv41_kv_rkv) req_kv_mode else if (dsv41_kv_i8) .int8_per32 else .fp16;
     const is_fitq2 = c.active_model_cfg.quant_format == .fitq and c.active_model_cfg.quant_version == 2;
-    const fitq2_has_bundled_dspark = is_fitq2 and c.topo.backend != .metal and c.mtp_model_spec == null and c.speculator_mode != .none and
+    const same_dspark_dir = if (c.mtp_model_spec) |mp|
+        std.mem.eql(u8, std.mem.trimEnd(u8, mp, "/"), std.mem.trimEnd(u8, pfp, "/"))
+    else
+        false;
+    const fitq2_has_bundled_dspark = is_fitq2 and c.topo.backend != .metal and (c.mtp_model_spec == null or same_dspark_dir) and c.speculator_mode != .none and
         ds41_mtp.MtpWeights.hasFitq2MtpInPath(c.allocator, c.io, pfp);
     if (util_mod.env.fitq2_preset.active != .off) {
         if (c.tp_world != 4 or c.gpu_ids.len != 4) return error.InvalidArgs;
@@ -2970,6 +2976,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     const fitq2_dspark_path = if (is_fitq2) switch (c.speculator_mode) {
         .dspark => blk: {
             if (c.mtp_model_spec) |path| {
+                if (same_dspark_dir and fitq2_has_bundled_dspark) break :blk null;
                 const draft = (try model_config.loadFromDir(c.allocator, c.io, path)) orelse {
                     try out.print("Error: deepseek41 DSpark companion directory needs a model config\n", .{});
                     return error.InvalidArgs;

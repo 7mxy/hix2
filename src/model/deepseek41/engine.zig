@@ -4216,6 +4216,61 @@ pub const DeepSeek41Engine = struct {
                 sl.orig_prompt_len > 4096 and self.mtp_rt != null and self.hasReadyDecoder();
             const begin = if (mixed) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
             const chunk: usize = if (sl.held_tail) |held| held.rows else if (mixed) sl.mixed.rows(rem) else if (alignment) |plan| plan.alignedChunk(rem, self.cfg.max_chunk, sl.cached_prompt_tokens) else @min(rem, self.cfg.max_chunk);
+            const has_cold_moe_sweep = hasColdMoeExperts(self.rn.ranks[0].w) or hasColdMoeExperts(self.w);
+            const max_span_sub: usize = resolvePrefillSpanCap(self.hasReadyDecoder(), has_cold_moe_sweep, self.rn.spanCap());
+            const mtp_min_tail: usize = if (self.mtp_rt) |*mr|
+                @as(usize, self.w.mc.sliding_window_size) +| mr.mw.block_size
+            else
+                0;
+            const use_span = held_index == null and tail == null and !mixed and
+                max_span_sub >= 2 and self.rn.canSpanPrefill() and self.rn.resid_capture == null and
+                rem >= self.cfg.max_chunk + 1;
+            if (use_span) {
+                const span_chunk = @min(rem, @as(usize, self.cfg.max_chunk) * max_span_sub);
+                const span_toks = sl.history.items[sl.processed_pos .. sl.processed_pos + span_chunk];
+                const span_start_pos = sl.processed_pos;
+                const span_next_pos = span_start_pos + span_chunk;
+                const capture_span_taps = (self.mtp_rt != null and span_next_pos == sl.orig_prompt_len);
+                const was_wide_sp = self.rn.fitq2_wide_groups;
+                defer self.rn.fitq2_wide_groups = was_wide_sp;
+                if (sl.sampling.hix2_fitq2_wide_prefill and self.rn.ranks.len == 4 and self.w.quant_mode == .fitq2) self.rn.fitq2_wide_groups = true;
+                const sp = try self.rn.forwardSpanStepOpts(&sl.kv, span_toks, @intCast(span_start_pos), &sl.ngram, sl.sampling.steer_alpha, capture_span_taps, mtp_min_tail);
+                if (capture_span_taps and sp.tap_len > 0) {
+                    if (self.mtp_rt) |*mr| {
+                        if (sl.mtp_kv) |*mk| {
+                            var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
+                            var taps_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                            const n_ep_peers = mr.peers.len;
+                            const skip = seedPrefixSkip(false, self.rn.ranks.len, sp.tap_len, self.w.mc.sliding_window_size);
+                            const tap_off_bytes: u64 = @as(u64, skip) * @as(u64, mk.taps_elems) * 4;
+                            taps_vas[0] = self.rn.rank_dspark_taps_va[0] + tap_off_bytes;
+                            for (0..n_ep_peers) |pi| {
+                                peer_kv_ptrs[pi] = if (sl.mtp_kv_peers[pi]) |*pk| pk else null;
+                                taps_vas[pi + 1] = self.rn.rank_dspark_taps_va[pi + 1] + tap_off_bytes;
+                            }
+                            try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..n_ep_peers], taps_vas[0 .. n_ep_peers + 1], @intCast(sp.tap_len - skip), @intCast(span_start_pos + sp.tap_start_rel + skip));
+                        }
+                    }
+                    sl.mtp_window_valid_from = span_start_pos + sp.tap_start_rel;
+                } else if (self.mtp_rt != null) {
+                    sl.mtp_window_valid_from = span_next_pos;
+                }
+                sl.resume_prefill_ns = 0;
+                sl.processed_pos += span_chunk;
+                self.total_prefill_tokens_computed += span_chunk;
+                self.pf_cursor = (idx + 1) % n;
+                if (sl.processed_pos == sl.orig_prompt_len) {
+                    if (sl.sampling.max_tokens == 0) {
+                        sl.generated_count = 0;
+                        try self.finishSlot(sl, null, "length");
+                    } else {
+                        const tok = try self.pickNextToken(sl, sp.next_tok);
+                        sl.generated_count = 0;
+                        _ = try self.emitSlotToken(sl, tok, sl.processed_pos);
+                    }
+                }
+                return true;
+            }
             if (chunk != @min(rem, self.cfg.max_chunk))
                 std.debug.print("[fitq2-align] remaining={d} chunk={d} suffix={d}\n", .{ rem, chunk, rem - chunk });
             const toks = sl.history.items[sl.processed_pos .. sl.processed_pos + chunk];

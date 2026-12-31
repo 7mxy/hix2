@@ -736,7 +736,8 @@ void hix2_qwen4_hc_combine_norm_quant_inj_f16(Hix2Qwen4HcCombineNormQuantInjArgs
                 hix2_kir::unpack_h2_word(sh_v.w, f[6], f[7]);
                 const uint32_t p0 = hix2_pack_i8x4_from_f(f[0], f[1], f[2], f[3], inv);
                 const uint32_t p1 = hix2_pack_i8x4_from_f(f[4], f[5], f[6], f[7], inv);
-                s_hat_i8_2[idx] = make_uint2(p0, p1);
+                typedef uint32_t v2u32 __attribute__((ext_vector_type(2)));
+                __builtin_nontemporal_store(v2u32{p0, p1}, reinterpret_cast<G_PTR(v2u32)>(s_hat_i8_2 + idx));
             }
         }
         return;

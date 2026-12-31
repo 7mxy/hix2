@@ -95,6 +95,111 @@ __device__ __forceinline__ void kir_qsa_topk_sort_u32_asc_256(
     kir_qsa_topk_lds_barrier();
     uint32_t n_pad = 1u;
     while (n_pad < count && n_pad < buf_cap) n_pad <<= 1;
+#if defined(HIX2_RDNA) || (defined(HIX2_WAVE_SIZE) && HIX2_WAVE_SIZE == 32)
+    // Wave32 register/shuffle bitonic sort for n_pad == 512 using s_buf[0..1023]
+    // as a ping-pong buffer: cuts 46 LDS barriers down to 7.
+    if (n_pad == 512u && buf_cap >= 1024u) {
+        const uint32_t lane = tid & 31u;
+        const uint32_t wave = tid >> 5;
+        const uint32_t i0 = wave * 64u + lane;
+        const uint32_t i1 = i0 + 32u;
+        uint32_t v0 = (i0 < count) ? sel_blocks[i0] : 0xFFFFFFFFu;
+        uint32_t v1 = (i1 < count) ? sel_blocks[i1] : 0xFFFFFFFFu;
+
+        auto cas_pair = [](uint32_t& a, uint32_t& b, bool asc) __attribute__((always_inline)) {
+            if ((a > b) == asc) {
+                const uint32_t t = a;
+                a = b;
+                b = t;
+            }
+        };
+        auto cas_shfl = [lane](uint32_t& v, uint32_t j, bool asc) __attribute__((always_inline)) {
+            const uint32_t o = static_cast<uint32_t>(__shfl_xor(static_cast<int>(v), static_cast<int>(j), HIX2_WAVE_SIZE));
+            const bool take_max = (((lane & j) != 0u) == asc);
+            v = take_max ? ((v > o) ? v : o) : ((v < o) ? v : o);
+        };
+        auto wave_tail = [&](bool asc) __attribute__((always_inline)) {
+            cas_pair(v0, v1, asc);
+            #pragma unroll
+            for (uint32_t j = 16u; j > 0u; j >>= 1) {
+                cas_shfl(v0, j, asc);
+                cas_shfl(v1, j, asc);
+            }
+        };
+        auto lds_step = [&](const uint32_t* src, uint32_t* dst, uint32_t j, bool asc) __attribute__((always_inline)) {
+            const uint32_t o0 = src[i0 ^ j];
+            const uint32_t o1 = src[i1 ^ j];
+            const uint32_t a0 = src[i0];
+            const uint32_t a1 = src[i1];
+            const bool take_max = (((i0 & j) != 0u) == asc);
+            dst[i0] = take_max ? ((a0 > o0) ? a0 : o0) : ((a0 < o0) ? a0 : o0);
+            dst[i1] = take_max ? ((a1 > o1) ? a1 : o1) : ((a1 < o1) ? a1 : o1);
+        };
+        auto lds_load_merge64 = [&](const uint32_t* src, bool asc) __attribute__((always_inline)) {
+            const uint32_t a0 = src[i0];
+            const uint32_t a1 = src[i1];
+            const uint32_t o0 = src[i0 ^ 64u];
+            const uint32_t o1 = src[i1 ^ 64u];
+            const bool take_max = (((i0 & 64u) != 0u) == asc);
+            v0 = take_max ? ((a0 > o0) ? a0 : o0) : ((a0 < o0) ? a0 : o0);
+            v1 = take_max ? ((a1 > o1) ? a1 : o1) : ((a1 < o1) ? a1 : o1);
+        };
+
+        // k = 2..32: purely intra-wave.
+        #pragma unroll
+        for (uint32_t k = 2u; k <= 32u; k <<= 1) {
+            const bool asc0 = ((i0 & k) == 0u);
+            const bool asc1 = ((i1 & k) == 0u);
+            #pragma unroll
+            for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+                cas_shfl(v0, j, asc0);
+                cas_shfl(v1, j, asc1);
+            }
+        }
+        // k = 64: purely intra-wave (pairs v0/v1 across +/-32).
+        wave_tail((i0 & 64u) == 0u);
+
+        uint32_t* b0 = s_buf;
+        uint32_t* b1 = s_buf + 512u;
+
+        // k = 128
+        {
+            const bool asc = ((i0 & 128u) == 0u);
+            b0[i0] = v0;
+            b0[i1] = v1;
+            kir_qsa_topk_lds_barrier();
+            lds_load_merge64(b0, asc);
+            wave_tail(asc);
+        }
+        // k = 256
+        {
+            const bool asc = ((i0 & 256u) == 0u);
+            b1[i0] = v0;
+            b1[i1] = v1;
+            kir_qsa_topk_lds_barrier();
+            lds_step(b1, b0, 128u, asc);
+            kir_qsa_topk_lds_barrier();
+            lds_load_merge64(b0, asc);
+            wave_tail(asc);
+        }
+        // k = 512 (final ascending sort)
+        {
+            b1[i0] = v0;
+            b1[i1] = v1;
+            kir_qsa_topk_lds_barrier();
+            lds_step(b1, b0, 256u, true);
+            kir_qsa_topk_lds_barrier();
+            lds_step(b0, b1, 128u, true);
+            kir_qsa_topk_lds_barrier();
+            lds_load_merge64(b1, true);
+            wave_tail(true);
+        }
+
+        if (i0 < count) sel_blocks[i0] = v0;
+        if (i1 < count) sel_blocks[i1] = v1;
+        return;
+    }
+#endif
     for (uint32_t i = tid; i < n_pad; i += 256u) {
         s_buf[i] = (i < count) ? sel_blocks[i] : 0xFFFFFFFFu;
     }
@@ -164,12 +269,19 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u32_256(
     const uint32_t n_vec_round = (n_vec4 + 255u) & ~255u;
     G_CPTR(uint4) scores_v4 = reinterpret_cast<G_CPTR(uint4)>(scores_u32 + lead);
 
+    auto hist_p1_val = [&](uint32_t v, uint32_t* h) __attribute__((always_inline)) {
+        // ReLU indexer outputs are heavily zero-sparse: skip bucket 0 atomics entirely
+        // and derive bucket 0's count from n_vis - tot_nz after the scan.
+        const uint32_t b = (v >> kLowBits) & kBktMask;
+        if (b != 0u) atomicAdd(&h[b], 1u);
+    };
     auto hist_p1_full = [&](uint4 v) __attribute__((always_inline)) {
+        if ((v.x | v.y | v.z | v.w) == 0u) return;
         uint32_t* h = s.u.s_hist_p1[w_half];
-        atomicAdd(&h[(v.x >> kLowBits) & kBktMask], 1u);
-        atomicAdd(&h[(v.y >> kLowBits) & kBktMask], 1u);
-        atomicAdd(&h[(v.z >> kLowBits) & kBktMask], 1u);
-        atomicAdd(&h[(v.w >> kLowBits) & kBktMask], 1u);
+        hist_p1_val(v.x, h);
+        hist_p1_val(v.y, h);
+        hist_p1_val(v.z, h);
+        hist_p1_val(v.w, h);
     };
 
     for (uint32_t b = tid; b < (kNumBuckets * 2u); b += 256u) {
@@ -184,7 +296,7 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u32_256(
     kir_qsa_topk_lds_barrier();
 
     if (tid < lead) {
-        atomicAdd(&s.u.s_hist_p1[w_half][(scores_u32[tid] >> kLowBits) & kBktMask], 1u);
+        hist_p1_val(scores_u32[tid], s.u.s_hist_p1[w_half]);
     }
     for (uint32_t vi = tid; vi < n_vec_full2; vi += 512u) {
         const uint4 v0 = scores_v4[vi];
@@ -196,7 +308,7 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u32_256(
         if (vi < n_vec4) hist_p1_full(scores_v4[vi]);
     }
     if (tail0 + tid < n_vis) {
-        atomicAdd(&s.u.s_hist_p1[w_half][(scores_u32[tail0 + tid] >> kLowBits) & kBktMask], 1u);
+        hist_p1_val(scores_u32[tail0 + tid], s.u.s_hist_p1[w_half]);
     }
     kir_qsa_topk_lds_barrier();
 
@@ -208,7 +320,8 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u32_256(
         s.u.s_hist_p1[0][b] = c;
         grp_sum += c;
     }
-    const uint32_t grp_exc = hix2_block256_exc_scan_u32(grp_sum, tid, s.s_wave_scan2[0], nullptr);
+    uint32_t tot_nz = 0u;
+    const uint32_t grp_exc = hix2_block256_exc_scan_u32(grp_sum, tid, s.s_wave_scan2[0], &tot_nz);
     if (grp_exc < max_sel && grp_exc + grp_sum >= max_sel) {
         uint32_t cur = grp_exc;
         #pragma unroll
@@ -223,6 +336,10 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u32_256(
             }
             cur += c;
         }
+    } else if (tid == 255u && grp_exc + grp_sum < max_sel) {
+        s.s_bkt0 = 0u;
+        s.s_gt0_tot = tot_nz;
+        s.s_cand0_tot = n_vis - tot_nz;
     }
     kir_qsa_topk_lds_barrier();
 
@@ -238,6 +355,7 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u32_256(
         if (tid < lead) emit_a(scores_u32[tid], tid);
         for (uint32_t vi = tid; vi < n_vec4; vi += 256u) {
             const uint4 v = scores_v4[vi];
+            if (bkt0 != 0u && (v.x | v.y | v.z | v.w) == 0u) continue;
             const uint32_t bi = lead + (vi << 2);
             emit_a(v.x, bi + 0u);
             emit_a(v.y, bi + 1u);
@@ -264,6 +382,7 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u32_256(
         if (tid < lead) gather_b(scores_u32[tid], tid);
         for (uint32_t vi = tid; vi < n_vec4; vi += 256u) {
             const uint4 v = scores_v4[vi];
+            if (bkt0 != 0u && (v.x | v.y | v.z | v.w) == 0u) continue;
             const uint32_t bi = lead + (vi << 2);
             gather_b(v.x, bi + 0u);
             gather_b(v.y, bi + 1u);

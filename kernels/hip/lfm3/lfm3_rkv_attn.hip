@@ -561,3 +561,107 @@ extern "C" __global__ LFM3_RKV_BOUNDS void hix2_lfm3_attn_split_rkv_4b(Hix2Lfm3A
 extern "C" __global__ LFM3_RKV_BOUNDS void hix2_lfm3_attn_split_rkv_hi4(Hix2Lfm3AttnRkvArgs a) {
     lfm3_rkv_attn_split_impl<4u, 4u, true>(a);
 }
+
+// ---------------------------------------------------------------------------
+// 3. Tiled BR=8, BC=32 pure-sdot4 HI2-KV / HI4-KV Prefill Attention
+//    Grid: (ceil(m_tokens / 8), n_kv, n_splits), Block: (128, 1, 1)
+//    Reuses hix2_kir::rkv_gqa_prefill_d128_sdot4_impl (zero duplication).
+// ---------------------------------------------------------------------------
+template <uint32_t KBits, uint32_t VBits, bool IsSplit>
+__device__ __forceinline__ void lfm3_rkv_attn_prefill_impl(const Hix2Lfm3AttnRkvArgs& wa) {
+    const Hix2Lfm3AttnArgs& a = wa.base;
+    if (a.head_dim != kLfm3RkvHeadDim || a.n_kv == 0u || a.n_q != a.n_kv * kLfm3RkvGqa) return;
+    constexpr uint32_t kBr = hix2_kir::kRkvGqaPfRows / kLfm3RkvGqa; // 8 tokens
+    const uint32_t t0 = static_cast<uint32_t>(blockIdx.x) * kBr;
+    const uint32_t kv_h = static_cast<uint32_t>(blockIdx.y);
+    const uint32_t sp = IsSplit ? static_cast<uint32_t>(blockIdx.z) : 0u;
+    const uint32_t ns = IsSplit ? a.n_splits : 1u;
+    if (t0 >= a.m_tokens || kv_h >= a.n_kv || (IsSplit && sp >= ns)) return;
+
+    constexpr uint32_t kKBytes = hix2_kir::rkv_gqa_rec_bytes_d128<KBits>();
+    constexpr uint32_t kVBytes = hix2_kir::rkv_gqa_rec_bytes_d128<VBits>();
+    G_CPTR(uint8_t) k_cache = reinterpret_cast<G_CPTR(uint8_t)>(a.k_cache_va);
+    G_CPTR(uint8_t) v_cache = reinterpret_cast<G_CPTR(uint8_t)>(a.v_cache_va);
+    G_CPTR(int32_t) bt = reinterpret_cast<G_CPTR(int32_t)>(a.block_table_va);
+    G_CPTR(uint16_t) q_base = reinterpret_cast<G_CPTR(uint16_t)>(a.q_va);
+    G_CPTR(uint16_t) gate_base = reinterpret_cast<G_CPTR(uint16_t)>(a.gate_va);
+    G_PTR(uint16_t) out_base = reinterpret_cast<G_PTR(uint16_t)>(a.out_va);
+    G_PTR(float) partial_base = reinterpret_cast<G_PTR(float)>(a.partial_va);
+    const uint32_t page_mask = a.pad;
+
+    auto load_q = [&](uint32_t tq, uint32_t g, uint32_t kg, uint32_t, uint32_t, uint32_t, float qf[16]) __attribute__((always_inline)) {
+        const uint32_t h = kv_h * kLfm3RkvGqa + g;
+        G_CPTR(uint4) qp = reinterpret_cast<G_CPTR(uint4)>(
+            q_base + (static_cast<uint64_t>(t0 + tq) * a.n_q + h) * kLfm3RkvHeadDim + kg * 16u);
+        #pragma unroll
+        for (uint32_t u = 0u; u < 2u; ++u) {
+            const uint4 qv = qp[u];
+            hix2_unpack_h2_word(qv.x, qf[u * 8u + 0u], qf[u * 8u + 1u]);
+            hix2_unpack_h2_word(qv.y, qf[u * 8u + 2u], qf[u * 8u + 3u]);
+            hix2_unpack_h2_word(qv.z, qf[u * 8u + 4u], qf[u * 8u + 5u]);
+            hix2_unpack_h2_word(qv.w, qf[u * 8u + 6u], qf[u * 8u + 7u]);
+        }
+    };
+
+    auto resolve_kv = [&](uint32_t kp, G_CPTR(uint8_t)& k_rec, G_CPTR(uint8_t)& v_rec) __attribute__((always_inline)) {
+        const uint64_t rec_idx = static_cast<uint64_t>(lfm3_rkv_blk_slot(bt, kp, a.page_size, page_mask)) * a.n_kv + kv_h;
+        k_rec = k_cache + rec_idx * kKBytes;
+        v_rec = v_cache + rec_idx * kVBytes;
+    };
+
+    auto no_rel = [&](uint32_t, uint32_t, uint32_t) __attribute__((always_inline)) -> float { return 0.0f; };
+
+    auto epilogue = [&](uint32_t tq, uint32_t g, uint32_t kg_e, uint32_t d_off_e, float m_r, float l_r, const float of[16]) __attribute__((always_inline)) {
+        const uint32_t h = kv_h * kLfm3RkvGqa + g;
+        const uint32_t tok = t0 + tq;
+        if constexpr (!IsSplit) {
+            const float gv = hix2_h_bits2f(gate_base[static_cast<uint64_t>(tok) * a.n_q + h]);
+            const float sg = hix2_round_f16_f(1.0f / (1.0f + hw_exp2_f32(-gv * hix2_kir::kLog2e)));
+            const float inv_l = (l_r > 0.0f) ? (1.0f / l_r) : 0.0f;
+            G_PTR(uint2) op = reinterpret_cast<G_PTR(uint2)>(
+                out_base + (static_cast<uint64_t>(tok) * a.n_q + h) * kLfm3RkvHeadDim + d_off_e);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                op[i] = make_uint2(
+                    hix2_kir::rkv_gqa_pack_h2(hix2_round_f16_f(of[i * 4 + 0] * inv_l) * sg,
+                                              hix2_round_f16_f(of[i * 4 + 1] * inv_l) * sg),
+                    hix2_kir::rkv_gqa_pack_h2(hix2_round_f16_f(of[i * 4 + 2] * inv_l) * sg,
+                                              hix2_round_f16_f(of[i * 4 + 3] * inv_l) * sg));
+            }
+        } else {
+            // Matches hix2_lfm3_attn_combine_f16 verbatim: ps[0]=m_nat, ps[1]=l_sum, ps[2+d]=acc[d].
+            G_PTR(float) ps = partial_base +
+                ((static_cast<uint64_t>(tok) * a.n_q + h) * ns + sp) * 130u;
+            if (kg_e == 0u) {
+                ps[0] = (l_r > 0.0f) ? (m_r * kLfm3RkvLn2) : -INFINITY;
+                ps[1] = l_r;
+            }
+            G_PTR(float4) pd = reinterpret_cast<G_PTR(float4)>(ps + 2u + d_off_e);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                pd[i] = make_float4(of[i * 4 + 0], of[i * 4 + 1], of[i * 4 + 2], of[i * 4 + 3]);
+            }
+        }
+    };
+
+    hix2_kir::rkv_gqa_prefill_d128_sdot4_impl<KBits, VBits, IsSplit, false>(
+        t0, a.m_tokens, a.start_pos, a.window, kLfm3RkvGqa, sp, ns, kLfm3RkvAttnScaleL2,
+        load_q, resolve_kv, no_rel, epilogue);
+}
+
+#define DEFINE_LFM3_RKV_PREFILL_PAIR(SUFFIX, KBITS, VBITS)                                        \
+    extern "C" __global__ __launch_bounds__(128, 2)                                               \
+    void hix2_lfm3_attn_prefill_rkv_##SUFFIX(Hix2Lfm3AttnRkvArgs a) {                             \
+        lfm3_rkv_attn_prefill_impl<KBITS, VBITS, false>(a);                                       \
+    }                                                                                             \
+    extern "C" __global__ __launch_bounds__(128, 2)                                               \
+    void hix2_lfm3_attn_prefill_split_rkv_##SUFFIX(Hix2Lfm3AttnRkvArgs a) {                       \
+        lfm3_rkv_attn_prefill_impl<KBITS, VBITS, true>(a);                                        \
+    }
+
+DEFINE_LFM3_RKV_PREFILL_PAIR(8b, 8u, 8u)
+DEFINE_LFM3_RKV_PREFILL_PAIR(6b, 6u, 6u)
+DEFINE_LFM3_RKV_PREFILL_PAIR(5b, 6u, 4u)
+DEFINE_LFM3_RKV_PREFILL_PAIR(4b, 4u, 4u)
+DEFINE_LFM3_RKV_PREFILL_PAIR(hi4, 4u, 4u)
+#undef DEFINE_LFM3_RKV_PREFILL_PAIR

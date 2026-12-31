@@ -195,6 +195,8 @@ pub const Kernels = struct {
     fitq2: fitq_loader_common.Fitq2Kernels = .{},
     rkv_qk_prep: ?hal.KernelDesc = null,
     rkv_attn_split: [5]?hal.KernelDesc = .{ null, null, null, null, null },
+    rkv_attn_prefill: [5]?hal.KernelDesc = .{ null, null, null, null, null },
+    rkv_attn_prefill_split: [5]?hal.KernelDesc = .{ null, null, null, null, null },
     argmax_rows: hal.KernelDesc,
     sample: hal.KernelDesc,
     gemm: dense_gemm.Kernels,
@@ -282,6 +284,8 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
     k.fitq2 = fitq_loader_common.Fitq2Kernels.load(allocator, io, device, 0, hsaco_dir) catch .{};
     k.rkv_qk_prep = null;
     k.rkv_attn_split = .{ null, null, null, null, null };
+    k.rkv_attn_prefill = .{ null, null, null, null, null };
+    k.rkv_attn_prefill_split = .{ null, null, null, null, null };
     if (loadOptionalModule(allocator, io, device, hsaco_dir, "lfm3_rkv_attn")) |rm| {
         k.rkv_qk_prep = device.getKernel(rm, "hix2_lfm3_qk_prep_rkv") catch null;
         k.rkv_attn_split = .{
@@ -290,6 +294,20 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
             device.getKernel(rm, "hix2_lfm3_attn_split_rkv_5b") catch null,
             device.getKernel(rm, "hix2_lfm3_attn_split_rkv_4b") catch null,
             device.getKernel(rm, "hix2_lfm3_attn_split_rkv_hi4") catch null,
+        };
+        k.rkv_attn_prefill = .{
+            device.getKernel(rm, "hix2_lfm3_attn_prefill_rkv_8b") catch null,
+            device.getKernel(rm, "hix2_lfm3_attn_prefill_rkv_6b") catch null,
+            device.getKernel(rm, "hix2_lfm3_attn_prefill_rkv_5b") catch null,
+            device.getKernel(rm, "hix2_lfm3_attn_prefill_rkv_4b") catch null,
+            device.getKernel(rm, "hix2_lfm3_attn_prefill_rkv_hi4") catch null,
+        };
+        k.rkv_attn_prefill_split = .{
+            device.getKernel(rm, "hix2_lfm3_attn_prefill_split_rkv_8b") catch null,
+            device.getKernel(rm, "hix2_lfm3_attn_prefill_split_rkv_6b") catch null,
+            device.getKernel(rm, "hix2_lfm3_attn_prefill_split_rkv_5b") catch null,
+            device.getKernel(rm, "hix2_lfm3_attn_prefill_split_rkv_4b") catch null,
+            device.getKernel(rm, "hix2_lfm3_attn_prefill_split_rkv_hi4") catch null,
         };
     }
     k.gemm = try dense_gemm.Kernels.load(device, gemm);
@@ -341,11 +359,40 @@ fn launchAttnRkvImpl(
     graph_opt: ?*aql_graph.AqlGraph,
 ) !void {
     var a = args;
-    const split_k = k.rkv_attn_split[rkvModeIdx(kv_mode)] orelse return error.MissingHi2KvKernels;
+    const mode_idx = rkvModeIdx(kv_mode);
     const group = a.base.n_q / a.base.n_kv;
     if (a.base.head_dim != 128 or group != 4) return error.Unsupported;
     const ctx = a.base.start_pos + a.base.m_tokens;
     const span = if (a.base.window != 0) @min(ctx, a.base.window) else ctx;
+    // LFM3 prefill has no attn_res_va ring-streaming pool (swa_page_mask is an in-VRAM power-of-2 mask).
+    if (a.base.m_tokens >= prefill_min_m and a.base.desc_va == 0) {
+        const bq: u32 = 8;
+        const pf_splits: u32 = if (k.rkv_attn_prefill_split[mode_idx] != null and a.base.partial_va != 0 and a.base.m_tokens <= tiled_split_max_m)
+            computeLfm3AttnSplitsForMode(device, q.dev_idx, a.base.m_tokens, span, bq, 3, kv_mode)
+        else
+            1;
+        // Tiled prefill reads rotated quantized KV rows directly (S4+W32 FP16 side-slot is decode-only).
+        var a_pf = a;
+        a_pf.side_slot_va = 0;
+        a_pf.batch_side_va = 0;
+        a_pf.side_sink_rows = 0;
+        a_pf.side_win_cap = 0;
+        a_pf.base.n_splits = pf_splits;
+        const gx = (a.base.m_tokens + bq - 1) / bq;
+        if (pf_splits > 1) {
+            const pf_sp_k = k.rkv_attn_prefill_split[mode_idx].?;
+            try device.submitKernelEx(q, pf_sp_k, .{ gx, a.base.n_kv, pf_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a_pf), null, lfm3_pipe);
+            if (graph_opt) |g| try g.recordPatch(0, @offsetOf(abi.Hix2Lfm3AttnArgs, "start_pos"), .pos_u32);
+            try device.submitKernelEx(q, k.attn_combine, .{ a.base.m_tokens, a.base.n_q, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&a_pf.base), sig, opts);
+            return;
+        } else if (k.rkv_attn_prefill[mode_idx]) |pf_k| {
+            a_pf.base.partial_va = 0;
+            try device.submitKernelEx(q, pf_k, .{ gx, a.base.n_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&a_pf), sig, opts);
+            if (graph_opt) |g| try g.recordPatch(0, @offsetOf(abi.Hix2Lfm3AttnArgs, "start_pos"), .pos_u32);
+            return;
+        }
+    }
+    const split_k = k.rkv_attn_split[mode_idx] orelse return error.MissingHi2KvKernels;
     if (a.base.m_tokens > tiled_split_max_m or a.base.partial_va == 0) {
         a.base.n_splits = 1;
         a.base.partial_va = 0;

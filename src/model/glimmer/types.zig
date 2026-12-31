@@ -387,6 +387,8 @@ pub const Kernels = struct {
     glp: ?glp_runtime.GlpKernels = null,
     rkv_qk_prep: ?hal.KernelDesc = null,
     rkv_attn_split: [5]?hal.KernelDesc = .{ null, null, null, null, null },
+    rkv_attn_prefill: [5]?hal.KernelDesc = .{ null, null, null, null, null },
+    rkv_attn_prefill_split: [5]?hal.KernelDesc = .{ null, null, null, null, null },
 };
 
 pub const RKV_SINK_ROWS_FULL: u32 = 4;
@@ -559,6 +561,20 @@ pub fn loadKernelsFull(
                 device.getKernel(rm, "hix2_glimmer_attn_split_rkv_5b") catch null,
                 device.getKernel(rm, "hix2_glimmer_attn_split_rkv_4b") catch null,
                 device.getKernel(rm, "hix2_glimmer_attn_split_rkv_hi4") catch null,
+            };
+            out.rkv_attn_prefill = .{
+                device.getKernel(rm, "hix2_glimmer_attn_prefill_rkv_8b") catch null,
+                device.getKernel(rm, "hix2_glimmer_attn_prefill_rkv_6b") catch null,
+                device.getKernel(rm, "hix2_glimmer_attn_prefill_rkv_5b") catch null,
+                device.getKernel(rm, "hix2_glimmer_attn_prefill_rkv_4b") catch null,
+                device.getKernel(rm, "hix2_glimmer_attn_prefill_rkv_hi4") catch null,
+            };
+            out.rkv_attn_prefill_split = .{
+                device.getKernel(rm, "hix2_glimmer_attn_prefill_split_rkv_8b") catch null,
+                device.getKernel(rm, "hix2_glimmer_attn_prefill_split_rkv_6b") catch null,
+                device.getKernel(rm, "hix2_glimmer_attn_prefill_split_rkv_5b") catch null,
+                device.getKernel(rm, "hix2_glimmer_attn_prefill_split_rkv_4b") catch null,
+                device.getKernel(rm, "hix2_glimmer_attn_prefill_split_rkv_hi4") catch null,
             };
         }
     }

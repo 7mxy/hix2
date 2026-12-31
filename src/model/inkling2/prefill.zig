@@ -141,6 +141,8 @@ pub const Phase3Kernels = struct {
     hi2_v7: ?hi2_v7_loader.Hi2V7Kernels = null,
     rkv_prefill_kv_prep: ?hal.KernelDesc = null,
     rkv_prefill_attn: [5]?hal.KernelDesc = .{ null, null, null, null, null },
+    rkv_prefill_attn_tiled: [5]?hal.KernelDesc = .{ null, null, null, null, null },
+    rkv_prefill_attn_tiled_split: [5]?hal.KernelDesc = .{ null, null, null, null, null },
     rkv_batched_kv_prep: ?hal.KernelDesc = null,
     rkv_batched_attn: [5]?hal.KernelDesc = .{ null, null, null, null, null },
 };
@@ -185,6 +187,20 @@ pub fn loadPhase3KernelsForDev(
         device.getKernel(rm, "hix2_inkling2_prefill_rel_attn_rkv_5b") catch null,
         device.getKernel(rm, "hix2_inkling2_prefill_rel_attn_rkv_4b") catch null,
         device.getKernel(rm, "hix2_inkling2_prefill_rel_attn_rkv_hi4") catch null,
+    } else .{ null, null, null, null, null };
+    const rkv_prefill_attn_tiled_k: [5]?hal.KernelDesc = if (rkv_mod) |rm| .{
+        device.getKernel(rm, "hix2_inkling2_prefill_rel_attn_tiled_rkv_8b") catch null,
+        device.getKernel(rm, "hix2_inkling2_prefill_rel_attn_tiled_rkv_6b") catch null,
+        device.getKernel(rm, "hix2_inkling2_prefill_rel_attn_tiled_rkv_5b") catch null,
+        device.getKernel(rm, "hix2_inkling2_prefill_rel_attn_tiled_rkv_4b") catch null,
+        device.getKernel(rm, "hix2_inkling2_prefill_rel_attn_tiled_rkv_hi4") catch null,
+    } else .{ null, null, null, null, null };
+    const rkv_prefill_attn_tiled_split_k: [5]?hal.KernelDesc = if (rkv_mod) |rm| .{
+        device.getKernel(rm, "hix2_inkling2_prefill_rel_attn_tiled_split_rkv_8b") catch null,
+        device.getKernel(rm, "hix2_inkling2_prefill_rel_attn_tiled_split_rkv_6b") catch null,
+        device.getKernel(rm, "hix2_inkling2_prefill_rel_attn_tiled_split_rkv_5b") catch null,
+        device.getKernel(rm, "hix2_inkling2_prefill_rel_attn_tiled_split_rkv_4b") catch null,
+        device.getKernel(rm, "hix2_inkling2_prefill_rel_attn_tiled_split_rkv_hi4") catch null,
     } else .{ null, null, null, null, null };
     const rkv_batched_attn_k: [5]?hal.KernelDesc = if (rkv_mod) |rm| .{
         device.getKernel(rm, "hix2_inkling2_batched_rel_attn_split_rkv_8b") catch null,
@@ -258,6 +274,8 @@ pub fn loadPhase3KernelsForDev(
         .hi2_v7 = if (dev_idx == 0) hi2_v7_loader.loadOptionalKernels(allocator, io, device, hsaco_dir) else null,
         .rkv_prefill_kv_prep = rkv_prefill_kv_prep_k,
         .rkv_prefill_attn = rkv_prefill_attn_k,
+        .rkv_prefill_attn_tiled = rkv_prefill_attn_tiled_k,
+        .rkv_prefill_attn_tiled_split = rkv_prefill_attn_tiled_split_k,
         .rkv_batched_kv_prep = rkv_batched_kv_prep_k,
         .rkv_batched_attn = rkv_batched_attn_k,
     };
@@ -1214,8 +1232,25 @@ fn submitVisitPreD1(
             .side_sink_rows = PagerMod.rkvSinkRowsForVisit(v),
             .side_win_cap = PagerMod.RKV_WIN_CAP,
         };
-        const rkv_k = k.rkv_prefill_attn[rkvModeIdx(kv_mode)] orelse return error.MissingHi2KvKernels;
-        try m.device.submitKernelEx(q, rkv_k, .{ nkv, cur_m_u32, ns_rkv }, .{ 96, 1, 1 }, 0, std.mem.asBytes(&rkv_sp), null, q_pipe);
+        const mode_idx = rkvModeIdx(kv_mode);
+        // Inkling-2 prefill has no attn_res_va ring-streaming pool (window is an in-VRAM power-of-2 ring).
+        const can_rkv_tiled = cur_m_u32 >= 8 and D == 128 and nh == nkv * 3 and cfg.d_rel == 16;
+        const tiled_k_opt = if (can_rkv_tiled)
+            (if (ns_rkv > 1) k.rkv_prefill_attn_tiled_split[mode_idx] else k.rkv_prefill_attn_tiled[mode_idx])
+        else
+            null;
+        if (tiled_k_opt) |tk| {
+            var rkv_pf = rkv_sp;
+            // Tiled prefill reads rotated quantized KV rows directly (S4+W32 FP16 side-slot is decode-only).
+            rkv_pf.side_slot_va = 0;
+            rkv_pf.side_sink_rows = 0;
+            rkv_pf.side_win_cap = 0;
+            const q_tiles_rkv: u32 = (cur_m_u32 + 9) / 10;
+            try m.device.submitKernelEx(q, tk, .{ q_tiles_rkv, nkv, ns_rkv }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rkv_pf), null, q_pipe);
+        } else {
+            const rkv_k = k.rkv_prefill_attn[mode_idx] orelse return error.MissingHi2KvKernels;
+            try m.device.submitKernelEx(q, rkv_k, .{ nkv, cur_m_u32, ns_rkv }, .{ 96, 1, 1 }, 0, std.mem.asBytes(&rkv_sp), null, q_pipe);
+        }
         if (ns_rkv > 1) {
             const cb_args = abi.Hix2PrefillAttnCombineArgs{
                 .split_o_va = ws.split_o_s.va,
@@ -4133,8 +4168,25 @@ pub fn runRaggedStep48VisitTp(
                     .side_sink_rows = PagerMod.rkvSinkRowsForVisit(v),
                     .side_win_cap = PagerMod.RKV_WIN_CAP,
                 };
-                const rattn_p = k.rkv_prefill_attn[rkvModeIdx(kv_mode)] orelse return error.MissingHi2KvKernels;
-                try m.device.submitKernelEx(queues[r], rattn_p, .{ nkv, P_u32, ns_rkv }, .{ 96, 1, 1 }, 0, std.mem.asBytes(&psp_rkv), null, q_par);
+                const mode_idx_p = rkvModeIdx(kv_mode);
+                // Inkling-2 mixed prefill has no attn_res_va ring-streaming pool (window is an in-VRAM power-of-2 ring).
+                const can_rkv_tiled_p = P_u32 >= 8 and hd == 128 and nh == nkv * 3 and cfg.d_rel == 16;
+                const tiled_kp_opt = if (can_rkv_tiled_p)
+                    (if (ns_rkv > 1) k.rkv_prefill_attn_tiled_split[mode_idx_p] else k.rkv_prefill_attn_tiled[mode_idx_p])
+                else
+                    null;
+                if (tiled_kp_opt) |tkp| {
+                    var psp_pf = psp_rkv;
+                    // Tiled prefill reads rotated quantized KV rows directly (S4+W32 FP16 side-slot is decode-only).
+                    psp_pf.side_slot_va = 0;
+                    psp_pf.side_sink_rows = 0;
+                    psp_pf.side_win_cap = 0;
+                    const q_tiles_rkv_p: u32 = (P_u32 + 9) / 10;
+                    try m.device.submitKernelEx(queues[r], tkp, .{ q_tiles_rkv_p, nkv, ns_rkv }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&psp_pf), null, q_par);
+                } else {
+                    const rattn_p = k.rkv_prefill_attn[mode_idx_p] orelse return error.MissingHi2KvKernels;
+                    try m.device.submitKernelEx(queues[r], rattn_p, .{ nkv, P_u32, ns_rkv }, .{ 96, 1, 1 }, 0, std.mem.asBytes(&psp_rkv), null, q_par);
+                }
             } else if (l3_cfg.num_splits == 1) {
                 const at_args = abi.Hix2PrefillAttnArgs{
                     .q_raw_va = ws.q_raw_s.va + pref_q_off_u16,

@@ -770,3 +770,186 @@ extern "C" __global__ INK_RKV_BOUNDS void hix2_inkling2_prefill_rel_attn_rkv_4b(
 extern "C" __global__ INK_RKV_BOUNDS void hix2_inkling2_prefill_rel_attn_rkv_hi4(Hix2Inkling2PrefillAttnSplitRkvArgs a) {
     ink_rkv_prefill_entry<4u, 4u, true>(a);
 }
+
+// ---------------------------------------------------------------------------
+// 3. Tiled BR=10 (30/32 rows), BC=32 pure-sdot4 HI2-KV / HI4-KV Prefill Attn
+//    Grid: (ceil(m_tokens / 10), num_kv_heads, num_splits), Block: (128, 1, 1)
+//    Reuses hix2_kir::rkv_gqa_prefill_d128_sdot4_impl (zero duplication).
+// ---------------------------------------------------------------------------
+template <uint32_t KBits, uint32_t VBits, bool IsSplit>
+__device__ __forceinline__ void ink_rkv_prefill_tiled_impl(const Hix2Inkling2PrefillAttnSplitRkvArgs& args) {
+    const auto& a = args.base;
+    if (a.head_dim != kInkRkvHeadDim || a.d_rel != kInkRkvDRel || a.num_kv_heads == 0u) return;
+    if (a.num_heads != a.num_kv_heads * kInkRkvGqa) return;
+    constexpr uint32_t kBr = hix2_kir::kRkvGqaPfRows / kInkRkvGqa; // 10 tokens (30 active rows)
+    const uint32_t t0 = static_cast<uint32_t>(blockIdx.x) * kBr;
+    const uint32_t kv_h = static_cast<uint32_t>(blockIdx.y);
+    const uint32_t sp = IsSplit ? static_cast<uint32_t>(blockIdx.z) : 0u;
+    const uint32_t ns = IsSplit ? a.num_splits : 1u;
+    if (t0 >= a.m_tokens || kv_h >= a.num_kv_heads || (IsSplit && sp >= ns)) return;
+
+    constexpr uint32_t kKBytes = hix2_kir::rkv_gqa_rec_bytes_d128<KBits>();
+    constexpr uint32_t kVBytes = hix2_kir::rkv_gqa_rec_bytes_d128<VBits>();
+    constexpr uint32_t kPairBytes = kKBytes + kVBytes;
+
+    __shared__ uint32_t s_rel[hix2_kir::kRkvGqaPfRows][kInkRkvDRel >> 1];
+
+    G_CPTR(uint16_t) q_raw = reinterpret_cast<G_CPTR(uint16_t)>(a.q_raw_va);
+    G_CPTR(float) q_scale = reinterpret_cast<G_CPTR(float)>(a.q_scale_va);
+    G_CPTR(uint16_t) rel_raw = reinterpret_cast<G_CPTR(uint16_t)>(a.rel_raw_va);
+    G_CPTR(float) rel_scale = reinterpret_cast<G_CPTR(float)>(a.rel_scale_va);
+    G_CPTR(uint32_t) rel_proj_u32 = reinterpret_cast<G_CPTR(uint32_t)>(a.rel_proj_t_va);
+    G_CPTR(uint8_t) kv_pool = reinterpret_cast<G_CPTR(uint8_t)>(a.kv_pool_va);
+    G_CPTR(uint32_t) blk_tbl = reinterpret_cast<G_CPTR(uint32_t)>(a.block_table_va);
+    G_CPTR(float) sinks = reinterpret_cast<G_CPTR(float)>(a.sinks_va);
+    G_CPTR(uint16_t) gate_raw = reinterpret_cast<G_CPTR(uint16_t)>(a.gate_raw_va);
+    G_PTR(uint16_t) out_base = reinterpret_cast<G_PTR(uint16_t)>(a.out_va);
+    G_PTR(float) split_m = reinterpret_cast<G_PTR(float)>(a.split_m_va);
+    G_PTR(float) split_l = reinterpret_cast<G_PTR(float)>(a.split_l_va);
+    G_PTR(float) split_o = reinterpret_cast<G_PTR(float)>(a.split_o_va);
+
+    auto load_q = [&](uint32_t tq, uint32_t g, uint32_t kg, uint32_t, uint32_t, uint32_t rr, float qf[16]) __attribute__((always_inline)) {
+        const uint32_t h = kv_h * kInkRkvGqa + g;
+        const uint32_t tok = t0 + tq;
+        const uint32_t pos = a.seq_pos_start + tok;
+        const float tau = (a.window == 0u)
+            ? (1.0f + a.log_alpha * logf(fmaxf(static_cast<float>(pos + 1u) / a.log_n_floor, 1.0f)))
+            : 1.0f;
+        const uint64_t q_off = (static_cast<uint64_t>(tok) * a.num_heads + h) * kInkRkvHeadDim + kg * 16u;
+        const uint64_t qs_off = static_cast<uint64_t>(h) * kInkRkvHeadDim + kg * 16u;
+        float q_sq = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            qf[i] = hix2_kir::f16_bits_to_f32(q_raw[q_off + i]) * q_scale[qs_off + i];
+            q_sq += qf[i] * qf[i];
+        }
+        q_sq += hix2_kir::rkv_gqa_dpp_row_xor_f32<1>(q_sq);
+        q_sq += hix2_kir::rkv_gqa_dpp_row_xor_f32<2>(q_sq);
+        q_sq += hix2_kir::rkv_gqa_dpp_row_xor_f32<4>(q_sq);
+        const float q_clip_mul = fminf(1.0f, a.qk_clip / (sqrtf(q_sq) + 1.0e-6f));
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            float y = hix2_round_f16_f(qf[i] * q_clip_mul);
+            if (a.window == 0u) y = hix2_round_f16_f(y * tau);
+            qf[i] = y;
+        }
+        // Store clipped/scaled relative-bias query vector once per row (kg == 0).
+        if (kg == 0u) {
+            const uint64_t r_off = (static_cast<uint64_t>(tok) * a.num_heads + h) * kInkRkvDRel;
+            const uint64_t rs_off = static_cast<uint64_t>(h) * kInkRkvDRel;
+            float rv[kInkRkvDRel];
+            float r_sq = 0.0f;
+            #pragma unroll
+            for (uint32_t i = 0u; i < kInkRkvDRel; ++i) {
+                rv[i] = hix2_kir::f16_bits_to_f32(rel_raw[r_off + i]) * rel_scale[rs_off + i];
+                r_sq += rv[i] * rv[i];
+            }
+            const float r_clip_mul = fminf(1.0f, a.rel_clip / (sqrtf(r_sq) + 1.0e-6f));
+            #pragma unroll
+            for (uint32_t i = 0u; i < (kInkRkvDRel >> 1); ++i) {
+                float r0 = hix2_round_f16_f(rv[i * 2u + 0u] * r_clip_mul);
+                float r1 = hix2_round_f16_f(rv[i * 2u + 1u] * r_clip_mul);
+                if (a.window == 0u) {
+                    r0 = hix2_round_f16_f(r0 * tau);
+                    r1 = hix2_round_f16_f(r1 * tau);
+                }
+                s_rel[rr][i] = hix2_kir::rkv_gqa_pack_h2(r0, r1);
+            }
+        }
+    };
+
+    auto resolve_kv = [&](uint32_t kp, G_CPTR(uint8_t)& k_rec, G_CPTR(uint8_t)& v_rec) __attribute__((always_inline)) {
+        const uint32_t eff_p = (a.window > 0u) ? (kp & (a.window - 1u)) : kp;
+        const uint32_t pb = blk_tbl[eff_p / a.block_size];
+        const uint32_t ps = eff_p % a.block_size;
+        const uint64_t pair_slot = (static_cast<uint64_t>(pb) * a.block_size + ps) * a.num_kv_heads + kv_h;
+        k_rec = kv_pool + pair_slot * kPairBytes;
+        v_rec = k_rec + kKBytes;
+    };
+
+    auto rel_bias = [&](uint32_t tq_mine, uint32_t rr_q, uint32_t kp) __attribute__((always_inline)) -> float {
+        const uint32_t pos = a.seq_pos_start + t0 + tq_mine;
+        if (kp > pos) return 0.0f;
+        const uint32_t dist = pos - kp;
+        if (dist >= a.rel_extent) return 0.0f;
+        G_CPTR(uint32_t) rp = rel_proj_u32 + static_cast<uint64_t>(dist) * (kInkRkvDRel >> 1);
+        float rb = 0.0f;
+        #pragma unroll
+        for (uint32_t i = 0u; i < (kInkRkvDRel >> 1); ++i) {
+            rb = hix2_kir::kir_dot2_f16(s_rel[rr_q][i], rp[i], rb);
+        }
+        return rb * hix2_kir::kLog2e;
+    };
+
+    auto epilogue = [&](uint32_t tq, uint32_t g, uint32_t kg_e, uint32_t d_off_e, float m_r, float l_r, const float of[16]) __attribute__((always_inline)) {
+        const uint32_t h = kv_h * kInkRkvGqa + g;
+        const uint32_t tok = t0 + tq;
+        if constexpr (!IsSplit) {
+            const uint64_t q_slot = static_cast<uint64_t>(tok) * a.num_heads + h;
+            const float sink = sinks[q_slot];
+            const float m_nat = (l_r > 0.0f) ? (m_r * kInkRkvLn2) : -1.0e30f;
+            const float m_tot = fmaxf(sink, m_nat);
+            const float a_s = hw_exp2_f32((sink - m_tot) * hix2_kir::kLog2e);
+            const float a_o = (l_r > 0.0f) ? hw_exp2_f32((m_nat - m_tot) * hix2_kir::kLog2e) : 0.0f;
+            const float inv_l = 1.0f / (a_s + l_r * a_o);
+            const float scale_o = a_o * inv_l;
+            G_CPTR(uint4) gp = reinterpret_cast<G_CPTR(uint4)>(gate_raw + q_slot * kInkRkvHeadDim + d_off_e);
+            G_PTR(uint2) op = reinterpret_cast<G_PTR(uint2)>(
+                out_base + static_cast<uint64_t>(tok) * a.out_stride + h * kInkRkvHeadDim + d_off_e);
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const uint4 g4 = gp[i];
+                float g0, g1, g2, g3;
+                hix2_kir::unpack_h2_word(g4.x, g0, g1);
+                hix2_kir::unpack_h2_word(g4.y, g2, g3);
+                op[2 * i] = make_uint2(
+                    hix2_kir::rkv_gqa_pack_h2(of[i * 8 + 0] * scale_o * hix2_kir::sigmoid_f32(g0),
+                                              of[i * 8 + 1] * scale_o * hix2_kir::sigmoid_f32(g1)),
+                    hix2_kir::rkv_gqa_pack_h2(of[i * 8 + 2] * scale_o * hix2_kir::sigmoid_f32(g2),
+                                              of[i * 8 + 3] * scale_o * hix2_kir::sigmoid_f32(g3)));
+                hix2_kir::unpack_h2_word(g4.z, g0, g1);
+                hix2_kir::unpack_h2_word(g4.w, g2, g3);
+                op[2 * i + 1] = make_uint2(
+                    hix2_kir::rkv_gqa_pack_h2(of[i * 8 + 4] * scale_o * hix2_kir::sigmoid_f32(g0),
+                                              of[i * 8 + 5] * scale_o * hix2_kir::sigmoid_f32(g1)),
+                    hix2_kir::rkv_gqa_pack_h2(of[i * 8 + 6] * scale_o * hix2_kir::sigmoid_f32(g2),
+                                              of[i * 8 + 7] * scale_o * hix2_kir::sigmoid_f32(g3)));
+            }
+        } else {
+            // Matches hix2_prefill_attn_l3_combine layout verbatim.
+            const uint64_t tok_stride = static_cast<uint64_t>(a.m_tokens) * a.num_heads;
+            const uint64_t ml_idx = static_cast<uint64_t>(sp) * tok_stride +
+                                    static_cast<uint64_t>(tok) * a.num_heads + h;
+            if (kg_e == 0u) {
+                split_m[ml_idx] = (l_r > 0.0f) ? (m_r * kInkRkvLn2) : -INFINITY;
+                split_l[ml_idx] = l_r;
+            }
+            G_PTR(float4) pd = reinterpret_cast<G_PTR(float4)>(split_o + ml_idx * kInkRkvHeadDim + d_off_e);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                pd[i] = make_float4(of[i * 4 + 0], of[i * 4 + 1], of[i * 4 + 2], of[i * 4 + 3]);
+            }
+        }
+    };
+
+    hix2_kir::rkv_gqa_prefill_d128_sdot4_impl<KBits, VBits, IsSplit, true>(
+        t0, a.m_tokens, a.seq_pos_start, a.window, kInkRkvGqa, sp, ns, kInkRkvAttnScaleL2,
+        load_q, resolve_kv, rel_bias, epilogue);
+}
+
+#define DEFINE_INK_RKV_PREFILL_TILED_PAIR(SUFFIX, KBITS, VBITS)                                   \
+    extern "C" __global__ __launch_bounds__(128, 2)                                               \
+    void hix2_inkling2_prefill_rel_attn_tiled_rkv_##SUFFIX(Hix2Inkling2PrefillAttnSplitRkvArgs a) { \
+        ink_rkv_prefill_tiled_impl<KBITS, VBITS, false>(a);                                       \
+    }                                                                                             \
+    extern "C" __global__ __launch_bounds__(128, 2)                                               \
+    void hix2_inkling2_prefill_rel_attn_tiled_split_rkv_##SUFFIX(Hix2Inkling2PrefillAttnSplitRkvArgs a) { \
+        ink_rkv_prefill_tiled_impl<KBITS, VBITS, true>(a);                                        \
+    }
+
+DEFINE_INK_RKV_PREFILL_TILED_PAIR(8b, 8u, 8u)
+DEFINE_INK_RKV_PREFILL_TILED_PAIR(6b, 6u, 6u)
+DEFINE_INK_RKV_PREFILL_TILED_PAIR(5b, 6u, 4u)
+DEFINE_INK_RKV_PREFILL_TILED_PAIR(4b, 4u, 4u)
+DEFINE_INK_RKV_PREFILL_TILED_PAIR(hi4, 4u, 4u)
+#undef DEFINE_INK_RKV_PREFILL_TILED_PAIR

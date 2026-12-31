@@ -2128,24 +2128,60 @@ pub const Runner = struct {
                 .kv_ring_slots = lw.kv_ring_slots,
             };
             if (is_hi2_kv) {
-                const q_ctas: u32 = (head_group + 7) / 8;
-                const aa_rkv = abi.Hix2GlimmerAttnRkvArgs{
-                    .base = aa,
-                    .side_slot_va = layer_side_va,
-                    .batch_side_va = layer_batch_side_va,
-                    .side_sink_rows = types.rkvSinkRows(lw.window_size),
-                    .side_win_cap = types.RKV_WIN_CAP,
-                    .gqa_per_kv = head_group,
-                    .q_ctas_per_kv = q_ctas,
-                };
-                const rattn = self.k.rkv_attn_split[types.rkvModeIdx(self.kv_mode)] orelse return error.MissingHi2KvKernels;
-                try self.submitKernel(rattn, .{ attn_splits, KV_heads * q_ctas, m_tokens }, .{ 256, 1, 1 }, &aa_rkv, .{ .barrier = true });
-                if (capturing and !is_batched) {
-                    if (active_graph) |g| {
-                        try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerAttnRkvArgs, "base") + @offsetOf(abi.Hix2GlimmerAttnArgs, "start_pos"), layer_pos_patch);
+                const mode_idx = types.rkvModeIdx(self.kv_mode);
+                // Glimmer prefill has no attn_res_va ring-streaming pool (kv_ring_slots is an in-VRAM modulus).
+                const can_rkv_tiled = !is_batched and !is_onepass_masked and m_tokens > 8 and (64 % head_group) == 0 and head_group <= 16 and hd == 128;
+                const rkv_pf_split = if (can_rkv_tiled and m_tokens <= MAX_LOGIT_ROWS and attn_splits > 1) self.k.rkv_attn_prefill_split[mode_idx] else null;
+                const rkv_pf = if (can_rkv_tiled) self.k.rkv_attn_prefill[mode_idx] else null;
+                if (rkv_pf_split != null or rkv_pf != null) {
+                    const chunk_br: u32 = 32 / head_group;
+                    const gx: u32 = (m_tokens + chunk_br - 1) / chunk_br;
+                    // Tiled prefill reads rotated quantized KV rows directly (S4+W32 FP16 side-slot is decode-only).
+                    const aa_rkv_pf = abi.Hix2GlimmerAttnRkvArgs{
+                        .base = aa,
+                        .side_slot_va = 0,
+                        .batch_side_va = 0,
+                        .side_sink_rows = 0,
+                        .side_win_cap = 0,
+                        .gqa_per_kv = head_group,
+                        .q_ctas_per_kv = 1,
+                    };
+                    if (rkv_pf_split) |rpf_sp| {
+                        try self.submitKernel(rpf_sp, .{ gx, KV_heads, attn_splits }, .{ 128, 1, 1 }, &aa_rkv_pf, .{ .barrier = true });
+                        if (capturing) {
+                            if (active_graph) |g| {
+                                try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerAttnRkvArgs, "base") + @offsetOf(abi.Hix2GlimmerAttnArgs, "start_pos"), layer_pos_patch);
+                            }
+                        }
+                        try self.submitKernel(self.k.attn_combine, .{ m_tokens, Q_heads, 1 }, .{ 32, 1, 1 }, &aa, .{ .barrier = true });
+                    } else {
+                        try self.submitKernel(rkv_pf.?, .{ gx, KV_heads, 1 }, .{ 128, 1, 1 }, &aa_rkv_pf, .{ .barrier = true });
+                        if (capturing) {
+                            if (active_graph) |g| {
+                                try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerAttnRkvArgs, "base") + @offsetOf(abi.Hix2GlimmerAttnArgs, "start_pos"), layer_pos_patch);
+                            }
+                        }
                     }
+                } else {
+                    const q_ctas: u32 = (head_group + 7) / 8;
+                    const aa_rkv = abi.Hix2GlimmerAttnRkvArgs{
+                        .base = aa,
+                        .side_slot_va = layer_side_va,
+                        .batch_side_va = layer_batch_side_va,
+                        .side_sink_rows = types.rkvSinkRows(lw.window_size),
+                        .side_win_cap = types.RKV_WIN_CAP,
+                        .gqa_per_kv = head_group,
+                        .q_ctas_per_kv = q_ctas,
+                    };
+                    const rattn = self.k.rkv_attn_split[mode_idx] orelse return error.MissingHi2KvKernels;
+                    try self.submitKernel(rattn, .{ attn_splits, KV_heads * q_ctas, m_tokens }, .{ 256, 1, 1 }, &aa_rkv, .{ .barrier = true });
+                    if (capturing and !is_batched) {
+                        if (active_graph) |g| {
+                            try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerAttnRkvArgs, "base") + @offsetOf(abi.Hix2GlimmerAttnArgs, "start_pos"), layer_pos_patch);
+                        }
+                    }
+                    try self.submitKernel(self.k.attn_combine, .{ m_tokens, Q_heads, 1 }, .{ 32, 1, 1 }, &aa, .{ .barrier = true });
                 }
-                try self.submitKernel(self.k.attn_combine, .{ m_tokens, Q_heads, 1 }, .{ 32, 1, 1 }, &aa, .{ .barrier = true });
             } else if (use_tiled_attn) {
                 const G = Q_heads / KV_heads;
                 const attn_layout = selectTiledAttnLayout(self.wmma_enabled, m_tokens, G);

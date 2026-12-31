@@ -3130,8 +3130,7 @@ pub const DeepSeek41Engine = struct {
                 std.math.maxInt(usize);
             const rem_ctx: usize = self.cfg.max_seq_len -| (p_pos + 1);
             const max_k_avail: usize = @min(rem_gen -| 1, rem_ctx -| 1);
-            const eff_k: usize = @min(max_k_avail, d7mod.MAX_DRAFT_TOKENS);
-            if (eff_k == 0) return false;
+            if (max_k_avail == 0) return false;
             if (!util.sampling.isGreedy(sl.sampling) or active_dec != 1 or self.rn.ranks.len != 4 or
                 p_pos < sl.orig_prompt_len or self.rn.verify_logits_cap < 8 or
                 sl.kv.max_verify_tokens < 8 or sl.kv.window_cap < 8 or self.cfg.max_chunk < 8)
@@ -3140,7 +3139,9 @@ pub const DeepSeek41Engine = struct {
             }
             const t_d0 = std.Io.Timestamp.now(self.rn.io, .awake);
             try self.d7.?.validateAnchor(p_pos - sl.orig_prompt_len, anchor_tok);
-            const ids = try self.rn.d7Draft(&sl.kv, p_pos, anchor_tok);
+            const draft = try self.rn.d7Draft(&sl.kv, p_pos, anchor_tok, sl.sampling.hix2_d7_min_confidence);
+            const ids = draft.ids;
+            const eff_k = @min(max_k_avail, draft.len);
             const t_d1 = std.Io.Timestamp.now(self.rn.io, .awake);
 
             var verify_toks: [d7mod.MAX_DRAFT_TOKENS + 1]u32 = undefined;

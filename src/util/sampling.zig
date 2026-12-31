@@ -50,6 +50,7 @@ pub const SamplingParams = struct {
     hix2_fitq2_joint24: bool = false,
     hix2_fitq2_vary_depth: bool = false,
     hix2_fitq2_score_floor: u8 = 0,
+    hix2_d7_min_confidence: u8 = 0,
     hix2_fitq2_wide_prefill: bool = false,
     hix2_fitq2_joint_shardq: bool = false,
     hix2_fitq2_check_joint_mla: bool = false,

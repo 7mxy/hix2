@@ -3186,6 +3186,7 @@ fn buildAllHipModulesForArch(
         .{ .name = "d7_rescale", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "d7_score", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "d7_pick", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "d7_pick_scored", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/quant/exlr8_emit.hip", "exlr8_quant", isa_audit_step, &.{

@@ -4659,7 +4659,7 @@ pub const Runner = struct {
         return native.capture(self.ranks[0].q, name, layer, first, ptr, amount, stride);
     }
 
-    pub fn d7Draft(self: *Runner, kv: *KvState, pos: usize, anchor: u32) ![7]u32 {
+    pub fn d7Draft(self: *Runner, kv: *KvState, pos: usize, anchor: u32, floor: u8) !@import("d7.zig").Draft {
         // Milestone 1 exact-parity path uses fp16 global KV. Milestone 2 (hi2-8b, exact FP16 k_pe)
         // will plug a compressed-row dequant step into globals[] here.
         if (kv.kv_mode != .fp16 or kv.kv_ring_active or self.ranks.len != 4) return error.InvalidD7;
@@ -4673,7 +4673,7 @@ pub const Runner = struct {
             globals[i] = ptr;
         }
         try self.syncAll();
-        return self.d7_native.?.draft(pos, anchor, globals);
+        return self.d7_native.?.draft(pos, anchor, globals, self.fitq2_greedy_order, floor);
     }
 
     /// Lend the history rows of an idle context to the adaptive expert cache.

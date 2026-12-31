@@ -106,7 +106,7 @@ D7_OP(d7_score) {
     float y=dot(a.head+a.shortlist[a.step*K+r]*D,a.corr);
     if(threadIdx.x%32==0) a.scores[r]=y;
 }
-D7_OP(d7_pick) {
+template<bool Scored> __device__ inline void pick(Tail a) {
     __shared__ float vals[T/32];
     __shared__ unsigned indices[T/32];
     unsigned t=threadIdx.x,best=t;
@@ -114,4 +114,14 @@ D7_OP(d7_pick) {
     for(unsigned i=t+T;i<K;i+=T) if(a.scores[i]>val) {best=i;val=a.scores[i];}
     block_argmax<T>(val,best,t,vals,indices);
     if(!t) a.ids[a.step]=a.shortlist[a.step*K+best];
+    if constexpr (Scored) {
+        // Corrected logits are live only until the next draft step. Store
+        // shortlist softmax confidence beside the seven IDs in the same DMA.
+        float mass=0.f;
+        for(unsigned i=t;i<K;i+=T) mass+=hw_exp2_f32((a.scores[i]-val)*kLog2e);
+        mass=block_sum_f32<T>(mass,t,vals);
+        if(!t) a.ids[6+a.step]=mass>=1.f ? unsigned(65535.f/mass+0.5f) : 0;
+    }
 }
+D7_OP(d7_pick) { pick<false>(a); }
+D7_OP(d7_pick_scored) { pick<true>(a); }

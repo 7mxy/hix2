@@ -862,6 +862,8 @@ __device__ __forceinline__ void kir_hi2_v5_fwht_quant_i8_rot128_none_run(const H
     const uint32_t hw = lane >> 4;
     const uint32_t l16 = lane & 15u;
     const uint32_t k_cols = args.k_cols;
+    const uint32_t out_stride_16 = args.rot_in >> 16;
+    const uint32_t out_stride = (out_stride_16 != 0u) ? (out_stride_16 << 4) : k_cols;
     const uint32_t tiles = k_cols >> 7;
     const uint32_t col_off = args.col_off;
     const uint32_t seed = args.seed;
@@ -871,7 +873,7 @@ __device__ __forceinline__ void kir_hi2_v5_fwht_quant_i8_rot128_none_run(const H
         reinterpret_cast<G_CPTR(uint16_t)>(args.x_va) + static_cast<uint64_t>(xrow) * k_cols;
     G_CPTR(uint16_t) __restrict__ ics = reinterpret_cast<G_CPTR(uint16_t)>(args.inv_col_scale_va);
     G_PTR(int8_t) __restrict__ op =
-        reinterpret_cast<G_PTR(int8_t)>(args.out_i8_va) + static_cast<uint64_t>(pid) * k_cols;
+        reinterpret_cast<G_PTR(int8_t)>(args.out_i8_va) + static_cast<uint64_t>(pid) * out_stride;
     G_PTR(float) __restrict__ sc = reinterpret_cast<G_PTR(float)>(args.out_sc_va);
     const bool has_ics = (ics != nullptr);
 
@@ -1007,7 +1009,9 @@ __device__ __forceinline__ void kir_hi2_v5_fwht_quant_i8_run(const Hix2FwhtQuant
 
     G_CPTR(uint16_t) ics = reinterpret_cast<G_CPTR(uint16_t)>(args.inv_col_scale_va);
     uint32_t col_off = args.col_off;
-    uint32_t rot_in = args.rot_in;
+    uint32_t rot_in = args.rot_in & 0xFFFFu;
+    const uint32_t out_stride_16 = args.rot_in >> 16;
+    const uint32_t out_stride = (out_stride_16 != 0u) ? (out_stride_16 << 4) : args.k_cols;
     if (args.experts_desc_va != 0ull) {
         const uint32_t raw_eid = hix2_readfirst_u32(
             reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va)[pid]);
@@ -1020,7 +1024,7 @@ __device__ __forceinline__ void kir_hi2_v5_fwht_quant_i8_run(const Hix2FwhtQuant
     }
 
     const uint32_t tiles = args.k_cols >> 7;
-    G_PTR(int8_t) row_out = reinterpret_cast<G_PTR(int8_t)>(args.out_i8_va) + static_cast<uint64_t>(pid) * args.k_cols;
+    G_PTR(int8_t) row_out = reinterpret_cast<G_PTR(int8_t)>(args.out_i8_va) + static_cast<uint64_t>(pid) * out_stride;
     G_PTR(float) sc_out = reinterpret_cast<G_PTR(float)>(args.out_sc_va);
 
     if (rot_in == 128u && tiles <= 48u && args.swiglu_mode == HIX2_ACT_SWIGLU_NONE) {

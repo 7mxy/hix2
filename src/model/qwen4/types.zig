@@ -2771,9 +2771,9 @@ pub fn xI8ScratchBytes(
     inter: usize,
     sh_inter: usize,
 ) usize {
-    const dense_cols = @max(H, @max(c_gdn, @max(h_q * 2 * D, @max(h_q * D, sh_inter))));
+    const dense_cols = hi2_v7_loader.paddedFwhtStride(@intCast(@max(H, @max(c_gdn, @max(h_q * 2 * D, @max(h_q * D, sh_inter))))));
     const moe_cols = @max(H, inter);
-    return @max(max_pairs * moe_cols, max_m * dense_cols);
+    return @max(max_pairs * moe_cols, max_m * @as(usize, dense_cols));
 }
 
 pub fn computeScratchSizesTpForPle(
@@ -2877,11 +2877,11 @@ pub fn computeScratchSizesTpForPle(
         64,
         xI8ScratchBytes(max_m, max_pairs, H, c_gdn, h_q, D, inter, sh_inter),
         max_pairs * x_sc_cols * 4,
-        max_m * H, // aux_x_i8_0
-        max_m * H, // aux_x_i8_1
+        max_m * @as(usize, hi2_v7_loader.paddedFwhtStride(@intCast(H))), // aux_x_i8_0
+        max_m * @as(usize, hi2_v7_loader.paddedFwhtStride(@intCast(H))), // aux_x_i8_1
         max_m * h_sc_cols * 4, // aux_x_sc_0
         max_m * h_sc_cols * 4, // aux_x_sc_1
-        max_m * @max(H, sh_inter), // sh_x_i8
+        max_m * @as(usize, hi2_v7_loader.paddedFwhtStride(@intCast(@max(H, sh_inter)))), // sh_x_i8
         max_m * sh_sc_cols * 4, // sh_x_sc
         max_pairs * 2 * inter * 2,
         max_pairs * H * 2,

@@ -883,6 +883,24 @@ pub fn launchFwhtQuantI8(
     return launchFwhtQuantI8WithColOff(device, q, k, x_va, inv_col_scale_va, out_i8_va, out_sc_va, m_tokens, k_cols, rot_in, 0, col_seed, opts);
 }
 
+pub fn paddedFwhtStride(k_cols: u32) u32 {
+    return if (k_cols >= 1024 and (k_cols & 1023) == 0 and (k_cols + 128) <= (0xFFFF << 4)) k_cols + 128 else k_cols;
+}
+
+pub fn paddedFwhtStrideIfEligible(k: Hi2V7Kernels, mat: Hi2V7Mat, m_tokens: u32) u32 {
+    if (!k.is_metal and !k.is_rdna3 and
+        mat.uniform_cid == abi.HIX2_HI2V7_CID_PLAIN8 and
+        (mat.flags & abi.HIX2_HI2V7_FLAG_SOA) == 0 and
+        mat.blk_k == 0 and
+        m_tokens >= 256 and
+        (mat.rows % 128) == 0 and
+        (mat.cols % 64) == 0)
+    {
+        return paddedFwhtStride(mat.cols);
+    }
+    return mat.cols;
+}
+
 pub fn launchFwhtQuantI8WithColOff(
     device: hal.DeviceHAL,
     q: hal.QueueHandle,
@@ -898,8 +916,29 @@ pub fn launchFwhtQuantI8WithColOff(
     col_seed: u32,
     opts: hal.DispatchOpts,
 ) !void {
+    return launchFwhtQuantI8WithColOffAndStride(device, q, k, x_va, inv_col_scale_va, out_i8_va, out_sc_va, m_tokens, k_cols, k_cols, rot_in, col_off, col_seed, opts);
+}
+
+pub fn launchFwhtQuantI8WithColOffAndStride(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: Hi2V7Kernels,
+    x_va: u64,
+    inv_col_scale_va: u64,
+    out_i8_va: u64,
+    out_sc_va: u64,
+    m_tokens: u32,
+    k_cols: u32,
+    out_stride: u32,
+    rot_in: u16,
+    col_off: u32,
+    col_seed: u32,
+    opts: hal.DispatchOpts,
+) !void {
     if (m_tokens == 0) return;
     if (k_cols == 0 or (k_cols % rot_in) != 0) return error.InvalidHi2V7Shape;
+    const use_stride = !k.is_metal and out_stride > k_cols and (out_stride & 15) == 0 and (out_stride >> 4) <= 0xFFFF;
+    const rot_in_arg: u32 = if (use_stride) (@as(u32, rot_in) | ((out_stride >> 4) << 16)) else @as(u32, rot_in);
     const args = abi.Hix2FwhtQuantI8Args{
         .x_va = x_va,
         .inv_col_scale_va = inv_col_scale_va,
@@ -911,7 +950,7 @@ pub fn launchFwhtQuantI8WithColOff(
         .x_src_div = 1,
         .expert_mod = 1,
         .k_cols = k_cols,
-        .rot_in = rot_in,
+        .rot_in = rot_in_arg,
         .swiglu_mode = abi.HIX2_ACT_SWIGLU_NONE,
         .gate_cap = 0.0,
         .up_cap = 0.0,
@@ -1109,7 +1148,7 @@ pub fn launchMatmulWithScratch(
             mat.blk_k == 0 and
             (mat.rows % 16) == 0 and
             (mat.cols % 16) == 0 and
-            x_stride == mat.cols;
+            x_stride >= mat.cols and (x_stride & 15) == 0;
         const use_p8_128x128 = (k.is_rdna3 and p8_fast_ok and mc >= 128 and mat.rows >= 128 and (mat.cols & 63) == 0 and k.gemm_plain8_wmma_128x128 != null);
         const wmma_kd: ?hal.KernelDesc = if (k.is_rdna3 and mc >= 16 and x_stride == mat.cols and mat.uniform_cid != hi2_v7.V7_DRAFT_U2_CODE_ID) switch (mat.uniform_cid) {
             5, 6, 9, 10 => k.gemm_v6_tri_wmma,

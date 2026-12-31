@@ -2957,7 +2957,6 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm64_rl_run(Hix2Hi2V7Matmul
     G_CPTR(uint4) x_u4 = reinterpret_cast<G_CPTR(uint4)>(args.x_i8_va);
     const size_t tile_stride_u4 = static_cast<size_t>(n_rt) * 16u;
 
-    __shared__ hix2_kir::KirRowMajorU32Tile<64u, 16u, 4u> sA[2];
     __shared__ hix2_kir::KirTransposedU32Tile<16u, BN> sB[2];
 
     int32_t acc[8][TN];
@@ -2969,21 +2968,27 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm64_rl_run(Hix2Hi2V7Matmul
 
     const uint32_t load_kt = tid & 3u;
     const uint32_t load_r = tid >> 2;
-    const uint32_t load_m = m0 + load_r;
     const uint32_t load_rt = (n0 >> 4) + (load_r >> 4);
     const uint32_t load_rin = load_r & 15u;
     const uint32_t kk_base = load_kt << 2;
 
-    const uint32_t wave = tid >> 5;
+    const uint32_t wave = hix2_readfirst_u32(tid >> 5);
     const uint32_t lane = tid & 31u;
     const uint32_t ty = wave << 3;
     const uint32_t tx = lane << TX_SHIFT;
-    const uint32_t a_m_lane = ty + (lane & 7u);
+    const uint32_t m_base_u = hix2_readfirst_u32(m0 + ty);
+    const uint32_t x_row_u4_u = hix2_readfirst_u32(x_row_u4);
+    const uint64_t x_base_va = static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(args.x_i8_va))) |
+                               (static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(args.x_i8_va >> 32))) << 32);
+    using c_u4_ptr = const uint4 __attribute__((address_space(4)))*;
+    auto sload_a_u4 = [&](uint32_t mi, uint32_t kt) __attribute__((always_inline)) -> uint4 {
+        const uint64_t off = (static_cast<uint64_t>(m_base_u + mi) * x_row_u4_u + kt) * 16ull;
+        return *reinterpret_cast<c_u4_ptr>(x_base_va + off);
+    };
 
     const bool slc_on = (use_slc != 0u);
-    auto issue_full_tile = [&](uint32_t kt0, uint4& xv, uint4& w0v, uint4& w1v) __attribute__((always_inline)) {
+    auto issue_full_tile = [&](uint32_t kt0, uint4& w0v, uint4& w1v) __attribute__((always_inline)) {
         const uint32_t kt = kt0 + load_kt;
-        xv = x_u4[static_cast<size_t>(load_m) * x_row_u4 + kt];
         G_CPTR(hix2_kir::kir_u32x4) p0 = codes_u4 + static_cast<size_t>(kt) * tile_stride_u4 + static_cast<size_t>(load_rt) * 16u + load_rin;
         const hix2_kir::kir_u32x4 w0 = slc_on ? hix2_kir::kir_load_u4_nt_view(p0, view, 1u) : *p0;
         w0v = make_uint4(w0[0], w0[1], w0[2], w0[3]);
@@ -2993,8 +2998,7 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm64_rl_run(Hix2Hi2V7Matmul
             w1v = make_uint4(w1[0], w1[1], w1[2], w1[3]);
         }
     };
-    auto store_tile_smem = [&](uint32_t st, uint4 xv, uint4 w0v, uint4 w1v) __attribute__((always_inline)) {
-        sA[st].store_row_u4(load_r, kk_base, xv);
+    auto store_tile_smem = [&](uint32_t st, uint4 w0v, uint4 w1v) __attribute__((always_inline)) {
         sB[st].store_col_u4(kk_base, load_r, w0v);
         if constexpr (BN == 128u) {
             sB[st].store_col_u4(kk_base, load_r + 64u, w1v);
@@ -3003,10 +3007,6 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm64_rl_run(Hix2Hi2V7Matmul
     auto load_tail_tile_to_smem = [&](uint32_t st, uint32_t kt0) __attribute__((always_inline)) {
         const uint32_t kt = kt0 + load_kt;
         const bool k_ok = (kt < n_kt);
-        uint4 xv = make_uint4(0u, 0u, 0u, 0u);
-        if (k_ok && load_m < args.m_tokens) {
-            xv = x_u4[static_cast<size_t>(load_m) * x_row_u4 + kt];
-        }
         uint4 w0v = make_uint4(0u, 0u, 0u, 0u);
         uint4 w1v = make_uint4(0u, 0u, 0u, 0u);
         if (k_ok) {
@@ -3023,25 +3023,35 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm64_rl_run(Hix2Hi2V7Matmul
                 }
             }
         }
-        store_tile_smem(st, xv, w0v, w1v);
+        store_tile_smem(st, w0v, w1v);
     };
 
-    auto compute_tile = [&](uint32_t st) __attribute__((always_inline)) {
+    auto compute_tile = [&](uint32_t st, uint32_t kt0, bool full_m, bool full_k) __attribute__((always_inline)) {
         #pragma unroll 1
         for (uint32_t k4 = 0u; k4 < 4u; ++k4) {
+            const uint32_t kt = kt0 + k4;
             const uint32_t kw0 = k4 << 2;
-            const uint4 av4 = sA[st].load_row_u4(a_m_lane, kw0);
-            const uint32_t aw[4] = {av4.x, av4.y, av4.z, av4.w};
+            uint4 av[8];
+            if (full_m && full_k) {
+                #pragma unroll
+                for (int mi = 0; mi < 8; ++mi) av[mi] = sload_a_u4(static_cast<uint32_t>(mi), kt);
+            } else {
+                const bool k_ok = (kt < n_kt);
+                #pragma unroll
+                for (int mi = 0; mi < 8; ++mi) {
+                    const uint32_t m = m_base_u + static_cast<uint32_t>(mi);
+                    av[mi] = (k_ok && m < args.m_tokens) ? sload_a_u4(static_cast<uint32_t>(mi), kt) : make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
             if constexpr (BN == 64u) {
                 uint2 b_cur = sB[st].load_vec2(kw0, tx);
                 #pragma unroll
                 for (uint32_t k = 0u; k < 4u; ++k) {
                     uint2 b_nxt = b_cur;
                     if (k + 1u < 4u) b_nxt = sB[st].load_vec2(kw0 + k + 1u, tx);
-                    const uint32_t a_w = aw[k];
                     #pragma unroll
                     for (int mi = 0; mi < 8; ++mi) {
-                        const uint32_t av_r = hix2_kir::kir_readlane_u32(a_w, mi);
+                        const uint32_t av_r = (k == 0u) ? av[mi].x : ((k == 1u) ? av[mi].y : ((k == 2u) ? av[mi].z : av[mi].w));
                         acc[mi][0] = hix2_kir::kir_dot4_i8(b_cur.x, av_r, acc[mi][0]);
                         acc[mi][1] = hix2_kir::kir_dot4_i8(b_cur.y, av_r, acc[mi][1]);
                     }
@@ -3053,10 +3063,9 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm64_rl_run(Hix2Hi2V7Matmul
                 for (uint32_t k = 0u; k < 4u; ++k) {
                     uint4 b_nxt = b_cur;
                     if (k + 1u < 4u) b_nxt = sB[st].load_vec4(kw0 + k + 1u, tx);
-                    const uint32_t a_w = aw[k];
                     #pragma unroll
                     for (int mi = 0; mi < 8; ++mi) {
-                        const uint32_t av_r = hix2_kir::kir_readlane_u32(a_w, mi);
+                        const uint32_t av_r = (k == 0u) ? av[mi].x : ((k == 1u) ? av[mi].y : ((k == 2u) ? av[mi].z : av[mi].w));
                         acc[mi][0] = hix2_kir::kir_dot4_i8(b_cur.x, av_r, acc[mi][0]);
                         acc[mi][1] = hix2_kir::kir_dot4_i8(b_cur.y, av_r, acc[mi][1]);
                         acc[mi][2] = hix2_kir::kir_dot4_i8(b_cur.z, av_r, acc[mi][2]);
@@ -3070,22 +3079,21 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm64_rl_run(Hix2Hi2V7Matmul
 
     const bool full_tile = (n_kt != 0u) && ((n_kt & 3u) == 0u) && (m0 + 64u <= args.m_tokens) && (n0 + BN <= r_total);
     if (full_tile) {
-        uint4 xv_p = make_uint4(0u, 0u, 0u, 0u);
         uint4 w0_p = make_uint4(0u, 0u, 0u, 0u);
         uint4 w1_p = make_uint4(0u, 0u, 0u, 0u);
-        issue_full_tile(0u, xv_p, w0_p, w1_p);
-        store_tile_smem(0u, xv_p, w0_p, w1_p);
+        issue_full_tile(0u, w0_p, w1_p);
+        store_tile_smem(0u, w0_p, w1_p);
         __syncthreads();
         uint32_t st = 0u;
         for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
             const bool has_next = (kt0 + 4u < n_kt);
             if (has_next) {
-                issue_full_tile(kt0 + 4u, xv_p, w0_p, w1_p);
+                issue_full_tile(kt0 + 4u, w0_p, w1_p);
             }
-            compute_tile(st);
+            compute_tile(st, kt0, true, true);
             if (has_next) {
                 st ^= 1u;
-                store_tile_smem(st, xv_p, w0_p, w1_p);
+                store_tile_smem(st, w0_p, w1_p);
                 __syncthreads();
             }
         }
@@ -3093,7 +3101,7 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm64_rl_run(Hix2Hi2V7Matmul
         for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
             load_tail_tile_to_smem(0u, kt0);
             __syncthreads();
-            compute_tile(0u);
+            compute_tile(0u, kt0, (m0 + 64u <= args.m_tokens), (kt0 + 4u <= n_kt));
             __syncthreads();
         }
     }

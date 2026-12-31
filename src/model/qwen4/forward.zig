@@ -444,10 +444,25 @@ pub fn submitV5FwhtQuant(
     m_tokens: u32,
     opts: hal.DispatchOpts,
 ) !void {
+    _ = try submitV5FwhtQuantPad(self, rk, x_va, vh, out_i8_va, out_sc_va, m_tokens, false, opts);
+}
+
+pub fn submitV5FwhtQuantPad(
+    self: anytype,
+    rk: Qwen4RankView,
+    x_va: u64,
+    vh: types.V5WeightHandle,
+    out_i8_va: u64,
+    out_sc_va: u64,
+    m_tokens: u32,
+    allow_kcache_pad: bool,
+    opts: hal.DispatchOpts,
+) !u32 {
     if (vh.isV7()) {
         const kv7 = rk.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
         const m7 = vh.v7_mat0 orelse return error.MissingHi2V7Mat;
-        try hi2_v7_loader.launchFwhtQuantI8WithColOff(
+        const out_stride = if (allow_kcache_pad) hi2_v7_loader.paddedFwhtStrideIfEligible(kv7, m7, m_tokens) else m7.cols;
+        try hi2_v7_loader.launchFwhtQuantI8WithColOffAndStride(
             self.device,
             rk.q,
             kv7,
@@ -457,12 +472,13 @@ pub fn submitV5FwhtQuant(
             out_sc_va,
             m_tokens,
             m7.cols,
+            out_stride,
             m7.rot_in,
             m7.col_off,
             m7.col_seed,
             opts,
         );
-        return;
+        return out_stride;
     }
     const d0 = vh.desc0;
     const fq_args = abi.Hix2FwhtQuantI8Args{
@@ -484,6 +500,7 @@ pub fn submitV5FwhtQuant(
         .seed = if (vh.isV6()) vh.v6_desc0.col_seed else abi.HIX2_SEED_COL,
     };
     try submitV5FwhtQuantArgs(self, rk, fq_args, opts);
+    return d0.k_cols;
 }
 
 fn canUseGgmlCtaSk4(m_tokens: u32, r_total: u32, k_cols: u32) bool {
@@ -1109,6 +1126,7 @@ pub const V5DenseMatmulOp = struct {
     vh: types.V5WeightHandle,
     out_va: u64,
     out_stride: u32,
+    x_stride: u32 = 0,
     out_f32: bool = false,
     apply_unrot: bool = false,
 };
@@ -1645,7 +1663,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
                 f32_sc.size,
                 m_tokens,
                 op.out_stride,
-                m7.cols,
+                if (op.x_stride != 0) op.x_stride else m7.cols,
                 m7.cols,
                 op.out_f32,
                 false,
@@ -2511,7 +2529,7 @@ pub fn submitV5Dense(
         return;
     }
     if (vh.isV7()) {
-        try submitV5FwhtQuant(self, rk, x_va, vh, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tokens, q_pipe);
+        const xs = try submitV5FwhtQuantPad(self, rk, x_va, vh, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tokens, true, q_pipe);
         try submitV5DenseMatmulGroup(self, rk, m_tokens, &.{.{
             .x_i8_va = rk.scratch.x_i8.va,
             .x_sc_va = rk.scratch.x_sc.va,
@@ -2519,6 +2537,7 @@ pub fn submitV5Dense(
             .vh = vh,
             .out_va = out_va,
             .out_stride = out_stride,
+            .x_stride = xs,
             .out_f32 = out_f32,
             .apply_unrot = true,
         }}, q_pipe);
@@ -2773,9 +2792,9 @@ fn advanceSharedExpertEx(
                     try submitGgmlQuantA8(self, rk, rk.scratch.blk_in.va, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, rk.scratch.aux_x_sum_0.va, m, H, abi.HIX2_ACT_SWIGLU_NONE, H, q_par);
                 }
             } else {
-                try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, moe.sh_gate, dst_i8_va, dst_sc_va, m, opts);
+                _ = try submitV5FwhtQuantPad(self, rk, rk.scratch.blk_in.va, moe.sh_gate, dst_i8_va, dst_sc_va, m, !reuse_main_x, opts);
                 if (!up_matched) {
-                    try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, moe.sh_up, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, m, q_par);
+                    _ = try submitV5FwhtQuantPad(self, rk, rk.scratch.blk_in.va, moe.sh_up, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, m, true, q_par);
                 }
             }
             state.* = if (reuse_main_x) .gate_up_mm_main else .gate_up_mm;
@@ -2788,9 +2807,19 @@ fn advanceSharedExpertEx(
             const up_i8_va = if (up_matched) g_i8_va else rk.scratch.aux_x_i8_0.va;
             const up_sc_va = if (up_matched) g_sc_va else rk.scratch.aux_x_sc_0.va;
             const up_sum_va = if (up_matched) g_sum_va else rk.scratch.aux_x_sum_0.va;
+            const sh_g_xs: u32 = if (!use_main and moe.sh_gate.isV7() and rk.k.hi2_v7 != null and moe.sh_gate.v7_mat0 != null)
+                hi2_v7_loader.paddedFwhtStrideIfEligible(rk.k.hi2_v7.?, moe.sh_gate.v7_mat0.?, m)
+            else
+                0;
+            const sh_u_xs: u32 = if (up_matched)
+                sh_g_xs
+            else if (moe.sh_up.isV7() and rk.k.hi2_v7 != null and moe.sh_up.v7_mat0 != null)
+                hi2_v7_loader.paddedFwhtStrideIfEligible(rk.k.hi2_v7.?, moe.sh_up.v7_mat0.?, m)
+            else
+                0;
             try submitV5DenseMatmulGroup(self, rk, m, &.{
-                .{ .x_i8_va = g_i8_va, .x_sc_va = g_sc_va, .x_sum_va = g_sum_va, .vh = moe.sh_gate, .out_va = rk.scratch.sh_gu.va, .out_stride = 2 * sh_inter },
-                .{ .x_i8_va = up_i8_va, .x_sc_va = up_sc_va, .x_sum_va = up_sum_va, .vh = moe.sh_up, .out_va = sh_up_out_va, .out_stride = 2 * sh_inter },
+                .{ .x_i8_va = g_i8_va, .x_sc_va = g_sc_va, .x_sum_va = g_sum_va, .vh = moe.sh_gate, .out_va = rk.scratch.sh_gu.va, .out_stride = 2 * sh_inter, .x_stride = sh_g_xs },
+                .{ .x_i8_va = up_i8_va, .x_sc_va = up_sc_va, .x_sum_va = up_sum_va, .vh = moe.sh_up, .out_va = sh_up_out_va, .out_stride = 2 * sh_inter, .x_stride = sh_u_xs },
             }, opts);
             state.* = if (!fuse_sh_gu_unrot and (moe.sh_gate.desc0.rot_out > 1 or moe.sh_up.desc0.rot_out > 1)) .gate_up_unrot else .fwht_down;
         },
@@ -7673,6 +7702,8 @@ pub fn submitLayerGdn(
     const z_sc_va = if (z_matched) rk.scratch.x_sc.va else rk.scratch.aux_x_sc_0.va;
     const z_sum_va = if (z_matched) rk.scratch.x_sum.va else rk.scratch.aux_x_sum_0.va;
 
+    var qkv_x_stride: u32 = 0;
+    var z_x_stride: u32 = 0;
     if (gw.qkv.isFitq()) {
         if (!early_q_quant_done) {
             try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, gw.qkv, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, H, q_pipe);
@@ -7687,10 +7718,12 @@ pub fn submitLayerGdn(
         }
     } else {
         if (!early_q_quant_done) {
-            try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, gw.qkv, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, q_pipe);
+            qkv_x_stride = try submitV5FwhtQuantPad(self, rk, rk.scratch.blk_in.va, gw.qkv, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, true, q_pipe);
         }
         if (!z_matched) {
-            try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, gw.z, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, m_tot, if (early_q_quant_done) q_pipe else q_par);
+            z_x_stride = try submitV5FwhtQuantPad(self, rk, rk.scratch.blk_in.va, gw.z, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, m_tot, true, if (early_q_quant_done) q_pipe else q_par);
+        } else {
+            z_x_stride = qkv_x_stride;
         }
     }
     if (m_tot > 32 and h_v >= 32 and (H & 7) == 0) {
@@ -7891,8 +7924,8 @@ pub fn submitLayerGdn(
         }
     } else {
         const gdn_fused = try submitV5DenseMatmulGroupUnrot(self, rk, m_tot, &.{
-            .{ .x_i8_va = rk.scratch.x_i8.va, .x_sc_va = rk.scratch.x_sc.va, .x_sum_va = rk.scratch.x_sum.va, .vh = gw.qkv, .out_va = qkv_proj_va, .out_stride = c_gdn, .apply_unrot = gw.qkv.isFitq() },
-            .{ .x_i8_va = z_i8_va, .x_sc_va = z_sc_va, .x_sum_va = z_sum_va, .vh = gw.z, .out_va = rk.scratch.gdn_z.va, .out_stride = vdim, .apply_unrot = true },
+            .{ .x_i8_va = rk.scratch.x_i8.va, .x_sc_va = rk.scratch.x_sc.va, .x_sum_va = rk.scratch.x_sum.va, .vh = gw.qkv, .out_va = qkv_proj_va, .out_stride = c_gdn, .x_stride = qkv_x_stride, .apply_unrot = gw.qkv.isFitq() },
+            .{ .x_i8_va = z_i8_va, .x_sc_va = z_sc_va, .x_sum_va = z_sum_va, .vh = gw.z, .out_va = rk.scratch.gdn_z.va, .out_stride = vdim, .x_stride = z_x_stride, .apply_unrot = true },
         }, q_pipe);
 
         const qkv_rot = gw.qkv.desc0.rot_out > 1 and !gdn_fused[0];
@@ -8842,6 +8875,9 @@ pub fn submitLayerQsa(
     const v_sc_va = if (v_match_q) rk.scratch.x_sc.va else if (v_match_k) rk.scratch.aux_x_sc_0.va else rk.scratch.aux_x_sc_1.va;
     const v_sum_va = if (v_match_q) rk.scratch.x_sum.va else if (v_match_k) rk.scratch.aux_x_sum_0.va else rk.scratch.aux_x_sum_1.va;
 
+    var q_x_stride: u32 = 0;
+    var k_x_stride: u32 = 0;
+    var v_x_stride: u32 = 0;
     if (qw.q.isFitq()) {
         if (!early_q_quant_done) {
             try submitFitqQuantA8(self, rk, rk.scratch.blk_in.va, qw.q, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tot, H, H, q_pipe);
@@ -8862,21 +8898,25 @@ pub fn submitLayerQsa(
         }
     } else {
         if (!early_q_quant_done) {
-            try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, qw.q, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, q_pipe);
+            q_x_stride = try submitV5FwhtQuantPad(self, rk, rk.scratch.blk_in.va, qw.q, rk.scratch.x_i8.va, rk.scratch.x_sc.va, m_tot, true, q_pipe);
         }
         if (!k_match_q) {
-            try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, qw.k, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, m_tot, if (early_q_quant_done) q_pipe else q_par);
+            k_x_stride = try submitV5FwhtQuantPad(self, rk, rk.scratch.blk_in.va, qw.k, rk.scratch.aux_x_i8_0.va, rk.scratch.aux_x_sc_0.va, m_tot, true, if (early_q_quant_done) q_pipe else q_par);
+        } else {
+            k_x_stride = q_x_stride;
         }
         if (!v_match_q and !v_match_k) {
-            try submitV5FwhtQuant(self, rk, rk.scratch.blk_in.va, qw.v, rk.scratch.aux_x_i8_1.va, rk.scratch.aux_x_sc_1.va, m_tot, q_par);
+            v_x_stride = try submitV5FwhtQuantPad(self, rk, rk.scratch.blk_in.va, qw.v, rk.scratch.aux_x_i8_1.va, rk.scratch.aux_x_sc_1.va, m_tot, true, q_par);
+        } else {
+            v_x_stride = if (v_match_q) q_x_stride else k_x_stride;
         }
     }
     try submitDenseEx(self, rk, rk.scratch.blk_in.va, qw.idx_qk.va, rk.scratch.qsa_idx_qk.va, m_tot, (i_h + 1) * i_d, H, q_par);
 
     const qsa_fused = try submitV5DenseMatmulGroupUnrot(self, rk, m_tot, &.{
-        .{ .x_i8_va = rk.scratch.x_i8.va, .x_sc_va = rk.scratch.x_sc.va, .x_sum_va = rk.scratch.x_sum.va, .vh = qw.q, .out_va = rk.scratch.qsa_q_gate.va, .out_stride = h_q * 2 * D, .apply_unrot = true },
-        .{ .x_i8_va = k_i8_va, .x_sc_va = k_sc_va, .x_sum_va = k_sum_va, .vh = qw.k, .out_va = rk.scratch.qsa_k.va, .out_stride = h_kv * D, .apply_unrot = true },
-        .{ .x_i8_va = v_i8_va, .x_sc_va = v_sc_va, .x_sum_va = v_sum_va, .vh = qw.v, .out_va = rk.scratch.qsa_v.va, .out_stride = h_kv * D, .apply_unrot = true },
+        .{ .x_i8_va = rk.scratch.x_i8.va, .x_sc_va = rk.scratch.x_sc.va, .x_sum_va = rk.scratch.x_sum.va, .vh = qw.q, .out_va = rk.scratch.qsa_q_gate.va, .out_stride = h_q * 2 * D, .x_stride = q_x_stride, .apply_unrot = true },
+        .{ .x_i8_va = k_i8_va, .x_sc_va = k_sc_va, .x_sum_va = k_sum_va, .vh = qw.k, .out_va = rk.scratch.qsa_k.va, .out_stride = h_kv * D, .x_stride = k_x_stride, .apply_unrot = true },
+        .{ .x_i8_va = v_i8_va, .x_sc_va = v_sc_va, .x_sum_va = v_sum_va, .vh = qw.v, .out_va = rk.scratch.qsa_v.va, .out_stride = h_kv * D, .x_stride = v_x_stride, .apply_unrot = true },
     }, q_pipe);
 
     const can_qsa_ring_banked = (rk.k.qsa_idx_ring_commit_banked.symbol_ptr != 0 and items.len <= MAX_BANKED_VERIFY_BATCH and i_comp <= 16);

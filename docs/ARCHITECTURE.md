@@ -113,7 +113,7 @@ Media decoding is separate from token generation because images, video frames, a
 - **Linux hardware path.** `src/hal/vcn.zig` submits baseline JPEG and MJPEG frames to the GPU's VCN block, exports each frame as a PRIME `dma-buf`, and imports it into KFD memory without a host copy. Double-buffered cell packing feeds the vision encoder while the next frame decodes.
 - **Apple Silicon hardware path.** `src/hal/metal_media.zig` uses `VideoToolbox`, `ImageIO`, and `IOSurface` so decoded frames stay in unified memory.
 - **Host fallback.** `src/server/multimodal_decode.zig` and `src/media/` decode PNG, BMP, PPM, non-baseline JPEG, MP4/MOV, H.264, WAV, and AAC-LC. The resulting RGB or PCM buffers are staged into device memory.
-- **Injection.** The prompt builder expands media markers into model-specific image, video, or audio token runs. Encoders write embeddings into per-slot buffers, and prefill consumes them in order. LFM3-Omni also has an audio input tower and a speech output path through a depth transformer and LiquidCodec; see [specs/lfm3-omni.md](specs/lfm3-omni.md).
+- **Injection.** The prompt builder expands media markers into model-specific image, video, or audio token runs. Encoders write embeddings into per-slot buffers, and prefill consumes them in order. LFM3-Omni also has an audio input tower and a speech output path through a depth transformer and LiquidCodec; see [MANUAL.md](MANUAL.md#lfm3-omni-audio-speech--hi4-notes).
 
 ## 6. Model families
 
@@ -145,6 +145,6 @@ Use the source map below as a starting point; the repository tree is intentional
 - [`src/cpu/`](../src/cpu/) — CPU feature detection, AVX2/AVX-512/NEON entries, thread pool, and CPU expert tail.
 - [`kernels/`](../kernels/), [`tools/kir/`](../tools/kir/), [`formal/`](../formal/) — HIP/Metal kernels, offline KIR tooling, ISA audit, and Lean proofs.
 
-**Design references:** [specs/kir.md](specs/kir.md) · [guides/kir-portability.md](guides/kir-portability.md) · [kir_formal_verification.md](kir_formal_verification.md) · [KIR_GLP_V3_V4_SPEC.md](KIR_GLP_V3_V4_SPEC.md) · [architecture/spotlight.md](architecture/spotlight.md) · [guides/spotlight-and-decisions.md](guides/spotlight-and-decisions.md) · [specs/hi2-v6.md](specs/hi2-v6.md) · [specs/lfm3-omni.md](specs/lfm3-omni.md)
+**Design references:** [specs/kir.md](specs/kir.md) · [specs/hi2-kv-multimode.md](specs/hi2-kv-multimode.md) · [guides/kir-portability.md](guides/kir-portability.md) · [kir_formal_verification.md](kir_formal_verification.md) · [KIR_GLP_V3_V4_SPEC.md](KIR_GLP_V3_V4_SPEC.md) · [architecture/spotlight.md](architecture/spotlight.md) · [guides/spotlight-and-decisions.md](guides/spotlight-and-decisions.md) · [HI2 v7 spec (`BlivionIaG/hi2`)](https://github.com/BlivionIaG/hi2/blob/main/docs/specs/hi2-v7.md) · [HI4 spec (`BlivionIaG/hi2`)](https://github.com/BlivionIaG/hi2/blob/main/docs/specs/hi4.md)
 
 **Operations and data:** [MANUAL.md](MANUAL.md) · [ENV_VARS.md](ENV_VARS.md) · [TESTED_MODELS.md](TESTED_MODELS.md) · [BENCHMARKS.md](BENCHMARKS.md) · [../BENCHMARKING.md](../BENCHMARKING.md)

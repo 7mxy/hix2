@@ -1,7 +1,7 @@
 # hix2
 
 Bare-metal Zig 0.17.1 inference engine for AMD RDNA1/2/3 GPUs (`gfx1011`, `gfx1030`, `gfx1100`), Apple Silicon Metal 4 / NAX (`hix2-kir-metal`), and CPU SIMD (`AVX-512` / `AVX2` / `NEON`), with no ROCm runtime required on Linux.
-Serves text, vision, video, audio, speech, context-pruning, and decision models over OpenAI, Anthropic, Spotlight (`/v1/spotlight`), and System One Decision (`/v1/decisions`, `/v1/systemone`, `/alpha/decisions`) HTTP/SSE APIs with OMP (`19.8.12`) and FreeHand compatibility.
+Serves text, vision, video, audio, speech, context-pruning, and decision models over OpenAI, Anthropic, Spotlight (`/v1/spotlight`), and System One Decision (`/v1/decisions`, `/v1/systemone`, `/alpha/decisions`) HTTP/SSE APIs for coding and agentic harnesses.
 
 ## Highlights
 
@@ -9,8 +9,8 @@ Serves text, vision, video, audio, speech, context-pruning, and decision models 
 - **Fast native execution:** Ahead-of-time Wave32 `HIX2-KIR` kernels, persistent decode megakernels, zero-eager AQL graphs, P2P `TP=1, 2, 4, 8`, unified `PP=N` / `TP×PP` (`PpCoordinator`), and Metal 4 / NAX (`M4 Pro`, `M5 Ultra`).
 - **Quantization:** **`FITQ 2.0`** + **`HI2 v7`** (`HI2BLOB7`, preserving vision + MTP/speculator weights) as primary formats; `FITQ 1.x` compat folded into unified `fitq2` KIR, canonical **`HI4`**, `HI2 v4.1/v5/v6`, `TrellisMX`, `GGUF`, and `EXLR8 v5` (isolated kernels/loader/tests only).
 - **Speculation:** Unified `SpeculatorDriver` across `MTP`, `DFlash-2`, `DFly2.1`, `DSpark`, and `SoloSpec` + `LiteTree`.
-- **Caching, steering & hardware media:** RadixTree prefix caching, clean-room `O(1)` `KirKvO1` KV-cache, NVMe/RAM MoE offload, unified `GLP v1–v5` + native Activation-Space Programming (ASP), AMD VCN 3.0/4.0, and Apple Silicon `VideoToolbox` / `ImageIO` / `IOSurface` zero-copy vision.
-- **Tokenizer, CPU SIMD & tooling:** Native `tiktoken.model` BPE discovery (fail-closed `MissingTokenizer`), `--backend cpu` (`AVX-512` / `AVX2` / `NEON`), `hix2 init-config <omp|freehand>`, `hix2 quality`, opt-in `--profile` / `/debug/profile`, and zero-overhead eBPF KFD watchdog.
+- **Caching, steering & hardware media:** RadixTree prefix caching, rotated **`HI2-KV`** (`--kv-cache hi2-8b|hi2-6b|hi2-5b|hi2-4b|hi4-kv` across `DeepSeek-V4.1`, `Qwen4`, `Mistral-5`, `Inkling-2`, `Muse-Glimmer-1.5`, and `LFM3-Omni-2B`), clean-room `O(1)` `KirKvO1` KV-cache, NVMe/RAM MoE offload, unified `GLP v1–v5` + native Activation-Space Programming (ASP), AMD VCN 3.0/4.0, and Apple Silicon `VideoToolbox` / `ImageIO` / `IOSurface` zero-copy vision.
+- **Tokenizer, CPU SIMD & tooling:** Native `tiktoken.model` BPE discovery (fail-closed `MissingTokenizer`), `--backend cpu` (`AVX-512` / `AVX2` / `NEON`), `hix2 init-config <omp|freehand|pi|opencode>`, `hix2 tune-experts`, `hix2 quality`, opt-in `--profile` / `/debug/profile`, and zero-overhead eBPF KFD watchdog.
 - **v0.7.0 modules:** `ACE-Music-V1-Flash` runs through `hix2 music` and `/v1/audio/generations` as a CPU reference pipeline with placeholder embedding and PCM synthesis; `minimax_h3` video generation with `hw_encode` runs through `hix2 video` as a CPU reference path; `XGrammar-2` mask engine (`response_format` and constrained `tool_choice` return HTTP 501 until wired), `LeanAttention` Stream-K, `nvme_pager` direct storage, and `EXLR8 v5` remain test/library paths.
 
 ## Architecture
@@ -90,7 +90,7 @@ curl -s http://localhost:8000/v1/chat/completions -H "Content-Type: application/
   -d '{"model":"Qwen4-35B-A3B-hi2-v6-4bpw","max_tokens":64,"messages":[{"role":"user","content":"Hello hix2"}]}'
 ```
 
-Subcommands: `serve`, `pack`, `test`, `bench`, `quality`, `init-config`. See [docs/MANUAL.md](docs/MANUAL.md) and [docs/OMP_AND_FREEHAND.md](docs/OMP_AND_FREEHAND.md) for all flags, client setup, and endpoints.
+Subcommands: `serve`, `router` (see `hix2 router --help` for `--worker` flags), `pack`, `test`, `bench`, `quality`, `tune-experts`, `init-config`. See [docs/MANUAL.md](docs/MANUAL.md) and [docs/HARNESSES.md](docs/HARNESSES.md) for all flags, harness setup, and endpoints.
 
 ## Headline Performance
 
@@ -119,12 +119,12 @@ Decode pairs report `c=1` `math512 / code512` where measured (`#315`/`#316`/`#30
 Full directory map: [docs/README.md](docs/README.md)
 
 - [MANUAL.md](docs/MANUAL.md) · [ENV_VARS.md](docs/ENV_VARS.md) — CLI flags, `HIX2_*` env vars, API endpoints, and troubleshooting
-- [OMP_AND_FREEHAND.md](docs/OMP_AND_FREEHAND.md) — OMP (`19.8.12`), FreeHand (`freehand-ai`), and 6-family tool/reasoning setup
+- [HARNESSES.md](docs/HARNESSES.md) — Coding & agentic harnesses setup, `hix2 init-config`, and 6-family tool/reasoning syntax
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md) — `DeviceHAL` (`/dev/kfd` AQL, Metal 4/NAX, CPU SIMD), `hix2-kir`, `KirKvO1`, caches, and media
 - [BENCHMARKS.md](docs/BENCHMARKS.md) · [TESTED_MODELS.md](docs/TESTED_MODELS.md) · [BENCHMARKING.md](BENCHMARKING.md) — Full receipts, tested HF models & hardware matrix, and benchmark standard
 - [guides/spotlight-and-decisions.md](docs/guides/spotlight-and-decisions.md) · [architecture/spotlight.md](docs/architecture/spotlight.md) — `/v1/spotlight` and `/v1/decisions`
-- [specs/kir.md](docs/specs/kir.md) · [guides/kir-portability.md](docs/guides/kir-portability.md) · [KIR_GLP_V3_V4_SPEC.md](docs/KIR_GLP_V3_V4_SPEC.md) — HIX2-KIR IR, RDNA1/2/3 portability, and GLP v1–v5 / ASP
-- [specs/hi2-v6.md](docs/specs/hi2-v6.md) · [specs/lfm3-omni.md](docs/specs/lfm3-omni.md) — HI2 v6.x spec and LFM3-Omni multimodal pipeline
+- [specs/kir.md](docs/specs/kir.md) · [specs/hi2-kv-multimode.md](docs/specs/hi2-kv-multimode.md) · [guides/kir-portability.md](docs/guides/kir-portability.md) · [KIR_GLP_V3_V4_SPEC.md](docs/KIR_GLP_V3_V4_SPEC.md) — HIX2-KIR IR, `HI2-KV`, RDNA1/2/3 portability, and GLP v1–v5 / ASP
+- Quantization specs (`BlivionIaG/hi2`): [hi2-v7.md](https://github.com/BlivionIaG/hi2/blob/main/docs/specs/hi2-v7.md) · [hi4.md](https://github.com/BlivionIaG/hi2/blob/main/docs/specs/hi4.md)
 - [ISA Quick Refs](docs/isa/README.md): [RDNA1](docs/isa/rdna1.md) · [RDNA2](docs/isa/rdna2.md) · [RDNA3](docs/isa/rdna3.md) · [RDNA3.5 (future ref)](docs/isa/rdna35.md)
 - [CONTRIBUTING.md](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md)
 

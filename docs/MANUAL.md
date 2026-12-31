@@ -226,16 +226,28 @@ Commits to `main` auto-build and push `ghcr.io/blivioniag/hix2:latest` (`:main`,
 | `--spotlight-head <path\|dir>` | — | auto-detect sibling `spotlight_head.safetensors` | file or dir path | Load trained Spotlight sidecar head (`LFM3`, `Qwen4`, `DeepSeek-V4.1`; not loaded under `PP>1`) for calibrated `[0.0, 1.0]` `/v1/spotlight` scoring |
 | `-h`, `--help` | — | — | flag | Print command usage and exit |
 
-### `hix2 init-config <omp|freehand>`
+### `hix2 init-config <omp|freehand|pi|opencode>`
 
-Generates local client configs for **OMP (`19.8.12`)** (`~/.omp/agent/models.yml` and `config.yml`) or **Microsoft FreeHand (`freehand-ai`)** (`~/.freehand/config.json`). See [OMP_AND_FREEHAND.md](OMP_AND_FREEHAND.md) for the full integration walkthrough and 6-family tool/reasoning matrix.
+Generates local client configs for coding and agentic harnesses (`omp`, `freehand`, `pi`, `opencode`). See [HARNESSES.md](HARNESSES.md) for the full integration walkthrough, client examples, and 6-family tool/reasoning matrix.
 
 ```bash
 hix2 init-config omp --url http://127.0.0.1:8000 --model qwen4-35b-a3b --spotlight-url http://127.0.0.1:8001/v1/spotlight --write
+hix2 init-config pi --url http://127.0.0.1:8000 --model qwen4-35b-a3b --write
+hix2 init-config opencode --url http://127.0.0.1:8000 --model qwen4-35b-a3b --write
 hix2 init-config freehand --url http://127.0.0.1:8000 --model qwen4-35b-a3b --write
 ```
 
-Flags: `--url <url>` (default `http://127.0.0.1:8000`), `--model <id>` (default `qwen4-35b-a3b`), `--spotlight-url <url>` (OMP only), `--write` (atomic write under `$HOME`; refuses overwrite without `--force`), `--force`.
+Flags: `--url <url>` (default `http://127.0.0.1:8000`), `--model <id>` (default `qwen4-35b-a3b`), `--model-profile <qwen4|hy41>` (`omp`/`pi`/`opencode`; `hy41` forces `temperature: 0`), `--spotlight-url <url>` (`omp`/`pi`/`opencode`), `--write` (atomic write under `$HOME`; refuses overwrite without `--force`), `--force`.
+
+### `hix2 tune-experts`
+
+Runs a balanced built-in 5-domain prompt set (code, math/reasoning, structured JSON, chat, long-context prefill) or `--corpus <file.txt|file.jsonl>` directly through `DeepSeek41Engine` (no HTTP server) and atomically writes a checkpoint-fingerprinted `hix2-expert-profile/1` JSON profile for MoE offload placement.
+
+```bash
+hix2 tune-experts --model /path/to/DeepSeek-V4.1 --gpus 0,1,2,3 [--corpus prompts.jsonl] [--out profile.json] [--max-tokens 64]
+```
+
+Flags: `--model <dir>` (required), `--gpus <csv>`, `--corpus <txt|jsonl>`, `--out <path.json>`, `--max-tokens <N>` (default `64`), `--kv-cache <fp16|int8>`, `--host-embed` / `--no-host-embed`, `--host-vision` / `--no-host-vision`, `--ram-budget-mb <N>`, `--moe-offload-pct <0..100>`, `--gpu-memory-utilization <f>`, `--tokenizer <path>`.
 
 ### `hix2 quality`
 
@@ -264,7 +276,7 @@ This command supports the native DeepSeek-V4.1-Flash-1214 safetensors layout, wi
 - `POST /v1/spotlight`: Zero-decode Stencil line/item scorer (`LFM3` / `LFM3-Omni` on Linux RDNA & macOS Apple Silicon `hix2-kir-metal`, `Qwen4` on Linux RDNA, `darioooooo0o/ctxprune-small` ModernBERT on CPU SIMD; `application/json`, `Content-Encoding: zstd` / `gzip`, `32 MiB` limit).
 - `GET /v1/decisions` / `GET /decisions/v1/systemone` / `GET /v1/systemone` / `GET /alpha/decisions`: Capability probe (`204 No Content` when a `d1` model is loaded; `501 Not Implemented` otherwise).
 - `POST /v1/decisions` / `POST /decisions/v1/systemone` / `POST /v1/systemone` / `POST /alpha/decisions`: Single-forward-pass System One decision evaluation (`d1-Omni-2B`, `d1-2B`).
-- CORS preflight (`OPTIONS`) and response headers (`Access-Control-Allow-Origin`, `Access-Control-Allow-Headers`, `Access-Control-Expose-Headers: Stencil-Cost-Usd, X-Request-Id`) are enabled for OMP and browser clients; see [OMP_AND_FREEHAND.md](OMP_AND_FREEHAND.md).
+- CORS preflight (`OPTIONS`) and response headers (`Access-Control-Allow-Origin`, `Access-Control-Allow-Headers`, `Access-Control-Expose-Headers: Stencil-Cost-Usd, X-Request-Id`) are enabled for coding harnesses and browser clients; see [HARNESSES.md](HARNESSES.md).
 
 ### DeepSeek V4.1 no-thinking chat history
 
@@ -323,6 +335,12 @@ flowchart LR
 - **Audio (`POST /v1/chat/completions` on LFM3-Omni):**
   - **Input:** WAV (`input_audio`, `audio_url`), resampled to 16 kHz mono.
   - **Output:** 24 kHz mono speech via `modalities` (`["text", "audio"]` or `["audio"]`). Non-streaming (`stream: false`) returns `message.audio.data` (base64 WAV with `format`, `sample_rate`, `transcript`); SSE streaming (`stream: true`) returns `delta.audio.data` (base64 little-endian `pcm16` with `format`, `sample_rate`).
+
+#### LFM3-Omni Audio, Speech & HI4 Notes
+
+- **Precision & quantization:** `hix2 pack` converts stock BF16 checkpoints (`LiquidAI/LFM3-Omni-2B`) to FP16 for `gfx1030`. Canonical **`HI4`** checkpoints (`quant_method: "hi4"`, `version: "hi4"` or legacy alias `"hi4-v2"`; `midrise16`, `group_size ∈ {32, 128}`, `had_block ∈ {32, 64, 128}`, optional pre-FWHT `esc_cols ≤ 16`; `"hi4-v0"`/`"hi4-v1"` rejected fail-closed) dispatch to the fused 2-kernel W4A4 pipeline (`kernels/hip/quant/hi4_fused.hip`). **`HI2 v7.0`** (`HI2BLOB7`) is also supported alongside `SoloSpec`. Canonical quantization specs live in [`BlivionIaG/hi2` (`hi2-v7.md`)](https://github.com/BlivionIaG/hi2/blob/main/docs/specs/hi2-v7.md) and [`hi4.md`](https://github.com/BlivionIaG/hi2/blob/main/docs/specs/hi4.md).
+- **Audio input pipeline:** 16 kHz mono PCM → 128-bin Slaney log-mel (`n_fft=400` periodic Hann, `hop=160`, `0–8000 Hz`, `(clamp(log10(mel), min=-12.0) + 4) / 4`) → 3× stride-2 downsampler (`12.5 tok/s` `<|audio|>` tokens) → 17-layer encoder → projector.
+- **Speech output pipeline:** 3-layer bidirectional Depthformer running MaskGIT (`[4, 4, 4]` over 12 codebooks of size `2017`, EOS = all `2016`; recommended `audio_temperature=0.4`, `audio_repetition_penalty=1.2`, window `64`) → LiquidCodec vocoder (`24 kHz`, `12.5 frames/s`). Interleaved generation uses `6` text / `12` audio slots. Use `--spotlight` to skip vision/audio/speech towers for minimal VRAM, or `--no-vision` / `--lm-head-i8` as needed.
 
 ### HTTP Limits and Error Codes
 

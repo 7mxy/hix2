@@ -436,10 +436,11 @@ __device__ __forceinline__ uint32_t v7_decode_p3_f1_d12(
     const uint32_t a = hix2_v6_umul24(x_win, k);
     const uint32_t ia = (a >> 5) & 0x07070707u;
     const uint32_t ib = (a >> 1) & 0x07070707u;
-    const uint32_t va = hix2_v_perm_u32(kHix2V6P3Lut[1], kHix2V6P3Lut[0], ia);
+    // kHix2V6P3Lut[0..1] - 0x0C0C0C0Cu = {0x312A200Eu, 0x5A483E37u} (no underflow).
+    const uint32_t va = hix2_v_perm_u32(0x5A483E37u, 0x312A200Eu, ia);
     const uint32_t vb = hix2_v_perm_u32(kHix2V6P3Lut[3], kHix2V6P3Lut[2], ib);
-    // va+vb in [69..187], fw1*24 in {0,24} => (va+vb+fw1*24 - 12) in [57..199], exact [-71..+71]+128.
-    return ((va + vb + fw1 * 24u) - 0x0C0C0C0Cu) ^ 0x80808080u;
+    // (va-12)+vb+fw1*24 in [57..199], exact [-71..+71]+128.
+    return (va + vb + fw1 * 24u) ^ 0x80808080u;
 }
 
 __device__ __forceinline__ void v7_decode_cid38_pre(

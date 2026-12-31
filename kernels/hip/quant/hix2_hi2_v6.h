@@ -179,15 +179,15 @@ __device__ __forceinline__ uint32_t hix2_v6_decode_cid6_k_fw1(uint32_t x_win, ui
 }
 
 __device__ __forceinline__ uint32_t hix2_v6_decode_cid17_k_fw1(
-    uint32_t x_win, uint32_t fw1, uint32_t k, uint32_t p3_a1, uint32_t p3_b1, uint32_t vz) {
+    uint32_t x_win, uint32_t fw1, uint32_t k, uint32_t p3_a1_d16, uint32_t p3_b1, uint32_t vz) {
     const uint32_t a = hix2_v6_umul24(x_win, k);
     const uint32_t ia = (a >> 5) & 0x07070707u;
     const uint32_t ib = (a >> 1) & 0x07070707u;
-    const uint32_t va_pk = hix2_v_perm_u32(p3_a1, kHix2V6P3Lut[0] ^ vz, ia);
+    // kHix2V6P3Lut[0] - 0x10101010u = 0x2D261C0Au (bytes [10,28,38,45], no underflow).
+    const uint32_t va_pk = hix2_v_perm_u32(p3_a1_d16, 0x2D261C0Au ^ vz, ia);
     const uint32_t vb_pk = hix2_v_perm_u32(p3_b1, kHix2V6P3Lut[2] ^ vz, ib);
-    // DEFAULT_CB3_A+64 in [26..102], DEFAULT_CB3_B+64 in [43..85], fw1<<5 in {0,32}:
-    // (va_pk + vb_pk + (fw1<<5) - 16) stays in [53..203] (exact [-75..+75] + 128), zero clamp needed.
-    return ((va_pk + vb_pk + (fw1 << 5)) - 0x10101010u) ^ 0x80808080u;
+    // (va_pk - 16) in [10..86], vb_pk in [43..85], fw1<<5 in {0,32} => sum in [53..203] (exact [-75..+75] + 128).
+    return (va_pk + vb_pk + (fw1 << 5)) ^ 0x80808080u;
 }
 
 template <int PHASE>
@@ -1252,7 +1252,8 @@ __device__ __forceinline__ void hix2_v6_decode_cid17_pre(
     const uint32_t k0 = h ? kHix2V6U24K0[2] : kHix2V6U24K0[0];
     const uint32_t k1 = h ? kHix2V6U24K0[3] : kHix2V6U24K0[1];
     const uint32_t vz = hix2_v6_vz_from_v(w_lo);
-    const uint32_t a1 = kHix2V6P3Lut[1] ^ vz;
+    // kHix2V6P3Lut[1] - 0x10101010u = 0x56443A33u (bytes [51,58,68,86], no underflow).
+    const uint32_t a1 = 0x56443A33u ^ vz;
     const uint32_t b1 = kHix2V6P3Lut[3] ^ vz;
     q0_out = hix2_v6_decode_cid17_k_fw1(x0, f_sh & 0x01010101u, k0, a1, b1, vz);
     q1_out = hix2_v6_decode_cid17_k_fw1(x1, (f_sh >> 1) & 0x01010101u, k1, a1, b1, vz);

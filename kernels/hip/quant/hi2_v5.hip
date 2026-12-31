@@ -19,6 +19,16 @@ void hix2_v5_fwht_quant_i8_multirow(Hix2FwhtQuantI8Args args) {
     hix2_kir::kir_hi2_v5_fwht_quant_i8_multirow_run(args);
 }
 
+extern "C" __global__ __launch_bounds__(128)
+void hix2_v5_fwht_quant_i8_rot128_128(Hix2FwhtQuantI8Args args) {
+    hix2_kir::kir_hi2_v5_fwht_quant_i8_rot128_none_run<128u>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_v5_fwht_quant_i8_rot128_256(Hix2FwhtQuantI8Args args) {
+    hix2_kir::kir_hi2_v5_fwht_quant_i8_rot128_none_run<256u>(args);
+}
+
 extern "C" __global__ __launch_bounds__(64)
 void hix2_v5_unrot_out_128(Hix2UnrotOut128Args args) {
     hix2_kir::kir_hi2_v5_unrot_out_128_run(args);

@@ -122,6 +122,8 @@ pub const Hi2V7Kernels = struct {
     gemm_plain8_nax_64x64: ?hal.KernelDesc = null,
     apply_epilogue: hal.KernelDesc,
     fwht_quant_i8: hal.KernelDesc,
+    fwht_quant_i8_rot128_128: ?hal.KernelDesc = null,
+    fwht_quant_i8_rot128_256: ?hal.KernelDesc = null,
     unrot_out_128: ?hal.KernelDesc = null,
     f32_to_f16: ?hal.KernelDesc = null,
     decode_to_i4_g32: ?hal.KernelDesc = null,
@@ -192,17 +194,19 @@ pub const Hi2V7Kernels = struct {
         const is_metal = (gfx_target == hal.METAL_GFX_TARGET);
         const is_rdna3 = (!is_metal and hal.isRdna3PlusGfxTarget(gfx_target));
         const v7_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v7.hsaco");
-        const fwht_quant_i8, const unrot_out_128 = if (is_metal) blk: {
+        const fwht_quant_i8, const fwht_quant_i8_rot128_128, const fwht_quant_i8_rot128_256, const unrot_out_128 = if (is_metal) blk: {
             const v6_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v6.hsaco");
             const fq = try device.getKernel(v6_mod, "hix2_v5_fwht_quant_i8");
             const un = device.getKernel(v6_mod, "hix2_v6_unrot_out_128") catch null;
-            break :blk .{ fq, un };
+            break :blk .{ fq, null, null, un };
         } else blk: {
             const v5_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v5.hsaco");
             const fq = try device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8");
+            const fq128 = device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8_rot128_128") catch null;
+            const fq256 = device.getKernel(v5_mod, "hix2_v5_fwht_quant_i8_rot128_256") catch null;
             const v6_mod = device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v6.hsaco") catch null;
             const un = if (v6_mod) |m| device.getKernel(m, "hix2_v6_unrot_out_128") catch null else null;
-            break :blk .{ fq, un };
+            break :blk .{ fq, fq128, fq256, un };
         };
         const cvt_mod = device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_engram_mtp.hsaco") catch null;
         const f32_to_f16 = if (cvt_mod) |m| device.getKernel(m, "hix2_ds41_safe_scale_f32_to_f16") catch null else null;
@@ -290,6 +294,8 @@ pub const Hi2V7Kernels = struct {
             .gemm_plain8_nax_64x64 = gemm_plain8_nax_64x64,
             .apply_epilogue = try device.getKernel(v7_mod, "hix2_v7_apply_epilogue"),
             .fwht_quant_i8 = fwht_quant_i8,
+            .fwht_quant_i8_rot128_128 = fwht_quant_i8_rot128_128,
+            .fwht_quant_i8_rot128_256 = fwht_quant_i8_rot128_256,
             .unrot_out_128 = unrot_out_128,
             .f32_to_f16 = f32_to_f16,
             .decode_to_i4_g32 = decode_to_i4_g32,
@@ -912,6 +918,19 @@ pub fn launchFwhtQuantI8WithColOff(
         .col_off = col_off,
         .seed = col_seed,
     };
+    if (rot_in == 128 and (col_off & 7) == 0 and (x_va & 15) == 0 and (out_i8_va & 7) == 0 and (inv_col_scale_va & 15) == 0) {
+        if (k_cols == 1024 or k_cols == 2048) {
+            if (k.fwht_quant_i8_rot128_128) |kf| {
+                try device.submitKernelEx(q, kf, .{ m_tokens, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+                return;
+            }
+        } else if (k_cols == 4096 or k_cols == 5120 or k_cols == 6144) {
+            if (k.fwht_quant_i8_rot128_256) |kf| {
+                try device.submitKernelEx(q, kf, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+                return;
+            }
+        }
+    }
     try device.submitKernelEx(q, k.fwht_quant_i8, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
 }
 

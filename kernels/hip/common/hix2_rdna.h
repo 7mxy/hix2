@@ -23,9 +23,35 @@
 #if defined(HIX2_RDNA)
 #define G_PTR(T) T __attribute__((address_space(1))) *
 #define G_CPTR(T) const T __attribute__((address_space(1))) *
+static constexpr bool HIX2_IS_RDNA = true;
+__device__ __forceinline__ float hw_rcpf_f32(float x) {
+    return __builtin_amdgcn_rcpf(x);
+}
+__device__ __forceinline__ float hw_bfly_add_dpp_q1_f32(float a, float s) {
+    float r;
+    asm("v_add_f32_dpp %0, %1, %2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf"
+        : "=v"(r) : "v"(a), "v"(s));
+    return r;
+}
+__device__ __forceinline__ float hw_bfly_add_dpp_q2_f32(float a, float s) {
+    float r;
+    asm("v_add_f32_dpp %0, %1, %2 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf"
+        : "=v"(r) : "v"(a), "v"(s));
+    return r;
+}
 #else
 #define G_PTR(T) T*
 #define G_CPTR(T) const T*
+static constexpr bool HIX2_IS_RDNA = false;
+__device__ __forceinline__ float hw_rcpf_f32(float x) {
+    return 1.0f / x;
+}
+__device__ __forceinline__ float hw_bfly_add_dpp_q1_f32(float a, float s) {
+    return a + s;
+}
+__device__ __forceinline__ float hw_bfly_add_dpp_q2_f32(float a, float s) {
+    return a + s;
+}
 #endif
 
 __device__ __forceinline__ int sdot4_i8(int32_t a, int32_t b, int32_t c) {

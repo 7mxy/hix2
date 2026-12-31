@@ -268,10 +268,18 @@ __device__ __forceinline__ uint4 hi2_load_u4_slc(G_CPTR(uint4) __restrict__ p) {
 // 2. Shared Optional SwiGLU + INT8 Quantization (FWHT helpers in hix2_fwht.h)
 // ---------------------------------------------------------------------------
 
+__device__ __forceinline__ float kir_fwht_fast_sigmoid(float g) {
+    if constexpr (HIX2_IS_RDNA) {
+        const float e = hw_exp2_f32(-g * kLog2e);
+        return hw_rcpf_f32(1.0f + e);
+    }
+    return 1.0f / (1.0f + expf(-g));
+}
+
 template <uint32_t SwMode>
 __device__ __forceinline__ float kir_fwht_eval_swiglu(
     float g, float u, float gate_cap, float up_cap) {
-    const float sig = 1.0f / (1.0f + expf(-g));
+    const float sig = kir_fwht_fast_sigmoid(g);
     if constexpr (SwMode == HIX2_ACT_SWIGLU_SOFTCAPPED) {
         return hix2_round_f16_f((tanhf(g / gate_cap) * gate_cap) * sig *
                                 (tanhf(u / up_cap) * up_cap));
@@ -330,9 +338,20 @@ __device__ __forceinline__ void kir_fwht_decode_elems(
         #pragma unroll
         for (int i = 0; i < N; ++i) a[i] *= ic[i];
     }
-    #pragma unroll
-    for (int i = 0; i < N; ++i) {
-        a[i] *= hix2_rademacher_sign(seed, col_off + base_c + static_cast<uint32_t>(i));
+    if constexpr (N == 8) {
+        if (((col_off + base_c) & 7u) == 0u) {
+            hix2_apply_rademacher8_aligned(a, seed, col_off + base_c);
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                a[i] = hix2_xor_sign(a[i], hix2_pw_sbit(seed, col_off + base_c + static_cast<uint32_t>(i)));
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < N; ++i) {
+            a[i] = hix2_xor_sign(a[i], hix2_pw_sbit(seed, col_off + base_c + static_cast<uint32_t>(i)));
+        }
     }
 }
 
@@ -564,7 +583,7 @@ struct LegacyFwhtQuantSmem {
 template <uint32_t SwMode>
 __device__ __forceinline__ void kir_v5_fwht_quant_rot128_fast(
     uint64_t x_va,
-    G_CPTR(uint16_t) ics,
+    G_CPTR(uint16_t) __restrict__ ics,
     uint32_t xrow,
     uint32_t pid,
     uint32_t wave,
@@ -575,8 +594,8 @@ __device__ __forceinline__ void kir_v5_fwht_quant_rot128_fast(
     uint32_t seed,
     float gate_cap,
     float up_cap,
-    G_PTR(int8_t) row_out,
-    G_PTR(float) sc_out,
+    G_PTR(int8_t) __restrict__ row_out,
+    G_PTR(float) __restrict__ sc_out,
     LegacyFwhtQuantSmem& smem) {
     const bool has_ics = (ics != nullptr);
     const uint32_t half_w = lane >> 4;
@@ -587,19 +606,23 @@ __device__ __forceinline__ void kir_v5_fwht_quant_rot128_fast(
     float regs[4][4];
     float am = 0.0f;
 
-    auto run_pair = [&](uint32_t tile_base, uint32_t reg_base) {
-        const uint32_t bc = (tile_base + wave * 2u + half_w) * 128u + lane16 * 8u;
-        uint4 gv, uv = make_uint4(0u, 0u, 0u, 0u), iv = make_uint4(0u, 0u, 0u, 0u);
+    auto load_pair_raw = [&](uint32_t tile_base, uint4& gv, uint4& uv, uint4& iv, uint32_t& bc) {
+        bc = (tile_base + wave * 2u + half_w) * 128u + lane16 * 8u;
+        uv = make_uint4(0u, 0u, 0u, 0u);
+        iv = make_uint4(0u, 0u, 0u, 0u);
         if constexpr (SwMode == HIX2_ACT_SWIGLU_NONE) {
-            G_CPTR(uint16_t) xp = reinterpret_cast<G_CPTR(uint16_t)>(x_va) + static_cast<uint64_t>(xrow) * k_cols;
+            G_CPTR(uint16_t) __restrict__ xp = reinterpret_cast<G_CPTR(uint16_t)>(x_va) + static_cast<uint64_t>(xrow) * k_cols;
             gv = *reinterpret_cast<G_CPTR(uint4)>(xp + bc);
         } else {
-            G_CPTR(uint16_t) gp = reinterpret_cast<G_CPTR(uint16_t)>(x_va) + static_cast<uint64_t>(xrow) * (2u * k_cols);
-            G_CPTR(uint16_t) up = gp + k_cols;
+            G_CPTR(uint16_t) __restrict__ gp = reinterpret_cast<G_CPTR(uint16_t)>(x_va) + static_cast<uint64_t>(xrow) * (2u * k_cols);
+            G_CPTR(uint16_t) __restrict__ up = gp + k_cols;
             gv = *reinterpret_cast<G_CPTR(uint4)>(gp + bc);
             uv = *reinterpret_cast<G_CPTR(uint4)>(up + bc);
         }
         if (has_ics) iv = *reinterpret_cast<G_CPTR(uint4)>(ics + bc);
+    };
+
+    auto finish_pair = [&](uint32_t reg_base, uint4 gv, uint4 uv, uint4 iv, uint32_t bc) {
         float a[8];
         kir_fwht_decode_elems<8, SwMode>(gv, uv, has_ics, iv, bc, col_off, seed, gate_cap, up_cap, a);
         hix2_fwht128_dualtile_regs(a, lane);
@@ -611,8 +634,19 @@ __device__ __forceinline__ void kir_v5_fwht_quant_rot128_fast(
         }
     };
 
-    if (n_pairs >= 1u) run_pair(0u, 0u);
-    if (n_pairs == 2u) run_pair(16u, 2u);
+    if (n_pairs == 2u) {
+        uint4 gv0, uv0, iv0, gv1, uv1, iv1;
+        uint32_t bc0, bc1;
+        load_pair_raw(0u, gv0, uv0, iv0, bc0);
+        load_pair_raw(16u, gv1, uv1, iv1, bc1);
+        finish_pair(0u, gv0, uv0, iv0, bc0);
+        finish_pair(2u, gv1, uv1, iv1, bc1);
+    } else if (n_pairs == 1u) {
+        uint4 gv0, uv0, iv0;
+        uint32_t bc0;
+        load_pair_raw(0u, gv0, uv0, iv0, bc0);
+        finish_pair(0u, gv0, uv0, iv0, bc0);
+    }
 
     const uint32_t reg_rem_start = (n_pairs == 1u) ? 16u : 0u;
     const uint32_t reg_slot_off = (n_pairs == 1u) ? 2u : 0u;
@@ -812,6 +846,152 @@ __device__ __forceinline__ void kir_v5_fwht_quant_general(
             }
         }
         if ((wave == 0u) && (lane == 0u)) sc_out[pid] = tok_am * (1.0f / 127.0f);
+    }
+}
+
+template <uint32_t Block>
+__device__ __forceinline__ void kir_hi2_v5_fwht_quant_i8_rot128_none_run(const Hix2FwhtQuantI8Args& args) {
+    static_assert(Block == 128u || Block == 256u, "Block must be 128 or 256");
+    constexpr uint32_t NW = Block >> 5;
+    const uint32_t pid = static_cast<uint32_t>(blockIdx.x);
+    if (pid >= args.n_rows) return;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t hw = lane >> 4;
+    const uint32_t l16 = lane & 15u;
+    const uint32_t k_cols = args.k_cols;
+    const uint32_t tiles = k_cols >> 7;
+    const uint32_t col_off = args.col_off;
+    const uint32_t seed = args.seed;
+    const uint32_t xrow = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
+
+    G_CPTR(uint16_t) __restrict__ xp =
+        reinterpret_cast<G_CPTR(uint16_t)>(args.x_va) + static_cast<uint64_t>(xrow) * k_cols;
+    G_CPTR(uint16_t) __restrict__ ics = reinterpret_cast<G_CPTR(uint16_t)>(args.inv_col_scale_va);
+    G_PTR(int8_t) __restrict__ op =
+        reinterpret_cast<G_PTR(int8_t)>(args.out_i8_va) + static_cast<uint64_t>(pid) * k_cols;
+    G_PTR(float) __restrict__ sc = reinterpret_cast<G_PTR(float)>(args.out_sc_va);
+    const bool has_ics = (ics != nullptr);
+
+    __shared__ float s_am[NW];
+    float am = 0.0f;
+
+    auto load_pair = [&](uint32_t tb, uint4& gv, uint4& iv, uint32_t& bc) {
+        bc = (tb + wave * 2u + hw) * 128u + l16 * 8u;
+        gv = *reinterpret_cast<G_CPTR(uint4)>(xp + bc);
+        if (has_ics) {
+            iv = *reinterpret_cast<G_CPTR(uint4)>(ics + bc);
+        } else {
+            iv = make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+    auto finish_pair = [&](float (&r0)[4], float (&r1)[4], uint4 gv, uint4 iv, uint32_t bc) {
+        float a[8];
+        kir_unpack_h2x4(gv, a);
+        if (has_ics) {
+            float ic[8];
+            kir_unpack_h2x4(iv, ic);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) a[i] *= ic[i];
+        }
+        hix2_apply_rademacher8_aligned(a, seed, col_off + bc);
+        hix2_fwht128_dualtile_regs(a, lane);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            r0[i] = a[i];
+            r1[i] = a[i + 4];
+            am = fmaxf(am, fmaxf(fabsf(a[i]), fabsf(a[i + 4])));
+        }
+    };
+    auto store_pair = [&](uint32_t tb, const float (&r0)[4], const float (&r1)[4], float inv) {
+        const uint32_t bc = (tb + wave * 2u + hw) * 128u + l16 * 8u;
+        const uint32_t p0 = hix2_pack_i8x4_from_f(r0[0], r0[1], r0[2], r0[3], inv);
+        const uint32_t p1 = hix2_pack_i8x4_from_f(r1[0], r1[1], r1[2], r1[3], inv);
+        *reinterpret_cast<G_PTR(uint2)>(op + bc) = make_uint2(p0, p1);
+    };
+
+    if constexpr (Block == 128u) {
+        // Supports tiles == 8 (K=1024, 1 pair) and tiles == 16 (K=2048, 2 pairs).
+        float regs[4][4];
+        uint4 gv0, iv0; uint32_t bc0;
+        load_pair(0u, gv0, iv0, bc0);
+        if (tiles == 16u) {
+            uint4 gv1, iv1; uint32_t bc1;
+            load_pair(8u, gv1, iv1, bc1);
+            finish_pair(regs[0], regs[1], gv0, iv0, bc0);
+            finish_pair(regs[2], regs[3], gv1, iv1, bc1);
+        } else {
+            finish_pair(regs[0], regs[1], gv0, iv0, bc0);
+        }
+        am = hix2_wave_max_f32(am);
+        if (lane == 0u) s_am[wave] = am;
+        __syncthreads();
+        float tok_am = s_am[0];
+        #pragma unroll
+        for (uint32_t w = 1u; w < NW; ++w) tok_am = fmaxf(tok_am, s_am[w]);
+        const float inv = (tok_am > 0.0f) ? (127.0f * __builtin_amdgcn_rcpf(tok_am)) : 0.0f;
+        store_pair(0u, regs[0], regs[1], inv);
+        if (tiles == 16u) store_pair(8u, regs[2], regs[3], inv);
+        if (tid == 0u) sc[pid] = tok_am * (1.0f / 127.0f);
+    } else {
+        // Supports tiles == 16 (K=2048), 32 (K=4096), 40 (K=5120), 48 (K=6144).
+        float regs[6][4];
+        uint4 gv0, iv0; uint32_t bc0;
+        load_pair(0u, gv0, iv0, bc0);
+        if (tiles >= 32u) {
+            uint4 gv1, iv1; uint32_t bc1;
+            load_pair(16u, gv1, iv1, bc1);
+            finish_pair(regs[0], regs[1], gv0, iv0, bc0);
+            finish_pair(regs[2], regs[3], gv1, iv1, bc1);
+        } else {
+            finish_pair(regs[0], regs[1], gv0, iv0, bc0);
+        }
+        if (tiles == 48u) {
+            uint4 gv2, iv2; uint32_t bc2;
+            load_pair(32u, gv2, iv2, bc2);
+            finish_pair(regs[4], regs[5], gv2, iv2, bc2);
+        } else if (tiles == 40u) {
+            const uint32_t bc = (32u + wave) * 128u + lane * 4u;
+            const uint2 gv = *reinterpret_cast<G_CPTR(uint2)>(xp + bc);
+            float a[4];
+            kir_unpack_h2x2(gv, a);
+            if (has_ics) {
+                const uint2 iv = *reinterpret_cast<G_CPTR(uint2)>(ics + bc);
+                float ic[4];
+                kir_unpack_h2x2(iv, ic);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) a[i] *= ic[i];
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                a[i] = hix2_xor_sign(a[i], hix2_pw_sbit(seed, col_off + bc + static_cast<uint32_t>(i)));
+            }
+            hix2_fwht128_wave32_regs(a, lane);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                regs[4][i] = a[i];
+                am = fmaxf(am, fabsf(a[i]));
+            }
+        }
+        am = hix2_wave_max_f32(am);
+        if (lane == 0u) s_am[wave] = am;
+        __syncthreads();
+        float tok_am = s_am[0];
+        #pragma unroll
+        for (uint32_t w = 1u; w < NW; ++w) tok_am = fmaxf(tok_am, s_am[w]);
+        const float inv = (tok_am > 0.0f) ? (127.0f * __builtin_amdgcn_rcpf(tok_am)) : 0.0f;
+        store_pair(0u, regs[0], regs[1], inv);
+        if (tiles >= 32u) store_pair(16u, regs[2], regs[3], inv);
+        if (tiles == 48u) {
+            store_pair(32u, regs[4], regs[5], inv);
+        } else if (tiles == 40u) {
+            const uint32_t bc = (32u + wave) * 128u + lane * 4u;
+            *reinterpret_cast<G_PTR(uint32_t)>(op + bc) =
+                hix2_pack_i8x4_from_f(regs[4][0], regs[4][1], regs[4][2], regs[4][3], inv);
+        }
+        if (tid == 0u) sc[pid] = tok_am * (1.0f / 127.0f);
     }
 }
 

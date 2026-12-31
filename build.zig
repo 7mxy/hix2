@@ -1778,6 +1778,16 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_qwen4_qsa_attn_split_rkv_4b", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_attn_rkv_hi4", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{if (std.mem.startsWith(u8, gpu_arch, "gfx103")) DOT8_I4 else DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_attn_split_rkv_hi4", .max_vgprs = if (is_rdna3) "96" else "80", .require_insns = &.{if (std.mem.startsWith(u8, gpu_arch, "gfx103")) DOT8_I4 else DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_qsa_attn_prefill_rkv_8b", .max_vgprs = "152", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_qsa_attn_prefill_split_rkv_8b", .max_vgprs = "152", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_qsa_attn_prefill_rkv_6b", .max_vgprs = "152", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_qsa_attn_prefill_split_rkv_6b", .max_vgprs = "152", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_qsa_attn_prefill_rkv_5b", .max_vgprs = "152", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_qsa_attn_prefill_split_rkv_5b", .max_vgprs = "152", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_qsa_attn_prefill_rkv_4b", .max_vgprs = "152", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_qsa_attn_prefill_split_rkv_4b", .max_vgprs = "152", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_qsa_attn_prefill_rkv_hi4", .max_vgprs = "152", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_qsa_attn_prefill_split_rkv_hi4", .max_vgprs = "152", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/hy41/hy41_fp8_b128.hip", "hy41_fp8_b128", isa_audit_step, &.{

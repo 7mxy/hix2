@@ -5264,6 +5264,17 @@ pub fn submitQsaAttnExResPatched(
     );
 }
 
+pub fn qsaRkvPrefillKernelPair(k: *const types.Qwen4Kernels, mode: KvPagerMod.KvCacheMode) ?struct { attn: hal.KernelDesc, split: hal.KernelDesc } {
+    return switch (mode) {
+        .hi2_8b => .{ .attn = k.qsa_attn_prefill_rkv_8b orelse return null, .split = k.qsa_attn_prefill_split_rkv_8b orelse return null },
+        .hi2_6b => .{ .attn = k.qsa_attn_prefill_rkv_6b orelse return null, .split = k.qsa_attn_prefill_split_rkv_6b orelse return null },
+        .hi2_5b => .{ .attn = k.qsa_attn_prefill_rkv_5b orelse return null, .split = k.qsa_attn_prefill_split_rkv_5b orelse return null },
+        .hi2_4b => .{ .attn = k.qsa_attn_prefill_rkv_4b orelse return null, .split = k.qsa_attn_prefill_split_rkv_4b orelse return null },
+        .hi4_kv => .{ .attn = k.qsa_attn_prefill_rkv_hi4 orelse return null, .split = k.qsa_attn_prefill_split_rkv_hi4 orelse return null },
+        .fp16, .int8_per32 => null,
+    };
+}
+
 pub fn qsaRkvKernelPair(k: *const types.Qwen4Kernels, mode: KvPagerMod.KvCacheMode) !struct { attn: hal.KernelDesc, split: hal.KernelDesc } {
     return switch (mode) {
         .hi2_8b => .{ .attn = k.qsa_attn_rkv_8b orelse return error.MissingQsaRkvKernel, .split = k.qsa_attn_split_rkv_8b orelse return error.MissingQsaRkvKernel },
@@ -9530,6 +9541,126 @@ pub fn submitLayerQsa(
                 first_attn = false;
                 if (bi < split_cnts.len) split_cnts[bi] = 0;
                 continue;
+            }
+            if (!rk.k.is_metal and KvPagerMod.isHi2Kv(self.cfg.kv_mode) and attn_res_va == 0 and len_i > 8 and graph_cap == null and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
+                if (qsaRkvPrefillKernelPair(rk.k, self.cfg.kv_mode)) |rkv_pf_pair| {
+                    const gqa_i: u32 = h_q / h_kv;
+                    const tile_q_i: u32 = if (gqa_i <= 4) 8 else (32 / gqa_i);
+                    const gx_i: u32 = (len_i + tile_q_i - 1) / tile_q_i;
+                    const min_blks_per_split: u32 = if (use_sparse_i != 0) 8 else 4;
+                    const target_waves: u32 = if (span_i >= 512 and len_i <= self.max_split_toks) 2 else 1;
+                    const qsa_rec_bytes: u64 = @intCast(KvPagerMod.headRecordBytes(self.cfg.kv_mode, D));
+                    const kv_bytes_per_key: u64 = if (use_sparse_i == 0) 2 * @as(u64, h_kv) * qsa_rec_bytes else 0;
+                    const qsa_arch = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+                    const n_splits_pf = prefill_heuristics.computeAttnSplitsL3(
+                        cu_count,
+                        len_i,
+                        tile_q_i,
+                        h_kv,
+                        span_i,
+                        16,
+                        min_blks_per_split,
+                        @intCast(types.qsa_max_splits),
+                        target_waves,
+                        kv_bytes_per_key,
+                        if (use_sparse_i == 0) qsa_arch.l3StripeBytes() else 0,
+                    );
+                    const attn_scale_pf: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
+                    const use_split_pf = (n_splits_pf > 1 and len_i <= self.max_split_toks and bi < split_offs.len);
+                    if (use_split_pf) {
+                        if (any_split and split_tok_cursor + len_i > self.max_split_toks) {
+                            var first_red = true;
+                            for (items[0..bi], 0..) |it_r, bi_r| {
+                                if (bi_r >= split_cnts.len or split_cnts[bi_r] == 0) continue;
+                                try submitQsaAttnReduce(
+                                    self,
+                                    rk,
+                                    self.batch_tok_offs[bi_r],
+                                    @intCast(it_r.tokens.len),
+                                    split_offs[bi_r],
+                                    split_cnts[bi_r],
+                                    if (first_red) q_pipe else q_par,
+                                );
+                                split_cnts[bi_r] = 0;
+                                first_red = false;
+                            }
+                            split_tok_cursor = 0;
+                            any_split = false;
+                            first_attn = true;
+                        }
+                        const split_ml_tok_bytes: u64 = @as(u64, h_q) * types.qsa_max_splits * 2 * 4;
+                        const split_acc_tok_bytes: u64 = @as(u64, h_q) * types.qsa_max_splits * @as(u64, D) * 4;
+                        const qsa_split_rkv = abi.Hix2Qwen4QsaAttnSplitRkvArgs{
+                            .base = .{
+                                .q_va = rk.scratch.qsa_q.va + toff * @as(u64, h_q * D) * 2,
+                                .kv_pool_va = qsa_kv_va,
+                                .block_table_va = attn_bt_va,
+                                .sel_blocks_va = if (use_sparse_i != 0) rk.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4 else 0,
+                                .sel_counts_va = if (use_sparse_i != 0) rk.scratch.qsa_sel_counts.va + toff * 4 else 0,
+                                .partial_ml_va = rk.scratch.qsa_split_ml.va + @as(u64, split_tok_cursor) * split_ml_tok_bytes,
+                                .partial_acc_va = rk.scratch.qsa_split_acc.va + @as(u64, split_tok_cursor) * split_acc_tok_bytes,
+                                .m_tokens = len_i,
+                                .pos_start = it.pos_start,
+                                .seq_len_total = seq_len_total_i,
+                                .num_q_heads = h_q,
+                                .num_kv_heads = h_kv,
+                                .head_dim = D,
+                                .block_size = 16,
+                                .compress_ratio = i_comp,
+                                .max_sel_blocks = max_sel,
+                                .use_sparse = use_sparse_eff_pf,
+                                .num_splits = n_splits_pf,
+                                .attn_scale = attn_scale_pf,
+                                .kv_mode = @backingInt(self.cfg.kv_mode),
+                                .pad = 0,
+                                .kv_res_va = 0,
+                            },
+                            // Tiled prefill reads rotated quantized KV rows directly (S4+W32 FP16 side-slot is decode-only).
+                            .side_slot_va = 0,
+                            .side_sink_rows = 0,
+                            .side_win_cap = 0,
+                        };
+                        try self.device.submitKernelEx(rk.q, rkv_pf_pair.split, .{ gx_i, h_kv, n_splits_pf }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qsa_split_rkv), null, if (first_attn) q_pipe else q_par);
+                        first_attn = false;
+                        split_offs[bi] = split_tok_cursor;
+                        split_cnts[bi] = n_splits_pf;
+                        split_tok_cursor += len_i;
+                        any_split = true;
+                    } else {
+                        const qaa_rkv = abi.Hix2Qwen4QsaAttnRkvArgs{
+                            .base = .{
+                                .q_va = rk.scratch.qsa_q.va + toff * @as(u64, h_q * D) * 2,
+                                .gate_va = rk.scratch.qsa_gate.va + toff * @as(u64, h_q * D) * 2,
+                                .kv_pool_va = qsa_kv_va,
+                                .block_table_va = attn_bt_va,
+                                .sel_blocks_va = if (use_sparse_i != 0) rk.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4 else 0,
+                                .sel_counts_va = if (use_sparse_i != 0) rk.scratch.qsa_sel_counts.va + toff * 4 else 0,
+                                .out_va = rk.scratch.qsa_attn_out.va + toff * @as(u64, h_q * D) * 2,
+                                .m_tokens = len_i,
+                                .pos_start = it.pos_start,
+                                .seq_len_total = seq_len_total_i,
+                                .num_q_heads = h_q,
+                                .num_kv_heads = h_kv,
+                                .head_dim = D,
+                                .block_size = 16,
+                                .compress_ratio = i_comp,
+                                .max_sel_blocks = max_sel,
+                                .use_sparse = use_sparse_eff_pf,
+                                .attn_scale = attn_scale_pf,
+                                .kv_mode = @backingInt(self.cfg.kv_mode),
+                                .kv_res_va = 0,
+                            },
+                            // Tiled prefill reads rotated quantized KV rows directly (S4+W32 FP16 side-slot is decode-only).
+                            .side_slot_va = 0,
+                            .side_sink_rows = 0,
+                            .side_win_cap = 0,
+                        };
+                        try self.device.submitKernelEx(rk.q, rkv_pf_pair.attn, .{ gx_i, h_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qaa_rkv), null, if (first_attn) q_pipe else q_par);
+                        first_attn = false;
+                        if (bi < split_cnts.len) split_cnts[bi] = 0;
+                    }
+                    continue;
+                }
             }
             if (!rk.k.is_metal and !KvPagerMod.isHi2Kv(self.cfg.kv_mode) and len_i > 8 and graph_cap == null and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
                 const tile_q_i: u32 = if (len_i >= 12) (if (prefill_threads == 128) 16 else 8) else 4;

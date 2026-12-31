@@ -2136,3 +2136,101 @@ test "Wave K4a Qwen4 Tier 1 model blocks validate and lower deterministically to
     try std.testing.expect(spv_mod.len >= 20);
     try std.testing.expectEqual(@as(u32, 0x0723_0203), std.mem.readInt(u32, spv_mod[0..4], .little));
 }
+
+test "Wave K4b DeepSeek-V4.1 and Mistral-5 Tier 1 model blocks validate and lower deterministically" {
+    const allocator = std.testing.allocator;
+    var kernels = try model_blocks.buildAllDsv41Mistral5Tier1Blocks(allocator);
+    defer for (&kernels) |*k| k.deinit(allocator);
+
+    for (&kernels) |*k| {
+        try k.validate();
+        const spv_a = try emit_spirv.emitKernel(k, allocator);
+        defer allocator.free(spv_a);
+        const spv_b = try emit_spirv.emitKernel(k, allocator);
+        defer allocator.free(spv_b);
+        try std.testing.expectEqualSlices(u8, spv_a, spv_b);
+        try std.testing.expect(spv_a.len >= 20);
+        try std.testing.expectEqual(@as(u32, 0x0723_0203), std.mem.readInt(u32, spv_a[0..4], .little));
+    }
+
+    const hip = try emit_hip.emitModule(&kernels, allocator);
+    defer allocator.free(hip);
+    const hip_repeat = try emit_hip.emitModule(&kernels, allocator);
+    defer allocator.free(hip_repeat);
+    try std.testing.expectEqualStrings(hip, hip_repeat);
+
+    const hip_sa = try emit_hip.emitStandaloneModule(&kernels, allocator);
+    defer allocator.free(hip_sa);
+    const hip_sa_repeat = try emit_hip.emitStandaloneModule(&kernels, allocator);
+    defer allocator.free(hip_sa_repeat);
+    try std.testing.expectEqualStrings(hip_sa, hip_sa_repeat);
+
+    const msl = try emit_metal.emitModule(&kernels, allocator);
+    defer allocator.free(msl);
+    const msl_repeat = try emit_metal.emitModule(&kernels, allocator);
+    defer allocator.free(msl_repeat);
+    try std.testing.expectEqualStrings(msl, msl_repeat);
+
+    const forbidden = [_][]const u8{
+        "#ifdef",
+        "#ifndef",
+        "#if defined(",
+        "__gfx",
+        "HIX2_RDNA",
+        "flat_load_",
+        "flat_store_",
+        "v_movrel",
+    };
+    if (containsAny(hip, &forbidden)) |bad| {
+        std.debug.print("Forbidden token in emitted Wave K4b HIP: {s}\n", .{bad});
+        return error.TestUnexpectedResult;
+    }
+    if (containsAny(hip_sa, &forbidden)) |bad| {
+        std.debug.print("Forbidden token in emitted Wave K4b standalone HIP: {s}\n", .{bad});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(std.mem.indexOf(u8, hip_sa, "#include \"hix2_kir_") == null);
+
+    const expected_hip = [_][]const u8{
+        "void dsv41_mhc_pre_mix_f16(",
+        "void dsv41_mla_rope_absorb_f16(",
+        "void dsv41_engram_gate_add_f16(",
+        "void mistral5_dsa_index_score_f16(",
+        "void mistral5_gdp_rmsnorm_gated_f16(",
+        "void mistral5_clamped_relu2_f16(",
+        "hix2_kir::sigmoid_f32(",
+        "hix2_kir::silu_f32(",
+        "hix2_kir::wave_sum_f32(",
+        "tanhf(",
+    };
+    for (expected_hip) |tok| {
+        if (std.mem.indexOf(u8, hip, tok) == null) {
+            std.debug.print("Missing token in Wave K4b HIP: {s}\n", .{tok});
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    const expected_msl = [_][]const u8{
+        "kernel void dsv41_mhc_pre_mix_f16(",
+        "kernel void dsv41_mla_rope_absorb_f16(",
+        "kernel void dsv41_engram_gate_add_f16(",
+        "kernel void mistral5_dsa_index_score_f16(",
+        "kernel void mistral5_gdp_rmsnorm_gated_f16(",
+        "kernel void mistral5_clamped_relu2_f16(",
+        "kir_sigmoid_f32(",
+        "kir_silu_f32(",
+        "simd_sum(",
+        "tanh(",
+    };
+    for (expected_msl) |tok| {
+        if (std.mem.indexOf(u8, msl, tok) == null) {
+            std.debug.print("Missing token in Wave K4b Metal: {s}\n", .{tok});
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    const spv_mod = try emit_spirv.emitModule(&kernels, allocator);
+    defer allocator.free(spv_mod);
+    try std.testing.expect(spv_mod.len >= 20);
+    try std.testing.expectEqual(@as(u32, 0x0723_0203), std.mem.readInt(u32, spv_mod[0..4], .little));
+}

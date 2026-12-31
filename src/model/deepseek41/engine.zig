@@ -1349,7 +1349,9 @@ test "FITQ2 mixed prompt always leaves a full suffix and makes progress" {
     }
 }
 
+const d7mod = @import("d7.zig");
 pub const DeepSeek41Engine = struct {
+    d7: ?d7mod.Probe = null,
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
     cfg: EngineConfig,
@@ -1810,7 +1812,15 @@ pub const DeepSeek41Engine = struct {
             !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
         else
             false;
-        const draft_block = if (mtp_rt_opt) |*mr| mr.mw.block_size else 0;
+        const native_d7 = cfg.fitq2_request_depth and util.env.fitq2_preset.nativeD7();
+        if (native_d7) {
+            if (rcfg.kv_mode != .fp16 or rcfg.kv_resident_tokens != 0 or tp_world != 4 or mtp_rt_opt != null or cfg.mtp_model_path != null or
+                cfg.speculator_mode != .none or w_ranks[0].quant_mode != .fitq2) return error.InvalidD7;
+            for (w_ranks) |*wr| if (wr.mtp != null) return error.InvalidD7;
+            std.debug.print("[d7-only] dspark_weights=0 dspark_runtime=0 ranks=4\n", .{});
+        }
+        // Preserve the tuned 2688-row cone. Its rounding covers a seven-token draft too.
+        const draft_block: u32 = if (mtp_rt_opt) |*mr| mr.mw.block_size else if (native_d7) 5 else 0;
         const prompt_tail = if (cfg.approx_prefill or (cfg.fitq2_request_depth and backend_kind == .kfd_aql and w_ranks[0].quant_mode == .fitq2 and
             rcfg.kv_resident_tokens == 0 and
             util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_PROMPT_TAIL") orelse "0")))
@@ -1901,6 +1911,16 @@ pub const DeepSeek41Engine = struct {
             }
         }
         if (mc.eosTokenSlice().len > 0) eng.eos.set(mc.eosTokenSlice());
+        if (native_d7) {
+            if (backend_kind != .kfd_aql or !std.mem.eql(u32, dev_indices, &.{ 0, 1, 2, 3 }) or
+                mc.num_hidden_layers != 40 or mc.hidden_size != 5120 or mc.vocab_size != 129280 or
+                device.gfxTarget(0) != hal.parseGfxTarget("gfx1030")) return error.InvalidD7;
+            const root = util.env.getSlice("HIX2_DS41_FITQ2_D7_DIR") orelse return error.InvalidD7;
+            var qs: [4]hal.QueueHandle = undefined;
+            for (eng.rn.ranks, 0..) |*rk, i| qs[i] = rk.q;
+            eng.rn.d7_native = try @import("dspine_native.zig").Native.create(io, device, hsaco_dir, root, qs);
+            std.debug.print("[d7-native] KFD standalone ready\n", .{});
+        }
         return eng;
     }
 
@@ -1913,6 +1933,7 @@ pub const DeepSeek41Engine = struct {
     }
 
     pub fn deinit(self: *DeepSeek41Engine) void {
+        if (self.rn.d7_native) |native| native.destroy();
         if (self.spotlight_head) |*sh| sh.deinit();
         for (self.waiting.items) |wr| self.allocator.free(wr.prompt_tokens);
         self.waiting.deinit(self.allocator);
@@ -1962,6 +1983,10 @@ pub const DeepSeek41Engine = struct {
     ) !u64 {
         if (images.len > 0) return error.UnsupportedMultimodal;
         if (prompt_tokens.len == 0 or prompt_tokens.len >= self.cfg.max_seq_len) return error.PromptTooLong;
+        const native_d7 = self.cfg.fitq2_request_depth and util.env.fitq2_preset.nativeD7();
+        if (native_d7 and (self.d7 != null or self.hasActiveWork() or !util.sampling.isGreedy(sampling) or
+            sampling.hix2_fitq2_sixth or prompt_tokens.len != self.rn.d7_native.?.prompt or !d7mod.supported(prompt_tokens.len, sampling.max_tokens)))
+            return error.InvalidD7;
         const rid = self.next_req_id;
         self.next_req_id += 1;
         const copy = try self.allocator.dupe(u32, prompt_tokens);
@@ -1972,6 +1997,10 @@ pub const DeepSeek41Engine = struct {
             .sampling = sampling,
             .eos_token_id = eos_token_id,
         });
+        if (native_d7) {
+            self.d7 = .{ .prompt_len = prompt_tokens.len };
+            self.rn.d7_prompt = prompt_tokens.len;
+        }
         return rid;
     }
 
@@ -2320,6 +2349,7 @@ pub const DeepSeek41Engine = struct {
     }
 
     fn emitSlotToken(self: *DeepSeek41Engine, sl: *Slot, tok: u32, pos_after: usize) !bool {
+        if (self.d7) |*probe| try probe.check(sl.generated_count, tok);
         sl.generated_count += 1;
         const is_eos = self.eos.contains(sl.eos_token_id, tok);
         const max_hit = (sl.sampling.max_tokens > 0 and sl.generated_count >= sl.sampling.max_tokens) or
@@ -3249,19 +3279,21 @@ pub const DeepSeek41Engine = struct {
             const p_pos = sl.processed_pos;
             const anchor_tok = sl.history.items[p_pos];
 
-            if (self.mtp_rt) |*mr| {
-                if (sl.mtp_kv) |*mk| {
-                    if (mk.has_seeded) {
+            const standalone = self.d7 != null;
+            if (standalone or self.mtp_rt != null) {
+                if (standalone or sl.mtp_kv != null) {
+                    if (standalone or sl.mtp_kv.?.has_seeded) {
+                        const block: u32 = if (standalone) 7 else self.mtp_rt.?.mw.block_size;
                         const rem_gen: usize = if (sl.sampling.max_tokens > 0)
                             (sl.sampling.max_tokens -| sl.generated_count)
                         else
                             std.math.maxInt(usize);
                         const rem_ctx: usize = self.cfg.max_seq_len -| (p_pos + 1);
                         const max_k_avail: usize = @min(rem_gen -| 1, rem_ctx -| 1);
-                        const want_k: u32 = if (fixedDraftDepth(self.cfg, sl.sampling)) |depth|
-                            @min(mr.mw.block_size, depth)
+                        const want_k: u32 = if (standalone) 7 else if (fixedDraftDepth(self.cfg, sl.sampling)) |depth|
+                            @min(block, depth)
                         else
-                            @min(mr.mw.block_size, sl.spec_sched.stepSelectK(active_dec));
+                            @min(block, sl.spec_sched.stepSelectK(active_dec));
                         const cap_k: usize = @min(max_k_avail, want_k);
 
                         if (cap_k >= 1) {
@@ -3270,21 +3302,21 @@ pub const DeepSeek41Engine = struct {
                             var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
                             var peer_emb_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
                             var peer_head_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-                            const n_ep_peers = mr.peers.len;
+                            const n_ep_peers = if (standalone) self.rn.ranks.len - 1 else self.mtp_rt.?.peers.len;
                             for (0..n_ep_peers) |pi| {
                                 peer_kv_ptrs[pi] = if (sl.mtp_kv_peers[pi]) |*pk| pk else null;
                                 peer_emb_vas[pi] = self.w_ranks[pi + 1].embed_va;
                                 peer_head_vas[pi] = self.w_ranks[pi + 1].head_va;
                             }
-                            const trace = self.w.quant_mode == .fitq2 and greedy_req and n_ep_peers == 3 and
-                                self.rn.ranks.len == 4 and mr.mw.stages.len == 3 and p_pos >= sl.orig_prompt_len and p_pos - sl.orig_prompt_len < 96 and
+                            const trace = !standalone and self.w.quant_mode == .fitq2 and greedy_req and n_ep_peers == 3 and
+                                self.rn.ranks.len == 4 and self.mtp_rt.?.mw.stages.len == 3 and p_pos >= sl.orig_prompt_len and p_pos - sl.orig_prompt_len < 96 and
                                 sl.sampling.hix2_fitq2_draft_stats and sl.sampling.hix2_fitq2_narrow_index and util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_SEED_TRACE") orelse "0");
                             if (trace) {
-                                try self.traceDraftSeed(mk, 0, p_pos - sl.orig_prompt_len);
+                                try self.traceDraftSeed(&sl.mtp_kv.?, 0, p_pos - sl.orig_prompt_len);
                                 for (0..3) |pi| try self.traceDraftSeed(peer_kv_ptrs[pi] orelse return error.MissingDraftPeer, pi + 1, p_pos - sl.orig_prompt_len);
                             }
-                            var draft_out = try mr.draftBlockEx(
-                                mk,
+                            var draft_out: mtp_mod.MtpDraftOutput = if (standalone) .{ .tokens = @splat(0), .confidences = @splat(0), .len = 0 } else try self.mtp_rt.?.draftBlockEx(
+                                &sl.mtp_kv.?,
                                 peer_kv_ptrs[0..n_ep_peers],
                                 anchor_tok,
                                 self.w.embed_va,
@@ -3297,6 +3329,15 @@ pub const DeepSeek41Engine = struct {
                                 &sl.draft_prng_state,
                                 if (greedy_req) null else self.draft_logits_host,
                             );
+                            if (standalone) {
+                                if (!greedy_req or active_dec != 1 or n_ep_peers != 3 or sl.sampling.hix2_fitq2_sixth or p_pos < sl.orig_prompt_len or
+                                    self.rn.verify_logits_cap < 8 or sl.kv.max_verify_tokens < 8 or sl.kv.window_cap < 8 or self.cfg.max_chunk < 8) return error.InvalidD7;
+                                try self.d7.?.validateAnchor(p_pos - sl.orig_prompt_len, anchor_tok);
+                                const ids = try self.rn.d7Draft(&sl.kv, p_pos, anchor_tok);
+                                @memcpy(draft_out.tokens[0..7], &ids);
+                                draft_out.len = 7;
+                                draft_out.confidences = @splat(0);
+                            }
                             const t_mtp1 = std.Io.Timestamp.now(self.rn.io, .awake);
                             var eff_k: usize = @min(cap_k, draft_out.len);
                             // Confidence-gated cutoff (keep >= 1 token so the speculative step always advances).
@@ -3483,7 +3524,7 @@ pub const DeepSeek41Engine = struct {
                                 sl.ngram.truncate(p_pos + keep_acc + 1);
                             }
                             const t_mtp3 = std.Io.Timestamp.now(self.rn.io, .awake);
-                            try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..n_ep_peers], self.rn.rank_dspark_taps_va[0 .. n_ep_peers + 1], @intCast(keep_acc + 1), @intCast(p_pos));
+                            if (!standalone) try self.mtp_rt.?.seedFromTapsEx(&sl.mtp_kv.?, peer_kv_ptrs[0..n_ep_peers], self.rn.rank_dspark_taps_va[0 .. n_ep_peers + 1], @intCast(keep_acc + 1), @intCast(p_pos));
                             const t_mtp4 = std.Io.Timestamp.now(self.rn.io, .awake);
                             if (self.rn.prof_phases or self.mtp_prof or profile_verify) {
                                 const d_ms = @as(f64, @floatFromInt(t_mtp0.durationTo(t_mtp1).nanoseconds)) / 1.0e6;
@@ -4161,7 +4202,7 @@ pub const DeepSeek41Engine = struct {
                 tail != null and tail.?.full_tail_rows == 2688 and chunk >= 2688 and chunk <= 4096 and
                 chunk == rem and sl.cached_prompt_tokens == 0 and self.rn.ranks.len == 4 and
                 self.w.quant_mode == .fitq2 and self.w.mc.candidate_source_layer_id == 20 and
-                self.mtp_rt != null and sl.mtp_kv != null and sl.mtp_kv.?.window_cap == 128;
+                (self.rn.d7_native != null or (self.mtp_rt != null and sl.mtp_kv != null and sl.mtp_kv.?.window_cap == 128));
             const old_taper = self.rn.fitq2_taper;
             defer self.rn.fitq2_taper = old_taper;
             self.rn.fitq2_taper = taper;

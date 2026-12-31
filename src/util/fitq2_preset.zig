@@ -60,6 +60,10 @@ pub fn fallback(mode: Mode, key: [*:0]const u8) ?[]const u8 {
     return defaults.get(std.mem.span(key));
 }
 
+pub fn nativeD7() bool {
+    return @import("env.zig").getSlice("HIX2_DS41_FITQ2_D7_DIR") != null;
+}
+
 pub const Overrides = struct {
     sdma: bool = false,
     utilization: bool = false,
@@ -77,7 +81,12 @@ pub const Overrides = struct {
             try out.print("The V620 TP4 preset requires KFD, --tp 4 and --pp 1.\n", .{});
             return error.InvalidArgs;
         }
-        if ((c.speculator_mode != .auto and c.speculator_mode != .dspark) or c.mtp_model_spec == null) {
+        if (nativeD7()) {
+            if (c.fitq2_preset != .c1 or c.speculator_mode != .auto or c.mtp_model_spec != null or c.mtp_steps_explicit) {
+                try out.print("Native D7 requires the C1 preset. Omit --mtp-model and --mtp-steps.\n", .{});
+                return error.InvalidArgs;
+            }
+        } else if ((c.speculator_mode != .auto and c.speculator_mode != .dspark) or c.mtp_model_spec == null) {
             try out.print("The V620 TP4 preset requires --mtp-model with a DSpark companion.\n", .{});
             return error.InvalidArgs;
         }
@@ -90,7 +99,7 @@ pub const Overrides = struct {
         if (!self.sdma) c.sdma_enabled = true;
         if (!self.utilization) c.gpu_mem_util = 0.98;
         if (!self.slots) c.max_active_seqs = 4;
-        c.speculator_mode = .dspark;
+        c.speculator_mode = if (nativeD7()) .none else .dspark;
         if (!c.mtp_steps_explicit) c.mtp_steps = .k5;
     }
 };

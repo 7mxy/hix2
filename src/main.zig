@@ -767,7 +767,7 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(gpu_list);
     if (cli.fitq2_preset != .off) {
         try out.print("[hix2-serve] preset={s} mode={s} tp={d} mtp={s} slots={d} context={d} prefill={d} offload_pct={d} sdma={}\n", .{
-            util_mod.env.fitq2_preset.name, @tagName(cli.fitq2_preset), cli.tp_world,            @tagName(cli.mtp_steps),
+            util_mod.env.fitq2_preset.name, @tagName(cli.fitq2_preset), cli.tp_world,            if (util_mod.env.fitq2_preset.nativeD7()) "native-d7" else @tagName(cli.mtp_steps),
             cli.max_active_seqs,            cli.max_seq_len_opt.?,      cli.prefill_chunk_opt.?, cli.moe_offload_pct.?,
             cli.sdma_enabled,
         });

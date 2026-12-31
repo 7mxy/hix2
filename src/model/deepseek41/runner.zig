@@ -2287,6 +2287,9 @@ pub const PROF_BUCKET_COUNT: usize = 14;
 pub const StepPath = enum(u8) { eager = 0, graph = 1, mega = 2 };
 
 pub const Runner = struct {
+    d7_native: ?*@import("dspine_native.zig").Native = null,
+    d7_prompt: usize = 0,
+    d7_verify: bool = false,
     allocator: std.mem.Allocator,
     io: std.Io,
     device: hal.DeviceHAL,
@@ -4548,6 +4551,29 @@ pub const Runner = struct {
         try self.device.waitSignal(rk.q, rk.sig_ptr, 65_000_000_000);
     }
 
+    fn d7Rows(self: *Runner, name: []const u8, layer: usize, pos: usize, rows: usize, stride: usize, buf: hal.GpuBuf, va: u64) !void {
+        if (self.d7_prompt == 0 or pos + rows <= self.d7_prompt - 128) return;
+        const first = @max(pos, self.d7_prompt - 128);
+        const amount = (pos + rows - first) * stride;
+        const ptr = va + (first - pos) * stride;
+        if (pos + rows > self.d7_prompt + 520 or ptr < buf.va or ptr - buf.va + amount > buf.size or amount > 136 * 81920) return error.InvalidArgs;
+        if (self.d7_native) |native| return native.capture(self.ranks[0].q, name, layer, first, ptr, amount, stride);
+        return error.InvalidD7;
+    }
+    pub fn d7Draft(self: *Runner, kv: *KvState, pos: usize, anchor: u32) ![7]u32 {
+        if (kv.kv_mode != .fp16 or kv.kv_ring_active or self.ranks.len != 4) return error.InvalidD7;
+        var globals: [4]u64 = undefined;
+        for (self.ranks, 0..) |*rk, i| {
+            const lay = &rk.w.layers[20];
+            if (lay.compress_ratio != 1) return error.InvalidD7;
+            const buf = kv.ranks[i].arena.buf;
+            const ptr = kv.ranks[i].main_kv_vas[lay.kv_source_slot.?];
+            if (ptr < buf.va or ptr - buf.va + pos * 1024 > buf.size) return error.InvalidD7;
+            globals[i] = ptr;
+        }
+        try self.syncAll();
+        return self.d7_native.?.draft(pos, anchor, globals);
+    }
     pub fn syncAll(self: *Runner) !void {
         for (self.ranks) |*rk| {
             try self.device.submitBarrier(rk.q, &.{}, rk.sig_ptr);
@@ -8075,7 +8101,10 @@ pub const Runner = struct {
             } else {
                 if (li == 0) rk.mat_kv_valid = false;
                 const split_k: u32 = selectMlaSplitK(rk.live_cus, n_heads_loc, slot_m, idx_topk, rk.mla_max_split_k);
-                const eff_split_k: u32 = if (slot_m <= 8) split_k else 1;
+                // Keep the six-row verifier's sparse MLA reduction order.
+                const eff_split_k: u32 = if (self.d7_verify and slot_m >= 7 and slot_m <= 8 and n_heads_loc == 16 and idx_topk == 512 and !rkv.main_kv_is_i8)
+                    selectMlaSplitK(rk.live_cus, n_heads_loc, 6, idx_topk, rk.mla_max_split_k)
+                else if (slot_m <= 8) split_k else 1;
                 const use_i8_mla = rkv.main_kv_is_i8 and rk.k.sparse_mla_mqa8_splitk_i8 != null;
                 var mat_consumers: usize = 0;
                 if (kv_owner_opt) |ko| {
@@ -9071,7 +9100,7 @@ pub const Runner = struct {
         var start_pos = initial_pos;
         var dropped: u32 = 0;
         const taper = span_mode == .full and self.fitq2_taper and parity_graph == null and prefix_layers == null and batch_slots_opt == null and
-            !want_all_logits and !save_verify_comp and capture_dspark_taps and self.ranks.len == 4 and !self.is_metal and
+            !want_all_logits and !save_verify_comp and (capture_dspark_taps or self.d7_prompt != 0) and self.ranks.len == 4 and !self.is_metal and
             total_rows >= 2688 and total_rows <= 4096 and mc.num_hidden_layers == 40 and mc.sliding_window_size == 128;
 
         const h = mc.hidden_size;
@@ -9399,6 +9428,8 @@ pub const Runner = struct {
                     const n_heads_loc = plan.n_heads_local;
                     const cur_gates_va = cur_gates_vas[ri];
                     const cur_prev_gates_va = cur_prev_gates_vas[ri];
+                    if (ri == 0 and self.d7_prompt != 0 and (li == 21 or li >= 37))
+                        try self.d7Rows("pre", li, start_pos, m_tokens, 81920, rk.scratch_arena.buf, rk.res_va);
                     if (capture_dspark_taps and self.rank_dspark_taps_va[ri] != 0) {
                         if (ds41_cfg.dsparkTargetSlotForLayer(mc, l_u32)) |tap_idx| {
                             const tap_rows: u32 = if (tail_step == null) m_tokens else 256;
@@ -10097,7 +10128,7 @@ pub const Runner = struct {
                             self.ranks[0].idx_sel_shard_va != 0;
                         const narrow = self.fitq2_narrow_index and !solo and !prefill_shard and !use_cand0 and
                             !self.is_metal and parity_graph == null and !self.fitq2_group_index and
-                            dropped == 0 and total_rows == m_tokens and m_tokens >= 2 and m_tokens <= 7 and
+                            dropped == 0 and total_rows == m_tokens and m_tokens >= 2 and (m_tokens <= 7 or (self.d7_verify and m_tokens == 8)) and
                             idx_heads == 32 and idx_dim == 128 and idx_topk == 512 and
                             self.ranks[0].k.indexer_score_i8_narrow != null and self.ranks[0].use_i8_idx and
                             self.ranks[0].scores_cap_floats >= @as(usize, m_tokens) * max_c_rows0;
@@ -10251,6 +10282,10 @@ pub const Runner = struct {
                     const o_groups_loc = plan.o_groups_local;
                     const mtl = rk.k.metal;
 
+                    if (ri == 0 and self.d7_prompt != 0) {
+                        if (li >= 37) try self.d7Rows("kv", li, start_pos, m_tokens, head_dim * 2, rk.scratch_arena.buf, rk.kv_va);
+                        if (li == 32 or li == 36) try self.d7Rows("picks", li, start_pos, m_tokens, idx_topk * 4, rk.scratch_arena.buf, rk.selected_slots[lay.index_source_slot.?]);
+                    }
                     // 5. Sparse MLA + SWA window store + inverse RoPE + grouped wo_a -> wo_b
                     if (batch_slots_opt) |bs| {
                         if (parity_graph != null or !try self.tryJointMla(rk, ri, li, bs)) {
@@ -12145,6 +12180,11 @@ pub const Runner = struct {
             if (steer_post_active) {
                 try self.submitSteerSite(parity_graph, cur_seg, steer_ctx, .post_layer, li, m_tokens);
             }
+            if (self.d7_prompt != 0 and li == 39) {
+                const src = &self.ranks[0];
+                try self.d7Rows("post", li, start_pos, m_tokens, 81920, src.scratch_arena.buf, src.res_va);
+                try self.d7Rows("gates", li, start_pos, m_tokens, 96, src.scratch_arena.buf, cur_prev_gates_vas[0]);
+            }
             if (capture_resid) {
                 if (self.resid_capture) |*rc| {
                     const rk0_c = &self.ranks[0];
@@ -13906,6 +13946,9 @@ pub const Runner = struct {
         if (out_logits_rows) |lr| {
             if (lr.len != tokens.len * rk0.w.mc.vocab_size) return error.LengthMismatch;
         }
+        const previous = self.d7_verify;
+        defer self.d7_verify = previous;
+        self.d7_verify = self.d7_prompt != 0 and tokens.len >= 7 and tokens.len <= 8;
         self.cancelPrefetchEngram();
         const use_graph = (!self.prof_phases and self.expert_profile_sampler == null and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and rk0.dense_fitq2 == null and rk0.fitq2_decode_stage == null and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap);
         const can_async_engram_v = (use_graph and self.ranks.len == 1 and !self.rcfg.allow_no_engram and rk0.w.engram != null);

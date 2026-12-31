@@ -1756,8 +1756,11 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_qwen4_gdn_chunk_prep_32_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_gdn_chunk_scan_16_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_gdn_chunk_scan_16_nt_f32", .max_vgprs = "64", .require_insns = &.{"global_store_.*slc"}, .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_qwen4_gdn_chunk_scan_32_f32", .max_vgprs = "80", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_qwen4_gdn_chunk_scan_32_nt_f32", .max_vgprs = "80", .require_insns = &.{"global_store_.*slc"}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        // lds=29088B hard-caps chunk_scan_32 to 2 CTAs/CU (4w/simd) on RDNA1/2/3;
+        // 128 VGPRs keeps full occupancy with 0 spills while unlocking single-pass
+        // WQ@S^T + unrolled dot2 outer product (322.9 us vs 359.7 us clamped at 80).
+        .{ .name = "hix2_qwen4_gdn_chunk_scan_32_f32", .max_vgprs = "128", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_qwen4_gdn_chunk_scan_32_nt_f32", .max_vgprs = "128", .require_insns = &.{"global_store_.*slc"}, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/qwen4/qwen4_qsa.hip", "qwen4_qsa", isa_audit_step, &.{

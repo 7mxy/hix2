@@ -63,36 +63,6 @@ static inline float d7_dot_h(device const half* w, device const float* x, uint32
     return hix2_metal::kir_metal_wave_sum_f32(sum);
 }
 
-template <int BlockThreads>
-static inline void d7_tail_block_argmax(
-    thread float& best_val,
-    thread uint32_t& best_idx,
-    uint32_t tid,
-    threadgroup float* s_val,
-    threadgroup uint32_t* s_idx) {
-    constexpr int kNumWaves = BlockThreads / 32;
-    hix2_metal::kir_metal_wave_argmax_32(best_val, best_idx);
-    const uint32_t wave = tid >> 5;
-    const uint32_t lane = tid & 31u;
-    if (lane == 0u) {
-        s_val[wave] = best_val;
-        s_idx[wave] = best_idx;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float bv = s_val[0];
-    uint32_t bi = s_idx[0];
-    for (int w = 1; w < kNumWaves; ++w) {
-        const float ov = s_val[w];
-        const uint32_t oi = s_idx[w];
-        if (ov > bv || (ov == bv && oi < bi)) {
-            bv = ov;
-            bi = oi;
-        }
-    }
-    best_val = bv;
-    best_idx = bi;
-}
-
 } // namespace
 
 kernel void d7_hnorm(
@@ -258,6 +228,6 @@ kernel void d7_pick(
             val = scores[i];
         }
     }
-    d7_tail_block_argmax<kD7T>(val, best, t, vals, indices);
+    hix2_metal::kir_metal_block_argmax<kD7T>(val, best, t, vals, indices);
     if (t == 0u) ids[a.step] = shortlist[uint64_t(a.step) * kD7K + best];
 }

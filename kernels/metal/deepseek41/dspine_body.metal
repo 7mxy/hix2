@@ -76,36 +76,6 @@ static inline float d7_dot_f32(device const float* x, device const float* w, uin
     return hix2_metal::kir_metal_wave_sum_f32(s);
 }
 
-template <int BlockThreads>
-static inline void d7_body_block_argmax(
-    thread float& best_val,
-    thread uint32_t& best_idx,
-    uint32_t tid,
-    threadgroup float* s_val,
-    threadgroup uint32_t* s_idx) {
-    constexpr int kNumWaves = BlockThreads / 32;
-    hix2_metal::kir_metal_wave_argmax_32(best_val, best_idx);
-    const uint32_t wave = tid >> 5;
-    const uint32_t lane = tid & 31u;
-    if (lane == 0u) {
-        s_val[wave] = best_val;
-        s_idx[wave] = best_idx;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float bv = s_val[0];
-    uint32_t bi = s_idx[0];
-    for (int w = 1; w < kNumWaves; ++w) {
-        const float ov = s_val[w];
-        const uint32_t oi = s_idx[w];
-        if (ov > bv || (ov == bv && oi < bi)) {
-            bv = ov;
-            bi = oi;
-        }
-    }
-    best_val = bv;
-    best_idx = bi;
-}
-
 template <uint32_t M>
 static inline void d7_project(constant D7Op& a, uint32_t r, uint32_t lane) {
     const uint32_t start = (a.flag != 0u) ? (r / a.flag) * a.k : 0u;
@@ -339,7 +309,7 @@ D7_OP(route) {
     for (int j = 0; j < 3; ++j) {
         uint32_t r = i;
         float best = (i < 128u) ? v[i] : -INFINITY;
-        d7_body_block_argmax<kD7T>(best, r, i, val, id);
+        hix2_metal::kir_metal_block_argmax<kD7T>(best, r, i, val, id);
         if (i == 0u) {
             pick[j] = r;
             v[r] = -INFINITY;
@@ -570,7 +540,7 @@ D7_OP(soft_tokens) {
                 index = tid + k * kD7T;
             }
         }
-        d7_body_block_argmax<kD7T>(best, index, tid, tmp, inds);
+        hix2_metal::kir_metal_block_argmax<kD7T>(best, index, tid, tmp, inds);
         #pragma unroll
         for (int k = 0; k < 32; ++k) {
             if (index == tid + k * kD7T) scores[k] = -INFINITY;

@@ -801,6 +801,7 @@ fn loadQwen4KernelsMetal(
     hsaco_dir: []const u8,
     dev_idx: u32,
     load_steer: bool,
+    load_solospec: bool,
 ) !Qwen4Kernels {
     const q4m_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_ops.hsaco");
     const common_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "common_ops.hsaco");
@@ -933,6 +934,34 @@ fn loadQwen4KernelsMetal(
     k.v6_unrot_out_128 = try device.getKernel(v6_mod, "hix2_v6_unrot_out_128");
     k.fitq2 = Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) catch .{};
     k.hi2_v7 = hi2_v7_loader.loadOptionalKernelsOnDevice(allocator, io, device, dev_idx, hsaco_dir);
+    if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dflash2.hsaco")) |df2_mod| {
+        k.dflash2.hc_mean = device.getKernel(df2_mod, "hix2_dflash2_hc_mean_f16") catch std.mem.zeroes(hal.KernelDesc);
+        k.dflash2.embed_rmsnorm = device.getKernel(df2_mod, "hix2_dflash2_embed_rmsnorm_f16") catch std.mem.zeroes(hal.KernelDesc);
+        k.dflash2.rmsnorm = device.getKernel(df2_mod, "hix2_dflash2_rmsnorm_f16") catch std.mem.zeroes(hal.KernelDesc);
+        k.dflash2.add_rmsnorm = device.getKernel(df2_mod, "hix2_dflash2_add_rmsnorm_f32_to_f16") catch std.mem.zeroes(hal.KernelDesc);
+        k.dflash2.w8_gemm = device.getKernel(df2_mod, "hix2_dflash2_w8_gemm") catch std.mem.zeroes(hal.KernelDesc);
+        k.dflash2.f16_gemm = device.getKernel(df2_mod, "hix2_dflash2_f16_gemm") catch std.mem.zeroes(hal.KernelDesc);
+        k.dflash2.grouped_conv = device.getKernel(df2_mod, "hix2_dflash2_grouped_conv_f16") catch std.mem.zeroes(hal.KernelDesc);
+        k.dflash2.conv_add_rmsnorm = device.getKernel(df2_mod, "hix2_dflash2_conv_add_rmsnorm_f32_to_f16") catch std.mem.zeroes(hal.KernelDesc);
+        k.dflash2.conv_w8_gemm = device.getKernel(df2_mod, "hix2_dflash2_conv_w8_gemm") catch std.mem.zeroes(hal.KernelDesc);
+        k.dflash2.conv_f16_gemm = device.getKernel(df2_mod, "hix2_dflash2_conv_f16_gemm") catch std.mem.zeroes(hal.KernelDesc);
+        k.dflash2.ctx_kv_prep = device.getKernel(df2_mod, "hix2_dflash2_ctx_kv_prep_f16") catch std.mem.zeroes(hal.KernelDesc);
+        k.dflash2.qk_prep = device.getKernel(df2_mod, "hix2_dflash2_qk_prep_f16") catch std.mem.zeroes(hal.KernelDesc);
+        k.dflash2.attn = device.getKernel(df2_mod, "hix2_dflash2_attn_f16") catch std.mem.zeroes(hal.KernelDesc);
+        k.dflash2.swiglu = device.getKernel(df2_mod, "hix2_dflash2_swiglu_f16") catch std.mem.zeroes(hal.KernelDesc);
+        k.dflash2.topk16_part = device.getKernel(df2_mod, "hix2_dflash2_topk16_part_f32") catch std.mem.zeroes(hal.KernelDesc);
+        k.dflash2.topk16_final = device.getKernel(df2_mod, "hix2_dflash2_topk16_final_f32") catch std.mem.zeroes(hal.KernelDesc);
+        k.dflash2.score_edges = device.getKernel(df2_mod, "hix2_dflash2_score_edges_f32") catch std.mem.zeroes(hal.KernelDesc);
+        k.dflash2.selector_walk = device.getKernel(df2_mod, "hix2_dflash2_selector_walk") catch std.mem.zeroes(hal.KernelDesc);
+    } else |_| {}
+    if (load_solospec) {
+        const sm = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "solospec_ops.hsaco");
+        k.solospec.soft_embed = try device.getKernel(sm, "hix2_solospec_soft_embed_f16");
+        k.solospec.lora_down = try device.getKernel(sm, "hix2_solospec_lora_down_f16");
+        k.solospec.lora_up_add = try device.getKernel(sm, "hix2_solospec_lora_up_add_f16");
+        k.solospec.carry_part = try device.getKernel(sm, "hix2_solospec_carry_part_f32");
+        k.solospec.carry_final = try device.getKernel(sm, "hix2_solospec_carry_final_f32");
+    }
     k.glp = if (load_steer)
         try glp_runtime.GlpKernels.load(device, allocator, io, dev_idx, hsaco_dir)
     else
@@ -952,7 +981,7 @@ pub fn loadQwen4KernelsForDevEx(
 ) !Qwen4Kernels {
     // Keep Metal's compact loader out of the large ROCm Debug stack frame (macOS 8 MiB stack).
     if (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET) {
-        return loadQwen4KernelsMetal(allocator, io, device, hsaco_dir, dev_idx, load_steer);
+        return loadQwen4KernelsMetal(allocator, io, device, hsaco_dir, dev_idx, load_steer, load_solospec);
     }
     return loadQwen4KernelsRocm(allocator, io, device, hsaco_dir, dev_idx, load_steer, load_solospec);
 }

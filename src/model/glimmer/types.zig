@@ -302,7 +302,8 @@ pub const SoloSpecKernels = struct {
         dev_idx: u32,
         hsaco_dir: []const u8,
     ) !SoloSpecKernels {
-        const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "solospec_kir.hsaco");
+        const mod_name = if (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET) "solospec_ops.hsaco" else "solospec_kir.hsaco";
+        const mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, mod_name);
         var out: SoloSpecKernels = .{ .loaded = true };
         try kernel_bundle.loadRequiredInto(&out, device, mod, .{
             .soft_embed = "hix2_solospec_soft_embed_f16",
@@ -461,7 +462,6 @@ pub fn loadKernelsFull(
 ) !Kernels {
     const is_metal = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET);
     if (is_metal and (load_fitq or load_ggml)) return error.UnsupportedFormatOnMetal;
-    if (is_metal and load_solospec) return error.UnsupportedSpeculatorOnMetal;
 
     const gl_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "glimmer_ops.hsaco");
     const fq4_mod: ?hal.ModuleHandle = if (is_metal) null else try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "fq4_quant.hsaco");

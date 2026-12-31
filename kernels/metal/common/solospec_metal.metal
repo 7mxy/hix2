@@ -54,16 +54,16 @@ static inline float solospec_metal_dot_f16_simd(
 // ---------------------------------------------------------------------------
 kernel void hix2_solospec_soft_embed_f16(
     constant Hix2SoloSpecSoftEmbedArgs& args [[buffer(0)]],
-    device const uint32_t* ids_buf [[buffer(1)]],
-    device const float* wts_buf [[buffer(2)]],
-    device const uint8_t* row_data_buf [[buffer(3)]],
-    device const uint16_t* row_scale_buf [[buffer(4)]],
-    device uint16_t* out_buf [[buffer(5)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint3 t_pos [[thread_position_in_threadgroup]]) {
     const uint32_t t = tg_pos.x;
     const uint32_t d = tg_pos.y * 256u + t_pos.x;
     if (t >= args.m_tokens || d >= args.hidden_size || args.topk == 0u || args.topk > HIX2_SOLOSPEC_CARRY_TOPK) return;
+    device const uint32_t* ids_buf = reinterpret_cast<device const uint32_t*>(args.ids_va);
+    device const float* wts_buf = reinterpret_cast<device const float*>(args.wts_va);
+    device const uint8_t* row_data_buf = reinterpret_cast<device const uint8_t*>(args.row_data_va);
+    device const uint16_t* row_scale_buf = reinterpret_cast<device const uint16_t*>(args.row_scale_va);
+    device uint16_t* out_buf = reinterpret_cast<device uint16_t*>(args.out_f16_va);
 
     const uint64_t row_off = static_cast<uint64_t>(t) * HIX2_SOLOSPEC_CARRY_TOPK;
     const uint64_t h_u64 = static_cast<uint64_t>(args.hidden_size);
@@ -99,11 +99,11 @@ kernel void hix2_solospec_soft_embed_f16(
 // ---------------------------------------------------------------------------
 kernel void hix2_solospec_lora_down_f16(
     constant Hix2SoloSpecLoraDownArgs& args [[buffer(0)]],
-    device const uint16_t* x_buf [[buffer(1)]],
-    device const uint16_t* lora_a_buf [[buffer(2)]],
-    device uint16_t* out_mid_buf [[buffer(3)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint3 t_pos [[thread_position_in_threadgroup]]) {
+    device const uint16_t* x_buf = reinterpret_cast<device const uint16_t*>(args.x_va);
+    device const uint16_t* lora_a_buf = reinterpret_cast<device const uint16_t*>(args.lora_a_va);
+    device uint16_t* out_mid_buf = reinterpret_cast<device uint16_t*>(args.out_mid_va);
     const uint32_t tid = t_pos.x;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -192,11 +192,11 @@ kernel void hix2_solospec_lora_down_f16(
 // ---------------------------------------------------------------------------
 kernel void hix2_solospec_lora_up_add_f16(
     constant Hix2SoloSpecLoraUpAddArgs& args [[buffer(0)]],
-    device const uint16_t* mid_buf [[buffer(1)]],
-    device const uint16_t* lora_b_buf [[buffer(2)]],
-    device uint16_t* y_buf [[buffer(3)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint3 t_pos [[thread_position_in_threadgroup]]) {
+    device const uint16_t* mid_buf = reinterpret_cast<device const uint16_t*>(args.mid_va);
+    device const uint16_t* lora_b_buf = reinterpret_cast<device const uint16_t*>(args.lora_b_va);
+    device uint16_t* y_buf = reinterpret_cast<device uint16_t*>(args.y_va);
     const uint32_t tid = t_pos.x;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -231,11 +231,11 @@ kernel void hix2_solospec_lora_up_add_f16(
 // ---------------------------------------------------------------------------
 kernel void hix2_solospec_carry_part_f32(
     constant Hix2SoloSpecCarryPartArgs& args [[buffer(0)]],
-    device const float* logits_buf [[buffer(1)]],
-    device float* part_vals_buf [[buffer(2)]],
-    device uint32_t* part_ids_buf [[buffer(3)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint3 t_pos [[thread_position_in_threadgroup]]) {
+    device const float* logits_buf = reinterpret_cast<device const float*>(args.logits_va);
+    device float* part_vals_buf = reinterpret_cast<device float*>(args.part_vals_va);
+    device uint32_t* part_ids_buf = reinterpret_cast<device uint32_t*>(args.part_ids_va);
     const uint32_t part = tg_pos.x;
     const uint32_t t = tg_pos.y;
     const uint32_t tid = t_pos.x;
@@ -288,13 +288,13 @@ kernel void hix2_solospec_carry_part_f32(
 // ---------------------------------------------------------------------------
 kernel void hix2_solospec_carry_final_f32(
     constant Hix2SoloSpecCarryFinalArgs& args [[buffer(0)]],
-    device const float* part_vals_buf [[buffer(1)]],
-    device const uint32_t* part_ids_buf [[buffer(2)]],
-    device uint32_t* out_argmax_buf [[buffer(3)]],
-    device uint32_t* out_ids_buf [[buffer(4)]],
-    device float* out_wts_buf [[buffer(5)]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint3 t_pos [[thread_position_in_threadgroup]]) {
+    device const float* part_vals_buf = reinterpret_cast<device const float*>(args.part_vals_va);
+    device const uint32_t* part_ids_buf = reinterpret_cast<device const uint32_t*>(args.part_ids_va);
+    device uint32_t* out_argmax_buf = reinterpret_cast<device uint32_t*>(args.out_argmax_va);
+    device uint32_t* out_ids_buf = reinterpret_cast<device uint32_t*>(args.out_ids_va);
+    device float* out_wts_buf = reinterpret_cast<device float*>(args.out_wts_va);
     const uint32_t t = tg_pos.x;
     const uint32_t tid = t_pos.x;
     if (t >= args.m_tokens || args.topk == 0u || args.topk > HIX2_SOLOSPEC_CARRY_TOPK) return;

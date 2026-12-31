@@ -198,8 +198,8 @@ OP(route){
 }
 OP(expert) {
     unsigned t=blockIdx.y,e=ids(a.p)[t],r=row();
-    if(e/32!=a.flag)return;
-    e%=32;
+    e-=a.flag&255u;
+    if(e>=(a.flag>>8))return;
     // Decode every possible packed pair once per block, using the
     // canonical E2M1 codebook. Scale and accumulate in FP32.
     __shared__ unsigned pairs[256];
@@ -340,6 +340,11 @@ OP(core){
         if(tid()%32==0)a.o[t*8192+i]=float((_Float16)y);
     }
 }
+// Publish complete lexical rows without cross-rank reductions.
+OP(core_out){
+    unsigned i=idx(),j=(i/2048)*8192+i%2048;
+    a.o[j]=a.x[j];
+}
 OP(soft_tokens){
     unsigned t=blockIdx.x;
     if(!t){
@@ -418,7 +423,7 @@ OP(expert_in) {
 }
 OP(expert_out) {
     unsigned i=idx();
-    if(ids(a.p)[i/D]/32==a.flag)a.o[i]=a.x[i];
+    if(ids(a.p)[i/D]-(a.flag&255u)<(a.flag>>8))a.o[i]=a.x[i];
 }
 
 // Combine rank-local output projections in ascending TP rank order.

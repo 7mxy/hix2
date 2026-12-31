@@ -1,5 +1,7 @@
 // Generated from the frozen b8 pack manifest, in elements and bytes per element.
 pub const weights = struct {
+    // Indexed vocabulary rows already extracted by the fixture packer.
+    pub const corehead = [2]usize{ 8192 * 5120, 2 };
     pub const norm = [2]usize{ 5120, 4 };
     pub const tnorm = [2]usize{ 5120, 4 };
     pub const mask = [2]usize{ 5120, 4 };

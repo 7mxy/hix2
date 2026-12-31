@@ -29,7 +29,10 @@ pub const Fixture = struct {
         const size = @field(manifest.weights, name);
         const bytes = size[0] * size[1];
         const chunk = 12 * 1024 * 1024 * size[1];
-        const span = bytes / 4;
+        const routed = comptime std.mem.startsWith(u8, name, "w1") or std.mem.startsWith(u8, name, "w2") or std.mem.startsWith(u8, name, "w3");
+        const slice = body.ExpertSlice.forRank(r);
+        const span: usize = if (routed) (bytes / 128) * @as(usize, slice.count) else bytes / 4;
+        const first: usize = if (routed) (bytes / 128) * @as(usize, slice.begin) else r * span;
         const sl = try self.mem.alloc(span, 256);
         if (comptime std.mem.startsWith(u8, name, "wo_b")) {
             // Original chunks are aligned to full 8192-wide rows.
@@ -46,7 +49,7 @@ pub const Fixture = struct {
         }
         var off: usize = 0;
         while (off < span) {
-            const j = r * span + off;
+            const j = first + off;
             const idx = j / chunk;
             const b = try self.file(name, idx, @min(chunk, bytes - idx * chunk));
             defer a.free(b);
@@ -147,7 +150,7 @@ pub const Native = struct {
         self.source = source;
         self.anchor = try mem.alloc(4, 256);
         var banks: [4]body.Bank = undefined;
-        var bus = try arena.VramArena.init(dev, 0, 8 * D * 4, .host_vram_bar);
+        var bus = try arena.VramArena.init(dev, 0, (16 * D + 256) * 4, .host_pinned);
 
         errdefer bus.deinit(dev);
         var ep = try arena.VramArena.init(dev, 0, exchange + history + 2 * picks, .device_uncached);
@@ -188,6 +191,9 @@ pub const Native = struct {
         };
         const body_mod = try dev.loadHsacoFile(a, io, 0, dir, "dspine_body.hsaco");
         var network = try body.Body.init(dev, q, body_mod, f, embed);
+        // Stage broadcasts in coherent host memory for all four readers.
+        // Disjoint rank outputs still land in the owner's uncached VRAM.
+        network.broadcast = (try bus.alloc((8 * D + 256) * 4, 256)).va;
         const window = try body.Window.init(dev, body_mod, f, ep.buf.va + exchange, captured);
         var key_mem = try arena.VramArena.init(dev, 3, 7 * V * 2, .host_vram_bar);
         errdefer key_mem.deinit(dev);
@@ -210,7 +216,7 @@ pub const Native = struct {
             if (r != 3 and try dev.enablePeerAccess(3, rank, key_mem.buf) != keys) return error.PeerMapping;
             if (r != 0 and try dev.enablePeerAccess(0, rank, bus.buf) != bases) return error.PeerMapping;
             if (r != 0 and try dev.enablePeerAccess(0, rank, ep.buf) != ep.buf.va) return error.PeerMapping;
-            arenas[r] = try arena.VramArena.init(dev, rank, if (r == 3) 1990 * 1024 * 1024 else 2290 * 1024 * 1024, .host_vram_bar);
+            arenas[r] = try arena.VramArena.init(dev, rank, ([4]usize{ 1530, 2820, 2820, 1990 })[r] * 1024 * 1024, .host_vram_bar);
             errdefer arenas[r].deinit(dev);
 
             sigs[r] = try dev.allocSignal(rank);

@@ -1,5 +1,5 @@
 //! DSpine2 b8. Native KFD reference execution from a prepared target window.
-//! Split each stage into four contiguous banks of 32 experts. Rank zero
+//! Give rank zero fewer routed experts to make room for the shared branch. It
 //! combines outputs in router order after all unique owners publish.
 const std = @import("std");
 const hal = @import("../../hal/hal.zig");
@@ -40,7 +40,6 @@ const Kernels = struct {
     att_score: K,
     att_prob: K,
     att_value: K,
-    core: K,
     core_pack: K,
     soft_tokens: K,
     message: K,
@@ -160,8 +159,23 @@ const Experts = struct {
     w3weight: u64,
     w3scale: u64,
 };
-const RankKernels = struct { pick: K, global_kv: K, linear: K, rope: K, score: K, prob: K, value: K, gather: K, expert: K, act: K, scatter: K };
+pub const ExpertSlice = struct {
+    begin: u32,
+    count: u32,
+
+    pub fn forRank(r: usize) ExpertSlice {
+        const offsets = [_]u32{ 0, 16, 56, 96, 128 };
+        return .{ .begin = offsets[r], .count = offsets[r + 1] - offsets[r] };
+    }
+
+    fn packedRange(self: ExpertSlice) u32 {
+        return self.begin | (self.count << 8);
+    }
+};
+
+const RankKernels = struct { core: K, core_out: K, pick: K, global_kv: K, linear: K, rope: K, score: K, prob: K, value: K, gather: K, expert: K, act: K, scatter: K };
 const Rank = struct {
+    corehead: u64,
     fuse: u64,
     ctx_down: u64,
     weights: [3]Experts,
@@ -186,7 +200,7 @@ const Rank = struct {
             }
         }
         const x = try f.floats(B * D + 256);
-        return .{ .fuse = try f.shard("fuse", r), .ctx_down = try f.shard("ctx_down", r), .query = try f.floats(B * 8192), .rot = try f.floats(B * 8192), .prob = try f.floats(128 * 904), .k = try bundle.loadRequired(RankKernels, device, md, .{ .linear = "d7_linear", .rope = "d7_rope", .pick = "d7_union", .global_kv = "d7_global_kv", .score = "d7_att_score", .prob = "d7_att_prob", .value = "d7_att_value", .gather = "d7_expert_in", .expert = "d7_expert", .act = "d7_swiglu", .scatter = "d7_expert_out" }), .weights = weights, .q = q, .sig = sig, .x = x, .route = x + B * D * 4, .gate = try f.floats(24 * I), .up = try f.floats(24 * I), .act = try f.floats(24 * I), .out = try f.floats(24 * D) };
+        return .{ .corehead = try f.shard("corehead", r), .fuse = try f.shard("fuse", r), .ctx_down = try f.shard("ctx_down", r), .query = try f.floats(B * 8192), .rot = try f.floats(B * 8192), .prob = try f.floats(128 * 904), .k = try bundle.loadRequired(RankKernels, device, md, .{ .core = "d7_core", .core_out = "d7_core_out", .linear = "d7_linear", .rope = "d7_rope", .pick = "d7_union", .global_kv = "d7_global_kv", .score = "d7_att_score", .prob = "d7_att_prob", .value = "d7_att_value", .gather = "d7_expert_in", .expert = "d7_expert", .act = "d7_swiglu", .scatter = "d7_expert_out" }), .weights = weights, .q = q, .sig = sig, .x = x, .route = x + B * D * 4, .gate = try f.floats(24 * I), .up = try f.floats(24 * I), .act = try f.floats(24 * I), .out = try f.floats(24 * D) };
     }
     fn attention(self: *const Rank, dev: hal.DeviceHAL, rank: u32, layer: usize, src: u64, dst: u64, in: Bank) !void {
         const w = self.weights[layer];
@@ -213,16 +227,17 @@ const Rank = struct {
     }
     fn start(self: *const Rank, dev: hal.DeviceHAL, rank: u32, layer: usize, src: u64, dst: u64) !void {
         const w = self.weights[layer];
+        const range = ExpertSlice.forRank(rank).packedRange();
         try dev.launch(self.q, self.k.gather, B * D / 256 + 1, 256, Op{ .o = self.x, .x = src }, null);
-        const gate = Op{ .o = self.gate, .x = self.x, .w = w.w1weight, .z = w.w1scale, .p = self.route, .n = I, .k = D, .m = 3, .flag = rank };
-        const up = Op{ .o = self.up, .x = self.x, .w = w.w3weight, .z = w.w3scale, .p = self.route, .n = I, .k = D, .m = 3, .flag = rank };
-        const down = Op{ .o = self.out, .x = self.act, .w = w.w2weight, .z = w.w2scale, .p = self.route, .n = D, .k = I, .m = 1, .flag = rank };
+        const gate = Op{ .o = self.gate, .x = self.x, .w = w.w1weight, .z = w.w1scale, .p = self.route, .n = I, .k = D, .m = 3, .flag = range };
+        const up = Op{ .o = self.up, .x = self.x, .w = w.w3weight, .z = w.w3scale, .p = self.route, .n = I, .k = D, .m = 3, .flag = range };
+        const down = Op{ .o = self.out, .x = self.act, .w = w.w2weight, .z = w.w2scale, .p = self.route, .n = D, .k = I, .m = 1, .flag = range };
         const block = [3]u32{ 256, 1, 1 };
         try dev.submitKernel(self.q, self.k.expert, .{ I / 8, 21, 1 }, block, 0, std.mem.asBytes(&gate), null);
         try dev.submitKernel(self.q, self.k.expert, .{ I / 8, 21, 1 }, block, 0, std.mem.asBytes(&up), null);
         try dev.launch(self.q, self.k.act, 21 * I / 256, 256, Op{ .o = self.act, .x = self.gate, .w = self.up, .n = 21 * I, .flag = 1 }, null);
         try dev.submitKernel(self.q, self.k.expert, .{ D / 8, 21, 1 }, block, 0, std.mem.asBytes(&down), null);
-        try dev.launch(self.q, self.k.scatter, 21 * D / 256, 256, Op{ .o = dst, .x = self.out, .p = self.route, .flag = rank }, self.sig);
+        try dev.launch(self.q, self.k.scatter, 21 * D / 256, 256, Op{ .o = dst, .x = self.out, .p = self.route, .flag = range }, self.sig);
     }
 };
 const Bridge = struct { read_norms: u64, read_down: u64, read_gate: u64, read_up: u64, emb_norms: u64, state_norms: u64, write_projs: u64 };
@@ -264,6 +279,7 @@ pub const Body = struct {
     profile: ?*Profile = null,
     transfer: K = undefined,
     bus: u64 = 0,
+    broadcast: u64 = 0,
     ranks: [4]Rank = undefined,
     configured: usize = 0,
     ready: ?*hal.Signal = null,
@@ -276,7 +292,6 @@ pub const Body = struct {
     v: Scratch,
     core_embed: u64,
     embed: u64,
-    head: u64,
     pub fn copyTap(self: *const Body, q: hal.QueueHandle, dst: u64, src: u64, n: usize) !void {
         if (n == 0 or n % 4 != 0) return error.InvalidTap;
         try self.dev.launch(q, self.transfer, @intCast((n + 1023) / 1024), 256, Op{ .o = dst, .x = src, .n = @intCast(n / 4) }, null);
@@ -319,13 +334,12 @@ pub const Body = struct {
             .att_score = "d7_att_score",
             .att_prob = "d7_att_prob",
             .att_value = "d7_att_value",
-            .core = "d7_core",
             .core_pack = "d7_core_pack",
             .soft_tokens = "d7_soft_tokens",
             .message = "d7_message",
             .lift = "d7_lift",
         });
-        return .{ .dev = dev, .q = q, .k = k, .w = w, .b = b, .l = l, .embed = embed, .core_embed = try f.load("coreembed", 8192 * D, 2), .head = try f.load("corehead", 8192 * D, 2), .v = .{
+        return .{ .dev = dev, .q = q, .k = k, .w = w, .b = b, .l = l, .embed = embed, .core_embed = try f.load("coreembed", 8192 * D, 2), .v = .{
             .res = try f.floats(4 * B * D),
             .gates = .{ try f.floats(24 * B), try f.floats(24 * B) },
             .mixes = try f.floats(24 * B),
@@ -379,12 +393,12 @@ pub const Body = struct {
         // Each rank owns complete output rows, so partial sums never cross ranks.
         const fused = self.bus + 4 * D * 4;
         const down = fused + D * 4;
-        try self.dev.launch(self.q, self.k.init_norm, 4, 256, Op{ .o = self.bus, .x = in.context, .w = l.hnorm, .z = in.anchor, .p = self.embed, .q = l.enorm }, self.ready.?);
+        try self.dev.launch(self.q, self.k.init_norm, 4, 256, Op{ .o = self.broadcast, .x = in.context, .w = l.hnorm, .z = in.anchor, .p = self.embed, .q = l.enorm }, self.ready.?);
         try self.dev.waitSignal(self.q, self.ready.?, 3_000_000_000);
         const n = D / 4;
         const m = 7 * 512 / 4;
         for (&self.ranks, 0..) |*rank, i| {
-            try self.dev.launch(rank.q, rank.k.gather, 4 * D / 256, 256, Op{ .o = rank.x, .x = self.bus }, null);
+            try self.dev.launch(rank.q, rank.k.gather, 4 * D / 256, 256, Op{ .o = rank.x, .x = self.broadcast }, null);
             try self.dev.launch(rank.q, rank.k.linear, n / 8, 256, Op{ .o = rank.out, .x = rank.x, .w = rank.fuse, .n = n, .k = 2 * D, .m = 1 }, null);
             try self.dev.launch(rank.q, rank.k.linear, m / 8, 256, Op{ .o = rank.out + n * 4, .x = rank.x + 2 * D * 4, .w = rank.ctx_down, .n = m, .k = 2 * D, .m = 1 }, null);
             try self.dev.launch(rank.q, rank.k.gather, n / 256, 256, Op{ .o = fused + i * n * 4, .x = rank.out }, null);
@@ -418,10 +432,10 @@ pub const Body = struct {
         try self.norm(v.x, v.y, w.q_norm, 1280);
         try self.norm(v.kv, v.z, w.kv_norm, 512);
         try self.run(self.k.rope, B * 512 / 256, 1, .{ .o = v.x + B * 1280 * 4, .x = v.kv, .w = in.freq, .m = 1 });
-        try self.dev.launch(self.q, self.transfer, B * (1280 + 512) / 256, 256, Op{ .o = self.bus, .x = v.x }, self.ready.?);
+        try self.dev.launch(self.q, self.transfer, B * (1280 + 512) / 256, 256, Op{ .o = self.broadcast, .x = v.x }, self.ready.?);
         try self.dev.waitSignal(self.q, self.ready.?, 3_000_000_000);
         const dest = self.bus + B * (1280 + 512) * 4;
-        for (&self.ranks, 0..) |*rank, r| try rank.attention(self.dev, @intCast(r), i, self.bus, dest, in.banks[r]);
+        for (&self.ranks, 0..) |*rank, r| try rank.attention(self.dev, @intCast(r), i, self.broadcast, dest, in.banks[r]);
         for (&self.ranks) |*rank| try self.dev.waitSignal(rank.q, rank.sig, 3_000_000_000);
         try self.run(self.k.reduce, B * D / 256, 1, .{ .o = v.y, .x = dest });
     }
@@ -429,18 +443,19 @@ pub const Body = struct {
         const v = self.v;
         try self.linear(v.y, v.x, w.gate_w, 128, D, B, 0);
         const dest = self.bus + (B * D + 256) * 4;
-        try self.dev.launch(self.q, self.transfer, B * D / 256, 256, Op{ .o = self.bus, .x = v.x }, null);
-        const route = self.bus + B * D * 4;
+        try self.dev.launch(self.q, self.transfer, B * D / 256, 256, Op{ .o = self.broadcast, .x = v.x }, null);
+        const route = self.broadcast + B * D * 4;
         try self.run(self.k.route, B, 1, .{ .o = route, .x = v.y, .w = w.gate_b });
         try self.dev.submitBarrier(self.q, &.{}, self.ready.?);
         try self.dev.waitSignal(self.q, self.ready.?, 3_000_000_000);
         if (self.profile) |profile| if (profile.bus) |buf| {
             var ids: [21]u32 = undefined;
+            if (route < buf.va or route - buf.va + @sizeOf(@TypeOf(ids)) > buf.size) return error.InvalidTraceStorage;
             try self.dev.copyD2H(std.mem.asBytes(&ids), buf, route - buf.va);
             for (ids) |id| if (id >= 128) return error.InvalidExpert;
             std.debug.print("experts {d} {any}\n", .{ layer, ids });
         };
-        for (&self.ranks, 0..) |*rank, r| try rank.start(self.dev, @intCast(r), layer, self.bus, dest);
+        for (&self.ranks, 0..) |*rank, r| try rank.start(self.dev, @intCast(r), layer, self.broadcast, dest);
         try self.linear(v.y, v.x, w.sh_w1, I, D, B, 0);
         try self.linear(v.z, v.x, w.sh_w3, I, D, B, 0);
         try self.act(v.act, v.y, v.z, I * B, 1);
@@ -459,8 +474,18 @@ pub const Body = struct {
         try self.linear(v.z, v.x, w.read_down, 512, D, 7, 0);
         try self.act(v.act, v.y, v.z, 7 * 512, 0);
         try self.linear(v.down, v.act, w.read_up, D, 512, 7, 0);
-        try self.run(self.k.core_pack, 7 * D / 512, 1, .{ .o = v.act, .x = v.x, .p = v.down, .q = l.read_res_scales, .flag = i });
-        try self.run(self.k.core, 8192 / 8, 1, .{ .o = v.core, .x = v.act, .w = self.head, .z = l.core });
+        // The attention scratch is idle during the lexical projection.
+        // Exchange seven packed inputs and disjoint rows of seven logits.
+        const logits = self.bus + 7 * D * 2;
+        try self.dev.launch(self.q, self.k.core_pack, 7 * D / 512, 256, Op{ .o = self.broadcast, .x = v.x, .p = v.down, .q = l.read_res_scales, .flag = i }, self.ready.?);
+        try self.dev.waitSignal(self.q, self.ready.?, 3_000_000_000);
+        for (&self.ranks, 0..) |*rank, r| {
+            try self.dev.launch(rank.q, rank.k.gather, 7 * D / 512, 256, Op{ .o = rank.x, .x = self.broadcast }, null);
+            try self.dev.launch(rank.q, rank.k.core, 2048 / 8, 256, Op{ .o = rank.query, .x = rank.x, .w = rank.corehead }, null);
+            try self.dev.launch(rank.q, rank.k.core_out, 7 * 2048 / 256, 256, Op{ .o = logits + r * 2048 * 4, .x = rank.query }, rank.sig);
+        }
+        for (&self.ranks) |*rank| try self.dev.waitSignal(rank.q, rank.sig, 3_000_000_000);
+        try self.dev.launch(self.q, self.transfer, 7 * 8192 / 256, 256, Op{ .o = v.core, .x = logits }, null);
         try self.run(self.k.soft_tokens, B, 1, .{ .o = v.soft, .x = v.core, .w = self.core_embed, .z = anchor, .p = self.embed, .q = l.raw_inv_temp, .flag = i });
         try self.norm(v.em, v.soft, w.emb_norms, D);
         try self.norm(v.sn, v.h, w.state_norms, D);
@@ -494,7 +519,7 @@ pub const Body = struct {
             try self.pre(w, true, false);
             try trace.write(i, "moex", v.x, B * D);
             try self.moe(w, i);
-            try trace.write(i, "route", self.bus + B * D * 4, 48);
+            try trace.write(i, "route", self.broadcast + B * D * 4, 48);
             try trace.write(i, "moey", v.y, B * D);
             try self.post(true);
             try trace.write(i, "out", v.res, B * 4 * D);
@@ -536,3 +561,16 @@ pub const Body = struct {
         try self.dev.launch(self.q, self.k.norm, B, 256, Op{ .o = out, .x = self.v.h, .w = self.l.norm, .k = D }, sig);
     }
 };
+
+test "D7 expert ranges have a unique owner and fit the kernel flag" {
+    var next: u32 = 0;
+    for (0..4) |rank| {
+        const slice = ExpertSlice.forRank(rank);
+        const flag = slice.packedRange();
+        try std.testing.expectEqual(next, flag & 255);
+        try std.testing.expectEqual(slice.count, flag >> 8);
+        try std.testing.expect(slice.count > 0);
+        next += slice.count;
+    }
+    try std.testing.expectEqual(@as(u32, 128), next);
+}

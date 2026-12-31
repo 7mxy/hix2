@@ -3284,7 +3284,6 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
 
     union SmemBuf {
         struct {
-            hix2_kir::KirRowMajorU32Tile<32u, 16u, 4u> sA;
             hix2_kir::KirTransposedU32Tile<16u, 128u> sB;
         } gemm;
         alignas(16) float s_unrot[FusedUnrot128 ? 16 : 1][FusedUnrot128 ? 128 : 1];
@@ -3333,26 +3332,27 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
     const bool fast_tri = (cid == 2u || cid == 5u || cid == 6u || cid == 9u) && (n_words <= 32u);
     const bool fast_tri10 = (cid == 10u);
 
-    const bool active_m_wave = (ty < ci_count);
+    const uint32_t active_m_wave = hix2_readfirst_u32((ty < ci_count) ? 1u : 0u);
+    const uint32_t x_row_u4_u = hix2_readfirst_u32(x_row_u4);
+    const uint64_t x_base_va = static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(args.x_i8_va))) |
+                               (static_cast<uint64_t>(hix2_readfirst_u32(static_cast<uint32_t>(args.x_i8_va >> 32))) << 32);
+    uint32_t xrow_u[4];
+    #pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+        const uint32_t r = ty + static_cast<uint32_t>(mi);
+        xrow_u[mi] = hix2_readfirst_u32((r < ci_count) ? s_xrow[r] : 0xFFFFFFFFu);
+    }
+    using c_u4_ptr = const uint4 __attribute__((address_space(4)))*;
+    auto sload_a_u4 = [&](int mi, uint32_t kt) __attribute__((always_inline)) -> uint4 {
+        const uint32_t xr = xrow_u[mi];
+        if (xr == 0xFFFFFFFFu || kt >= n_kt) return make_uint4(0u, 0u, 0u, 0u);
+        const uint64_t off = (static_cast<uint64_t>(xr) * x_row_u4_u + kt) * 16ull;
+        return *reinterpret_cast<c_u4_ptr>(x_base_va + off);
+    };
     auto run_kt_loop = [&](auto mode_tag) {
         constexpr int kMode = decltype(mode_tag)::value;
         // kMode: 0=p3sum(n_words<=32), 1=tri(5,6,9,n_words<=32), 2=tri10(10), 3=generic
         for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
-            if (tid < 128u) {
-                const uint32_t a_r = tid >> 2;
-                if (a_r < ci_count) {
-                    const uint32_t a_kt = tid & 3u;
-                    const uint32_t kt = kt0 + a_kt;
-                    uint4 xv = make_uint4(0u, 0u, 0u, 0u);
-                    const uint32_t a_xrow = s_xrow[a_r];
-                    if (kt < n_kt && a_xrow != 0xFFFFFFFFu) {
-                        xv = x_u4[static_cast<size_t>(a_xrow) * x_row_u4 + kt];
-                    }
-                    const uint32_t kk = a_kt << 2;
-                    smem.gemm.sA.store_row_u4(a_r, kk, xv);
-                }
-            }
-
             const bool rt_ok = (hix2_readfirst_u32(b_rt < n_rt ? 1u : 0u) != 0u);
             const bool full_kt = rt_ok && (kt0 + 3u < n_kt);
             if constexpr (kMode == 17 || kMode == 18 || kMode == 38 || kMode == 9 || kMode == 1) {
@@ -3487,22 +3487,22 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
 
             __syncthreads();
 
-            if (active_m_wave) {
-                const uint32_t a_m_lane = ty + (lane & 3u);
+            if (active_m_wave != 0u) {
                 #pragma unroll 1
                 for (uint32_t k4 = 0u; k4 < 4u; ++k4) {
+                    const uint32_t kt = kt0 + k4;
                     const uint32_t kw0 = k4 << 2;
-                    const uint4 av4 = smem.gemm.sA.load_row_u4(a_m_lane, kw0);
-                    const uint32_t aw[4] = {av4.x, av4.y, av4.z, av4.w};
+                    uint4 av[4];
+                    #pragma unroll
+                    for (int mi = 0; mi < 4; ++mi) av[mi] = sload_a_u4(mi, kt);
                     uint4 bc_cur = smem.gemm.sB.load_vec4(kw0, tx);
                     #pragma unroll
                     for (uint32_t k = 0u; k < 4u; ++k) {
                         uint4 bc_nxt{};
                         if (k < 3u) bc_nxt = smem.gemm.sB.load_vec4(kw0 + k + 1u, tx);
-                        const uint32_t a_w = aw[k];
                         #pragma unroll
                         for (int mi = 0; mi < 4; ++mi) {
-                            const uint32_t av_r = hix2_kir::kir_readlane_u32(a_w, mi);
+                            const uint32_t av_r = (k == 0u) ? av[mi].x : ((k == 1u) ? av[mi].y : ((k == 2u) ? av[mi].z : av[mi].w));
                             acc[mi][0] = hix2_kir::kir_dot4_i8(bc_cur.x, av_r, acc[mi][0]);
                             acc[mi][1] = hix2_kir::kir_dot4_i8(bc_cur.y, av_r, acc[mi][1]);
                             acc[mi][2] = hix2_kir::kir_dot4_i8(bc_cur.z, av_r, acc[mi][2]);

@@ -7,6 +7,7 @@
 // Supports all 5 modes: hi2-8b, hi2-6b, hi2-5b (K6/V4), hi2-4b, hi4-kv (exact Q8xK4).
 #pragma once
 
+#include "hix2_metal_nax.h"
 #include "hix2_metal_rkv.h"
 
 namespace hix2_metal {
@@ -476,6 +477,186 @@ static inline void rkv_gqa_prefill_d128_impl(
     const uint32_t chunk_br = kRkvGqaPfRows / gqa;
     const uint32_t ntok = (m_tokens - t0 < chunk_br) ? (m_tokens - t0) : chunk_br;
     const uint32_t active_rows = ntok * gqa;
+
+#if HIX2_METAL_HAS_NAX
+    // Metal 4 NAX 32x32x128 FlashAttention (SG=4, 128t — zero Zig/caller changes across
+    // Muse-Glimmer-1.5, LFM3-1.7B, and Qwen4-35B-A3B). Reuses RkvGqaPfD128Lds directly:
+    //   tg_q   = Qs (8,192 B / 8,704 B), tg_k = Ks (8,192 B / 8,704 B)
+    //   tg_s   = Vt[0..2047] (4,096 B), tg_alpha/m/l = Vt[2048..2239] (384 B)
+    //   tg_p   = Ps[0..1023] (2,048 B / 2,304 B)
+    //   ofp    = float*(Qs) (16,384 B <= Qs+Ks = 17,408 B contiguous)
+    {
+        threadgroup half* tg_q = reinterpret_cast<threadgroup half*>(lds.Qs);
+        threadgroup half* tg_k = reinterpret_cast<threadgroup half*>(lds.Ks);
+        threadgroup float* tg_s = reinterpret_cast<threadgroup float*>(lds.Vt);
+        threadgroup half* tg_p = reinterpret_cast<threadgroup half*>(lds.Ps);
+        threadgroup float* tg_alpha = reinterpret_cast<threadgroup float*>(lds.Vt + 2048u);
+        threadgroup float* tg_m = reinterpret_cast<threadgroup float*>(lds.Vt + 2112u);
+        threadgroup float* tg_l = reinterpret_cast<threadgroup float*>(lds.Vt + 2176u);
+
+        const uint32_t row0 = tid >> 2;
+        const uint32_t grp0 = tid & 3u;
+        threadgroup uint4* qd = reinterpret_cast<threadgroup uint4*>(tg_q + row0 * 128u + grp0 * 32u);
+        if (row0 < active_rows) {
+            const uint32_t tq = row0 / gqa;
+            const uint32_t q_h = kv_h * gqa + (row0 - tq * gqa);
+            float qv[32];
+            device const uint4* qp = reinterpret_cast<device const uint4*>(
+                q_base + (uint64_t(t0 + tq) * n_q + q_h) * 128u + grp0 * 32u);
+            #pragma unroll
+            for (uint32_t u = 0u; u < 4u; ++u) {
+                const uint4 w = qp[u];
+                const half2 h0 = as_type<half2>(w.x), h1 = as_type<half2>(w.y), h2 = as_type<half2>(w.z), h3 = as_type<half2>(w.w);
+                qv[u * 8u + 0u] = float(h0.x); qv[u * 8u + 1u] = float(h0.y);
+                qv[u * 8u + 2u] = float(h1.x); qv[u * 8u + 3u] = float(h1.y);
+                qv[u * 8u + 4u] = float(h2.x); qv[u * 8u + 5u] = float(h2.y);
+                qv[u * 8u + 6u] = float(h3.x); qv[u * 8u + 7u] = float(h3.y);
+            }
+            rkv_flip_signs_reg32(qv, grp0);
+            rkv_fwht32_reg32_butterfly(qv);
+            #pragma unroll
+            for (uint32_t u = 0u; u < 4u; ++u) {
+                qd[u] = uint4(
+                    rkv_gqa_pack_h2(qv[u * 8u + 0u], qv[u * 8u + 1u]),
+                    rkv_gqa_pack_h2(qv[u * 8u + 2u], qv[u * 8u + 3u]),
+                    rkv_gqa_pack_h2(qv[u * 8u + 4u], qv[u * 8u + 5u]),
+                    rkv_gqa_pack_h2(qv[u * 8u + 6u], qv[u * 8u + 7u]));
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t u = 0u; u < 4u; ++u) qd[u] = uint4(0u);
+        }
+
+        const uint32_t first_pos = pos_start + t0;
+        const uint32_t kv_hi = pos_start + t0 + ntok;
+        const uint32_t kv_lo = (window != 0u && first_pos >= window) ? (first_pos + 1u - window) : 0u;
+        const uint32_t total_keys = (kv_hi > kv_lo) ? (kv_hi - kv_lo) : 0u;
+        const uint32_t c0 = IsSplit ? (kv_lo + uint32_t((uint64_t(total_keys) * sp) / num_splits)) : kv_lo;
+        const uint32_t c1 = IsSplit ? (kv_lo + uint32_t((uint64_t(total_keys) * (sp + 1u)) / num_splits)) : kv_hi;
+
+        constexpr auto pv_desc = mpp::tensor_ops::matmul2d_descriptor(
+            32, 128, 32, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+        mpp::tensor_ops::matmul2d<pv_desc, metal::execution_simdgroups<4>> pv_op;
+        using TgMat = metal::tensor<threadgroup half, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+        auto pv_cT = pv_op.template get_destination_cooperative_tensor<TgMat, TgMat, float>();
+        constexpr uint16_t PV_CAP = 32u;
+        uint8_t pv_lm[PV_CAP];
+        #pragma unroll
+        for (uint16_t i = 0u; i < PV_CAP; ++i) {
+            if (pv_cT.is_valid_element(i)) {
+                pv_cT[i] = 0.0f;
+                pv_lm[i] = uint8_t(pv_cT.get_multidimensional_index(i)[1]);
+            } else {
+                pv_lm[i] = 0u;
+            }
+        }
+
+        struct RkvKvLoader {
+            ResolveKvFn resolve_fn;
+            uint32_t c1_lim;
+            bool ok_ld;
+            device const uint8_t* v_rec;
+            uint2 vreg[8];
+
+            inline void resolve_meta(uint32_t, uint32_t, uint32_t) {}
+
+            inline void load_k(uint32_t k0, uint32_t tile_len, uint32_t t, threadgroup half* dst) {
+                const uint32_t key_ld = t >> 2;
+                const uint32_t grp_ld = t & 3u;
+                ok_ld = (key_ld < tile_len) && ((k0 + key_ld) < c1_lim);
+                device const uint8_t* k_rec = nullptr;
+                v_rec = nullptr;
+                threadgroup uint2* kd = reinterpret_cast<threadgroup uint2*>(dst + key_ld * 128u + grp_ld * 32u);
+                if (ok_ld) {
+                    resolve_fn(k0 + key_ld, k_rec, v_rec);
+                    #pragma unroll
+                    for (uint32_t u = 0u; u < 8u; ++u) {
+                        uint32_t kw = 0u;
+                        float ksc = 0.0f;
+                        rkv_decode_x4_i8_dev<KBits, 128u>(k_rec, grp_ld, u, kw, ksc);
+                        kd[u] = rkv_i8x4_to_h2_pair<KBits>(kw, ksc);
+                    }
+                } else {
+                    #pragma unroll
+                    for (uint32_t u = 0u; u < 8u; ++u) kd[u] = uint2(0u);
+                }
+            }
+
+            inline void prefetch_v(uint32_t t) {
+                const uint32_t grp_ld = t & 3u;
+                if (ok_ld) {
+                    #pragma unroll
+                    for (uint32_t u = 0u; u < 8u; ++u) {
+                        uint32_t vw = 0u;
+                        float vsc = 0.0f;
+                        rkv_decode_x4_i8_dev<VBits, 128u>(v_rec, grp_ld, u, vw, vsc);
+                        vreg[u] = rkv_i8x4_to_h2_pair<VBits>(vw, vsc);
+                    }
+                } else {
+                    #pragma unroll
+                    for (uint32_t u = 0u; u < 8u; ++u) vreg[u] = uint2(0u);
+                }
+            }
+
+            inline void store_v(uint32_t t, threadgroup half* dst) {
+                const uint32_t key_ld = t >> 2;
+                const uint32_t grp_ld = t & 3u;
+                threadgroup uint2* vd = reinterpret_cast<threadgroup uint2*>(dst + key_ld * 128u + grp_ld * 32u);
+                #pragma unroll
+                for (uint32_t u = 0u; u < 8u; ++u) vd[u] = vreg[u];
+            }
+        } loader{resolve_kv_fn, c1, false, nullptr, {}};
+
+        float m_cur[8], l_cur[8];
+        nax_fa_32x32_d128_loop<4u>(
+            c0, c1, t0, m_tokens, pos_start, window, gqa, active_rows, attn_scale_l2, tid,
+            tg_q, tg_k, tg_s, tg_p, tg_alpha, loader, m_cur, l_cur, pv_cT, pv_lm);
+
+        const uint32_t wave = tid >> 5;
+        const uint32_t lane = tid & 31u;
+        threadgroup float* ofp = reinterpret_cast<threadgroup float*>(lds.Qs);
+        #pragma unroll
+        for (uint16_t i = 0u; i < PV_CAP; ++i) {
+            if (pv_cT.is_valid_element(i)) {
+                auto cd = pv_cT.get_multidimensional_index(i);
+                ofp[uint32_t(cd[1]) * 128u + uint32_t(cd[0])] = pv_cT[i];
+            }
+        }
+        #pragma unroll
+        for (uint32_t g = 0u; g < 8u; ++g) {
+            const uint32_t r = wave * 8u + g;
+            if (lane == 0u) {
+                tg_m[r] = m_cur[g];
+                tg_l[r] = l_cur[g];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (row0 < active_rows) {
+            threadgroup float* op = ofp + row0 * 128u + grp0 * 32u;
+            float ov[32];
+            #pragma unroll
+            for (uint32_t i = 0u; i < 32u; ++i) ov[i] = op[i];
+            rkv_fwht32_reg32_butterfly(ov);
+            rkv_flip_signs_reg32(ov, grp0);
+            #pragma unroll
+            for (uint32_t i = 0u; i < 32u; ++i) op[i] = ov[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint32_t n_iters = (active_rows + 3u) >> 2;
+        for (uint32_t ri = 0u; ri < n_iters; ++ri) {
+            const uint32_t rr = ri * 4u + wave;
+            if (rr >= active_rows) continue;
+            threadgroup const float* op = ofp + rr * 128u + lane * 4u;
+            float o4[4] = { op[0], op[1], op[2], op[3] };
+            const uint32_t tq = rr / gqa;
+            const uint32_t qg = rr - tq * gqa;
+            store_out_fn(t0 + tq, kv_h * gqa + qg, lane, tg_m[rr], tg_l[rr], o4);
+        }
+        return;
+    }
+#endif
 
     // 1. Load Q[32][128] once: 1 thread per (row, grp32) -> 0-shuffle in-register FWHT-32.
     {

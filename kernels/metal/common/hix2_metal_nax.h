@@ -454,4 +454,152 @@ struct KirMetalSimd8FallbackSpec {
     static_assert(kThreadgroupBytes <= MaxTgBytes_, "KirMetalSimd8FallbackSpec exceeds threadgroup memory budget");
 };
 
+#if HIX2_METAL_HAS_NAX
+
+// ---------------------------------------------------------------------------
+// Shared Metal 4 NAX 32x32 D=128 FlashAttention core (GQA, BM=32, BN=32, BK=128)
+// - Full BK=128 QK matmul2d(32, 32, 128) in 1 op
+// - Full BN=128 PV matmul2d(32, 128, 32) in 1 op with AccumMode=true (O stays in regs)
+// - Unmasked interior online-softmax fast path (skips causal checks & interleaves exp2)
+// - Shared by glimmer_ops.metal (FP16/INT8) & hix2_metal_rkv_gqa.h (HI2-KV/HI4-KV)
+// ---------------------------------------------------------------------------
+constant constexpr float kNaxFaLn2 = 0.6931471805599453f;
+
+struct alignas(16) NaxFa32x32D128Smem {
+    half tg_q[32u * 128u];     // 8,192 B
+    half tg_kv[32u * 128u];    // 8,192 B
+    float tg_s[32u * 32u];     // 4,096 B
+    half tg_p[32u * 32u];      // 2,048 B
+    float tg_alpha[32u];       //   128 B
+    float tg_m[32u];           //   128 B
+    float tg_l[32u];           //   128 B
+}; // Total = 22,912 B (< 32 KiB)
+static_assert(sizeof(NaxFa32x32D128Smem) <= kNaxMaxThreadgroupBytes, "NaxFa32x32D128Smem TG budget");
+
+template <uint32_t SG, typename KvLoader, typename PvCT>
+static inline void nax_fa_32x32_d128_loop(
+    uint32_t c0,
+    uint32_t c1,
+    uint32_t t0,
+    uint32_t m_tokens,
+    uint32_t start_pos,
+    uint32_t window,
+    uint32_t gqa,
+    uint32_t active_rows,
+    float scale_log2,
+    uint32_t tid,
+    threadgroup half* tg_q,
+    threadgroup half* tg_kv,
+    threadgroup float* tg_s,
+    threadgroup half* tg_p,
+    threadgroup float* tg_alpha,
+    thread KvLoader& kv_loader,
+    thread float (&m_cur)[32u / SG],
+    thread float (&l_cur)[32u / SG],
+    thread PvCT& pv_cT,
+    thread const uint8_t (&pv_lm)[(32u * 128u) / (SG * 32u)]) {
+    constexpr uint32_t ROWS_PER_WAVE = 32u / SG;
+    constexpr uint16_t PV_CAP = (32u * 128u) / (SG * 32u);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t chunk_br = 32u / gqa;
+    const uint32_t first_pos = start_pos + t0;
+    const bool all_win_ok = (window == 0u) && (active_rows == chunk_br * gqa) && ((32u % gqa) == 0u);
+
+    constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
+        32, 32, 128, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    constexpr auto pv_desc = mpp::tensor_ops::matmul2d_descriptor(
+        32, 128, 32, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroups<int(SG)>> qk_op;
+    mpp::tensor_ops::matmul2d<pv_desc, metal::execution_simdgroups<int(SG)>> pv_op;
+    using TgMat = metal::tensor<threadgroup half, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    TgMat tQ(tg_q, metal::dextents<int32_t, 2>(128, 32), metal::array<int32_t, 2>{1, 128});
+    TgMat tK(tg_kv, metal::dextents<int32_t, 2>(128, 32), metal::array<int32_t, 2>{1, 128});
+    TgMat tP(tg_p, metal::dextents<int32_t, 2>(32, 32), metal::array<int32_t, 2>{1, 32});
+    TgMat tV(tg_kv, metal::dextents<int32_t, 2>(128, 32), metal::array<int32_t, 2>{1, 128});
+    auto qk_cT = qk_op.template get_destination_cooperative_tensor<TgMat, TgMat, float>();
+
+    #pragma unroll
+    for (uint32_t g = 0u; g < ROWS_PER_WAVE; ++g) {
+        m_cur[g] = -INFINITY;
+        l_cur[g] = 0.0f;
+    }
+    if (c0 < c1) {
+        kv_loader.resolve_meta(c0, c1, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint32_t k0 = c0; k0 < c1; k0 += 32u) {
+        const uint32_t tile_len = min(32u, c1 - k0);
+        kv_loader.load_k(k0, tile_len, tid, tg_kv);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        kv_loader.prefetch_v(tid);
+
+        qk_op.run(tQ, tK, qk_cT);
+        #pragma unroll
+        for (uint16_t i = 0u; i < qk_cT.get_capacity(); ++i) {
+            if (qk_cT.is_valid_element(i)) {
+                auto cd = qk_cT.get_multidimensional_index(i);
+                tg_s[uint32_t(cd[1]) * 32u + uint32_t(cd[0])] = qk_cT[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (all_win_ok && (k0 + 32u <= c1) && (first_pos >= 31u) && (k0 <= first_pos - 31u) && (t0 + chunk_br <= m_tokens)) {
+            float sv[ROWS_PER_WAVE], mnew[ROWS_PER_WAVE], al[ROWS_PER_WAVE];
+            #pragma unroll
+            for (uint32_t g = 0u; g < ROWS_PER_WAVE; ++g) {
+                sv[g] = tg_s[(wave * ROWS_PER_WAVE + g) * 32u + lane] * scale_log2;
+            }
+            #pragma unroll
+            for (uint32_t g = 0u; g < ROWS_PER_WAVE; ++g) {
+                mnew[g] = fmax(m_cur[g], simd_max(sv[g]));
+                al[g] = exp2(m_cur[g] - mnew[g]);
+            }
+            #pragma unroll
+            for (uint32_t g = 0u; g < ROWS_PER_WAVE; ++g) {
+                const uint32_t r = wave * ROWS_PER_WAVE + g;
+                const float pw = exp2(sv[g] - mnew[g]);
+                l_cur[g] = fma(l_cur[g], al[g], simd_sum(pw));
+                m_cur[g] = mnew[g];
+                tg_p[r * 32u + lane] = half(pw);
+                if (lane == 0u) tg_alpha[r] = al[g];
+            }
+        } else {
+            const uint32_t kp_l = k0 + lane;
+            #pragma unroll
+            for (uint32_t g = 0u; g < ROWS_PER_WAVE; ++g) {
+                const uint32_t r = wave * ROWS_PER_WAVE + g;
+                const uint32_t tok = t0 + r / gqa;
+                const uint32_t pos = start_pos + tok;
+                const uint32_t row_lo = (window != 0u && pos + 1u > window) ? (pos + 1u - window) : 0u;
+                const bool vld = (r < active_rows) && (tok < m_tokens) && (lane < tile_len) && (kp_l <= pos) && (kp_l >= row_lo);
+                const float sv = vld ? (tg_s[r * 32u + lane] * scale_log2) : -INFINITY;
+                const float m_new = fmax(m_cur[g], simd_max(sv));
+                const bool live = (m_new != -INFINITY);
+                const float alpha = live ? exp2(m_cur[g] - m_new) : 1.0f;
+                const float pw = live ? exp2(sv - m_new) : 0.0f;
+                l_cur[g] = fma(l_cur[g], alpha, simd_sum(pw));
+                m_cur[g] = m_new;
+                tg_p[r * 32u + lane] = half(pw);
+                if (lane == 0u) tg_alpha[r] = alpha;
+            }
+        }
+
+        kv_loader.store_v(tid, tg_kv);
+        if (k0 + 32u < c1) kv_loader.resolve_meta(k0 + 32u, c1, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint16_t i = 0u; i < PV_CAP; ++i) {
+            if (pv_cT.is_valid_element(i)) pv_cT[i] *= tg_alpha[pv_lm[i]];
+        }
+        pv_op.run(tP, tV, pv_cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+#endif // HIX2_METAL_HAS_NAX
+
 } // namespace hix2_metal

@@ -1227,6 +1227,299 @@ static inline void glimmer_attn_tiled_sub64(
     }
 }
 
+#if HIX2_METAL_HAS_NAX
+template <bool KvInt8, bool SplitK, uint32_t SG>
+static inline void glimmer_attn_tiled_nax_sub32(
+    constant Hix2GlimmerAttnArgs& a,
+    uint32_t t0,
+    uint32_t kvh,
+    uint32_t split,
+    uint32_t tid,
+    threadgroup hix2_metal::NaxFa32x32D128Smem& sm) {
+    if (a.head_dim != kGTHd || a.n_kv == 0u) return;
+    const uint32_t G = a.n_q / a.n_kv;
+    if (G == 0u || (32u % G) != 0u) return;
+    constexpr uint32_t THREADS = SG * 32u;
+    constexpr uint32_t ROWS_PER_WAVE = 32u / SG;
+    constexpr uint32_t PV_CAP = (32u * 128u) / THREADS;
+
+    const uint32_t BQ = 32u / G;
+    const uint32_t M = a.m_tokens;
+    if (t0 >= M || kvh >= a.n_kv) return;
+    const uint32_t ns = (SplitK && a.n_splits > 1u) ? a.n_splits : 1u;
+    if (SplitK && split >= ns) return;
+
+    const uint32_t start_pos = a.start_pos;
+    const uint32_t window = a.window;
+    const uint32_t ring = (a.kv_ring_slots != 0u) ? a.kv_ring_slots : window;
+    const uint32_t first_pos = start_pos + t0;
+    const uint32_t last_tok = ((t0 + BQ < M) ? (t0 + BQ) : M) - 1u;
+    const uint32_t kv_hi = start_pos + last_tok;
+    const uint32_t kv_lo = (window != 0u && first_pos + 1u > window) ? (first_pos + 1u - window) : 0u;
+    const uint32_t ntok = min(BQ, M - t0);
+    const uint32_t active_rows = ntok * G;
+
+    uint32_t c0 = kv_lo;
+    uint32_t c1 = kv_hi + 1u;
+    if constexpr (SplitK) {
+        const uint32_t len = (kv_hi >= kv_lo) ? (kv_hi - kv_lo + 1u) : 0u;
+        uint32_t chunk = (len + ns - 1u) / ns;
+        chunk = (chunk + 31u) & ~31u;
+        c0 = kv_lo + split * chunk;
+        c1 = min(kv_hi + 1u, c0 + chunk);
+    }
+
+    device const uint16_t* q_base = reinterpret_cast<device const uint16_t*>(a.q_va);
+    for (uint32_t i = tid; i < 32u * 16u; i += THREADS) {
+        const uint32_t row = i >> 4;
+        const uint32_t ch = i & 15u;
+        const uint32_t tk = t0 + row / G;
+        const uint32_t qh = kvh * G + row % G;
+        reinterpret_cast<threadgroup uint4*>(sm.tg_q)[i] = (tk < M)
+            ? *reinterpret_cast<device const uint4*>(q_base + (uint64_t(tk) * a.n_q + qh) * 128u + ch * 8u)
+            : uint4(0u);
+    }
+
+    constexpr auto pv_desc = mpp::tensor_ops::matmul2d_descriptor(
+        32, 128, 32, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<pv_desc, metal::execution_simdgroups<int(SG)>> pv_op;
+    using TgMat = metal::tensor<threadgroup half, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    auto pv_cT = pv_op.template get_destination_cooperative_tensor<TgMat, TgMat, float>();
+    uint8_t pv_lm[PV_CAP];
+    #pragma unroll
+    for (uint16_t i = 0u; i < PV_CAP; ++i) {
+        if (pv_cT.is_valid_element(i)) {
+            pv_cT[i] = 0.0f;
+            pv_lm[i] = uint8_t(pv_cT.get_multidimensional_index(i)[1]);
+        } else {
+            pv_lm[i] = 0u;
+        }
+    }
+
+    const uint64_t pool_recs = uint64_t(a.n_kv) * a.page_size;
+    device const int32_t* bt = reinterpret_cast<device const int32_t*>(a.block_table_va);
+    const float scale_log2 = rsqrt(128.0f) * HIX2_LOG2E;
+    float m_cur[ROWS_PER_WAVE];
+    float l_cur[ROWS_PER_WAVE];
+
+    if constexpr (!KvInt8) {
+        constexpr uint32_t V_LOADS = (32u * 16u) / THREADS;
+        const uint64_t pool_stride = pool_recs * 128u;
+        const uint64_t kh_off = uint64_t(kvh) * a.page_size * 128u;
+        device const uint16_t* kv_pool = reinterpret_cast<device const uint16_t*>(a.kv_pool_va);
+        struct Fp16KvLoader {
+            device const uint16_t* kv_pool;
+            device const int32_t* bt;
+            uint32_t page_size, window, ring;
+            uint64_t pool_stride, kh_off;
+            threadgroup uint64_t* tg_koff;
+            uint64_t koff_r[V_LOADS];
+            uint32_t ch_r[V_LOADS];
+            bool ok_r[V_LOADS];
+            uint4 vreg[V_LOADS];
+
+            inline void resolve_meta(uint32_t k0, uint32_t c1_lim, uint32_t t) {
+                if (t < 32u) {
+                    const uint32_t kp = k0 + t;
+                    uint64_t koff = 0ull;
+                    if (kp < c1_lim) {
+                        const uint32_t eff = (window != 0u) ? (kp % ring) : kp;
+                        const uint32_t blk = uint32_t(bt[eff / page_size]);
+                        koff = uint64_t(blk) * 2u * pool_stride + kh_off + uint64_t(eff % page_size) * 128u;
+                    }
+                    tg_koff[t] = koff;
+                }
+            }
+            inline void load_k(uint32_t, uint32_t tile_len, uint32_t t, threadgroup half* dst) {
+                #pragma unroll
+                for (uint32_t j = 0u; j < V_LOADS; ++j) {
+                    const uint32_t idx = t + j * THREADS;
+                    const uint32_t kr = idx >> 4;
+                    ch_r[j] = idx & 15u;
+                    ok_r[j] = (kr < tile_len);
+                    koff_r[j] = ok_r[j] ? tg_koff[kr] : 0ull;
+                    reinterpret_cast<threadgroup uint4*>(dst)[idx] = ok_r[j]
+                        ? *reinterpret_cast<device const uint4*>(kv_pool + koff_r[j] + ch_r[j] * 8u) : uint4(0u);
+                }
+            }
+            inline void prefetch_v(uint32_t) {
+                #pragma unroll
+                for (uint32_t j = 0u; j < V_LOADS; ++j) {
+                    vreg[j] = ok_r[j]
+                        ? *reinterpret_cast<device const uint4*>(kv_pool + koff_r[j] + pool_stride + ch_r[j] * 8u) : uint4(0u);
+                }
+            }
+            inline void store_v(uint32_t t, threadgroup half* dst) {
+                #pragma unroll
+                for (uint32_t j = 0u; j < V_LOADS; ++j) {
+                    reinterpret_cast<threadgroup uint4*>(dst)[t + j * THREADS] = vreg[j];
+                }
+            }
+        };
+        // Reuse tg_m (128 B) + tg_l (128 B) as tg_koff[32] (256 B) during loop.
+        Fp16KvLoader loader{kv_pool, bt, a.page_size, window, ring, pool_stride, kh_off,
+                            reinterpret_cast<threadgroup uint64_t*>(sm.tg_m), {}, {}, {}, {}};
+        hix2_metal::nax_fa_32x32_d128_loop<SG>(
+            c0, c1, t0, M, start_pos, window, G, active_rows, scale_log2, tid,
+            sm.tg_q, sm.tg_kv, sm.tg_s, sm.tg_p, sm.tg_alpha, loader, m_cur, l_cur, pv_cT, pv_lm);
+    } else {
+        constexpr uint64_t kRecBytes = 144ull;
+        constexpr uint32_t I8_LOADS = 256u / THREADS; // 1 for SG=8, 2 for SG=4
+        device const uint8_t* kv_pool = reinterpret_cast<device const uint8_t*>(a.kv_pool_va);
+        struct I8KvLoader {
+            device const uint8_t* kv_pool;
+            device const int32_t* bt;
+            uint32_t page_size, window, ring;
+            uint64_t pool_recs, kvh;
+            uint64_t v_idx[I8_LOADS];
+            bool ok_r[I8_LOADS];
+            uint32_t vwords[I8_LOADS][8];
+
+            inline void resolve_meta(uint32_t, uint32_t, uint32_t) {}
+            inline void load_k(uint32_t k0, uint32_t tile_len, uint32_t t, threadgroup half* dst) {
+                #pragma unroll
+                for (uint32_t j = 0u; j < I8_LOADS; ++j) {
+                    const uint32_t idx = t + j * THREADS;
+                    const uint32_t key = idx >> 3;
+                    const uint32_t oct = idx & 7u;
+                    const uint32_t grp = oct >> 1;
+                    ok_r[j] = (key < tile_len);
+                    uint32_t words[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+                    v_idx[j] = 0ull;
+                    if (ok_r[j]) {
+                        const uint32_t kp = k0 + key;
+                        const uint32_t eff = (window != 0u) ? (kp % ring) : kp;
+                        const uint32_t blk = uint32_t(bt[eff / page_size]);
+                        const uint32_t sl = eff % page_size;
+                        const uint64_t k_rec_idx = uint64_t(blk) * 2u * pool_recs + kvh * page_size + sl;
+                        v_idx[j] = k_rec_idx + pool_recs;
+                        device const uint8_t* rec = kv_pool + k_rec_idx * kRecBytes;
+                        const uint32_t meta = *reinterpret_cast<device const uint32_t*>(rec + 128u + grp * 4u);
+                        const uint4 qv = *reinterpret_cast<device const uint4*>(rec + oct * 16u);
+                        float sc = 0.0f, zp = 0.0f;
+                        hix2_unpack_h2_word(meta, sc, zp);
+                        glimmer_unpack_i8_u32x4(qv, sc, zp, words);
+                    }
+                    threadgroup uint32_t* k_dst = reinterpret_cast<threadgroup uint32_t*>(dst + key * 128u + oct * 16u);
+                    #pragma unroll
+                    for (uint32_t w = 0u; w < 8u; ++w) k_dst[w] = words[w];
+                }
+            }
+            inline void prefetch_v(uint32_t t) {
+                #pragma unroll
+                for (uint32_t j = 0u; j < I8_LOADS; ++j) {
+                    const uint32_t idx = t + j * THREADS;
+                    const uint32_t oct = idx & 7u;
+                    const uint32_t grp = oct >> 1;
+                    if (ok_r[j]) {
+                        device const uint8_t* rec = kv_pool + v_idx[j] * kRecBytes;
+                        const uint32_t meta = *reinterpret_cast<device const uint32_t*>(rec + 128u + grp * 4u);
+                        const uint4 qv = *reinterpret_cast<device const uint4*>(rec + oct * 16u);
+                        float sc = 0.0f, zp = 0.0f;
+                        hix2_unpack_h2_word(meta, sc, zp);
+                        glimmer_unpack_i8_u32x4(qv, sc, zp, vwords[j]);
+                    } else {
+                        #pragma unroll
+                        for (uint32_t w = 0u; w < 8u; ++w) vwords[j][w] = 0u;
+                    }
+                }
+            }
+            inline void store_v(uint32_t t, threadgroup half* dst) {
+                #pragma unroll
+                for (uint32_t j = 0u; j < I8_LOADS; ++j) {
+                    const uint32_t idx = t + j * THREADS;
+                    const uint32_t key = idx >> 3;
+                    const uint32_t oct = idx & 7u;
+                    threadgroup uint32_t* v_dst = reinterpret_cast<threadgroup uint32_t*>(dst + key * 128u + oct * 16u);
+                    #pragma unroll
+                    for (uint32_t w = 0u; w < 8u; ++w) v_dst[w] = vwords[j][w];
+                }
+            }
+        } loader{kv_pool, bt, a.page_size, window, ring, pool_recs, uint64_t(kvh), {}, {}, {}};
+        hix2_metal::nax_fa_32x32_d128_loop<SG>(
+            c0, c1, t0, M, start_pos, window, G, active_rows, scale_log2, tid,
+            sm.tg_q, sm.tg_kv, sm.tg_s, sm.tg_p, sm.tg_alpha, loader, m_cur, l_cur, pv_cT, pv_lm);
+    }
+
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    #pragma unroll
+    for (uint32_t g = 0u; g < ROWS_PER_WAVE; ++g) {
+        const uint32_t r = wave * ROWS_PER_WAVE + g;
+        if (lane == 0u) {
+            if constexpr (SplitK) {
+                sm.tg_m[r] = (m_cur[g] == -INFINITY) ? -INFINITY : (m_cur[g] * hix2_metal::kNaxFaLn2);
+                sm.tg_l[r] = l_cur[g];
+            } else {
+                sm.tg_alpha[r] = (l_cur[g] > 0.0f) ? (1.0f / l_cur[g]) : 0.0f;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if constexpr (SplitK) {
+        device float* partial = reinterpret_cast<device float*>(a.partial_va);
+        for (uint32_t r = tid; r < active_rows; r += THREADS) {
+            const uint32_t tok = t0 + r / G;
+            const uint32_t head = kvh * G + r % G;
+            device float* po = partial + ((uint64_t(tok) * a.n_q + head) * ns + split) * 130u;
+            po[0] = sm.tg_m[r];
+            po[1] = sm.tg_l[r];
+        }
+        #pragma unroll
+        for (uint16_t i = 0u; i < PV_CAP; ++i) {
+            if (!pv_cT.is_valid_element(i)) continue;
+            auto cd = pv_cT.get_multidimensional_index(i);
+            const uint32_t r = uint32_t(cd[1]), d = uint32_t(cd[0]);
+            const uint32_t tok = t0 + r / G;
+            if (tok >= M) continue;
+            const uint32_t head = kvh * G + r % G;
+            device float* po = partial + ((uint64_t(tok) * a.n_q + head) * ns + split) * 130u;
+            po[2u + d] = pv_cT[i];
+        }
+    } else {
+        device const uint16_t* gate = reinterpret_cast<device const uint16_t*>(a.gate_va);
+        device uint16_t* out = reinterpret_cast<device uint16_t*>(a.out_va);
+        #pragma unroll
+        for (uint16_t i = 0u; i < PV_CAP; ++i) {
+            if (!pv_cT.is_valid_element(i)) continue;
+            auto cd = pv_cT.get_multidimensional_index(i);
+            const uint32_t r = uint32_t(cd[1]), d = uint32_t(cd[0]);
+            const uint32_t tok = t0 + r / G;
+            if (tok >= M) continue;
+            const uint32_t head = kvh * G + r % G;
+            const uint64_t off = (uint64_t(tok) * a.n_q + head) * 128u + d;
+            float val = hix2_round_f16_f(pv_cT[i] * sm.tg_alpha[r]);
+            if (gate != nullptr) val *= glimmer_sigmoid_f32(hix2_h_bits2f(gate[off]));
+            out[off] = hix2_f2h_bits(val);
+        }
+    }
+}
+
+template <bool KvInt8, bool SplitK, uint32_t TileRows, uint32_t SG>
+static inline void glimmer_attn_tiled_nax_dispatch(
+    constant Hix2GlimmerAttnArgs& a,
+    uint3 tg_id,
+    uint32_t tid,
+    threadgroup hix2_metal::NaxFa32x32D128Smem& sm) {
+    if (a.n_kv == 0u) return;
+    const uint32_t G = a.n_q / a.n_kv;
+    if (G == 0u || (32u % G) != 0u) return;
+    const uint32_t bq32 = 32u / G;
+    const uint32_t bq64 = bq32 * 2u;
+    const uint32_t split = SplitK ? tg_id.z : 0u;
+    const uint32_t n_sub = (TileRows == 128u) ? 4u : 2u;
+    const uint32_t t_base = tg_id.x * (bq64 * ((TileRows == 128u) ? 2u : 1u));
+    for (uint32_t s = 0u; s < n_sub; ++s) {
+        const uint32_t t_cur = t_base + s * bq32;
+        if (t_cur >= a.m_tokens) break;
+        if (s > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        glimmer_attn_tiled_nax_sub32<KvInt8, SplitK, SG>(a, t_cur, tg_id.y, split, tid, sm);
+    }
+}
+#endif // HIX2_METAL_HAS_NAX
+
+#if !HIX2_METAL_HAS_NAX
 template <bool KvInt8, bool SplitK, uint32_t TileRows>
 static inline void glimmer_attn_tiled_dispatch(
     constant Hix2GlimmerAttnArgs& a,
@@ -1247,8 +1540,19 @@ static inline void glimmer_attn_tiled_dispatch(
         glimmer_attn_tiled_sub64<KvInt8, SplitK>(a, tg_id.x * bq64, tg_id.y, split, tid, sm);
     }
 }
+#endif // !HIX2_METAL_HAS_NAX
 
-#define HIX2_GLIMMER_TILED_KERNEL(NAME, KV_I8, SPLIT_K, TILE_ROWS) \
+#if HIX2_METAL_HAS_NAX
+#define HIX2_GLIMMER_TILED_KERNEL(NAME, KV_I8, SPLIT_K, TILE_ROWS, SG) \
+kernel void NAME( \
+    constant Hix2GlimmerAttnArgs& a [[buffer(0)]], \
+    uint3 tg_id [[threadgroup_position_in_grid]], \
+    uint3 t_id [[thread_position_in_threadgroup]]) { \
+    threadgroup hix2_metal::NaxFa32x32D128Smem sm; \
+    glimmer_attn_tiled_nax_dispatch<KV_I8, SPLIT_K, TILE_ROWS, SG>(a, tg_id, t_id.x, sm); \
+}
+#else
+#define HIX2_GLIMMER_TILED_KERNEL(NAME, KV_I8, SPLIT_K, TILE_ROWS, SG) \
 kernel void NAME( \
     constant Hix2GlimmerAttnArgs& a [[buffer(0)]], \
     uint3 tg_id [[threadgroup_position_in_grid]], \
@@ -1256,19 +1560,20 @@ kernel void NAME( \
     threadgroup GlimmerAttnTiledSmem sm; \
     glimmer_attn_tiled_dispatch<KV_I8, SPLIT_K, TILE_ROWS>(a, tg_id, t_id.x, sm); \
 }
+#endif
 
-HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_f16, false, false, 64u)
-HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_i8, true, false, 64u)
-HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_nowmma_f16, false, false, 64u)
-HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_nowmma_i8, true, false, 64u)
-HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_split_f16, false, true, 64u)
-HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_split_i8, true, true, 64u)
-HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_split_nowmma_f16, false, true, 64u)
-HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_split_nowmma_i8, true, true, 64u)
-HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_bq8_f16, false, false, 128u)
-HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_bq8_i8, true, false, 128u)
-HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_split_bq8_f16, false, true, 128u)
-HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_split_bq8_i8, true, true, 128u)
+HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_f16, false, false, 64u, 4u)
+HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_i8, true, false, 64u, 4u)
+HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_nowmma_f16, false, false, 64u, 8u)
+HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_nowmma_i8, true, false, 64u, 8u)
+HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_split_f16, false, true, 64u, 4u)
+HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_split_i8, true, true, 64u, 4u)
+HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_split_nowmma_f16, false, true, 64u, 8u)
+HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_split_nowmma_i8, true, true, 64u, 8u)
+HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_bq8_f16, false, false, 128u, 8u)
+HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_bq8_i8, true, false, 128u, 8u)
+HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_split_bq8_f16, false, true, 128u, 8u)
+HIX2_GLIMMER_TILED_KERNEL(hix2_glimmer_attn_tiled_split_bq8_i8, true, true, 128u, 8u)
 
 // ---------------------------------------------------------------------------
 // 7. SwiGLU: out[i] = silu(gate[i]) * up[i]

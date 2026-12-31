@@ -1771,7 +1771,8 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_qwen4_qsa_idx_ring_commit_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_idx_ring_commit_banked_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_idx_topk", .max_vgprs = "64", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_qwen4_qsa_idx_score_gemm", .max_vgprs = "128", .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        // RDNA1/2 BM=128xBN=128 (33.8 KiB LDS) already caps at 1 CTA/CU (4w/SIMD), so <=176 VGPRs is occupancy-neutral.
+        .{ .name = "hix2_qwen4_qsa_idx_score_gemm", .max_vgprs = if (is_rdna3) "128" else "176", .require_insns = &.{if (is_rdna3) WMMA_F16 else DOT4_I8}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_idx_score_decode_f16", .max_vgprs = "64", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_idx_topk_select", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_qwen4_qsa_attn_f16", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },

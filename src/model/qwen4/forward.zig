@@ -9308,9 +9308,10 @@ pub fn submitLayerQsa(
             (!rk.k.is_metal or (rk.k.qsa_idx_score_gemm.symbol_ptr != 0 and rk.k.qsa_idx_topk_select.symbol_ptr != 0));
         if (run_split_idx) {
             const idx_rdna2 = !rk.k.is_metal and hal.isRdna2GfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
-            const idx_bm: u32 = if (idx_rdna2) 64 else 32;
+            const idx_bm: u32 = if (idx_rdna2) 128 else 32;
             const idx_bn: u32 = if (idx_rdna2) 128 else 64;
-            const q_tile_cap: u32 = @intCast(types.qsa_score_tile_rows);
+            // Metal qsa_idx_score_gemm_f16 writes uint32_t (4 B); keep 128-row cap there.
+            const q_tile_cap: u32 = @intCast(if (rk.k.is_metal) types.qsa_score_tile_rows else types.qsa_u16_score_tile_rows);
             for (items, 0..) |it, bi| {
                 const toff: u64 = self.batch_tok_offs[bi];
                 const len_i: u32 = @intCast(it.tokens.len);

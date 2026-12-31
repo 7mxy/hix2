@@ -49,7 +49,10 @@ __device__ __forceinline__ uint16_t kir_nonneg_f32_to_u16(float v) {
 __device__ __forceinline__ uint32_t kir_qsa_u16_scratch_stride(
     uint32_t seq_len_total,
     uint32_t R) {
-    return ((seq_len_total / R) + 7u) & ~7u;
+    const uint32_t s = ((seq_len_total / R) + 7u) & ~7u;
+    // Pad exact multiples of 512 u16 (1 KiB; e.g. 128 KiB @ 256K ctx) by +64 u16
+    // (+128 B) to break power-of-2 DRAM channel aliasing across query rows.
+    return (s != 0u && (s & 511u) == 0u) ? (s + 64u) : s;
 }
 
 __device__ __forceinline__ void kir_qsa_lds_barrier() {

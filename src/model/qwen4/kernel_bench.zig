@@ -2445,7 +2445,7 @@ fn benchQsaGroup(
     {
         const idx_h: u32 = 4;
         const idx_d: u32 = 128;
-        const idx_bm: u32 = if (is_rdna3) 32 else 64;
+        const idx_bm: u32 = if (is_rdna3) 32 else 128;
         const idx_threads: u32 = if (is_rdna3) 128 else 256;
         const idx_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(idx_d))));
         const seq_cases = [_]u32{ 65536, 131072 };

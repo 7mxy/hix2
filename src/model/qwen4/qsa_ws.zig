@@ -543,7 +543,7 @@ pub fn runQsaLayerWorkingSet(
             const n_vis_max: u32 = @min(seq_len_total_i / i_comp, (it.pos_start + len_i) / i_comp);
             if (n_vis_max > max_sel) {
                 const idx_rdna2 = !self.k.is_metal and hal.isRdna2GfxTarget(self.device.gfxTarget(@intCast(rk0.dev_idx)));
-                const idx_bm: u32 = if (idx_rdna2) 64 else 32;
+                const idx_bm: u32 = if (idx_rdna2) 128 else 32;
                 const idx_bn: u32 = if (idx_rdna2) 128 else 64;
                 const is_metal_decode = self.k.is_metal and (len_i <= 8 or i_h != 4);
                 const score_grid: [3]u32 = if (is_metal_decode)

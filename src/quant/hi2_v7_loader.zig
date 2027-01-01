@@ -177,6 +177,12 @@ pub const Hi2V7Kernels = struct {
     gemv_p3tri_c18_sk8_m1_rpt2: ?hal.KernelDesc = null,
     gemv_p3tri_exp64_c6_sk8_m1_rpt2: ?hal.KernelDesc = null,
     gemv_p3tri_exp64_c17_sk8_m1_rpt2: ?hal.KernelDesc = null,
+    gemv_p3tri_c5_sk16_m1_rpt2: ?hal.KernelDesc = null,
+    gemv_p3tri_c6_sk16_m1_rpt2: ?hal.KernelDesc = null,
+    gemv_p3tri_c17_sk16_m1_rpt2: ?hal.KernelDesc = null,
+    gemv_p3tri_c18_sk16_m1_rpt2: ?hal.KernelDesc = null,
+    gemv_p3tri_exp64_c17_sk16_m1_rpt2: ?hal.KernelDesc = null,
+    gemv_plain8_dual_sk8_m1: ?hal.KernelDesc = null,
     gemm_w4nl_perm_wmma: ?hal.KernelDesc = null,
     gemm_mxfp_e2m1_k2_wmma: ?hal.KernelDesc = null,
     gemm_mxfp_e2m1_k3_wmma: ?hal.KernelDesc = null,
@@ -287,6 +293,12 @@ pub const Hi2V7Kernels = struct {
         const gemv_p3tri_c18_sk8_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_c18_sk8_m1_rpt2") catch null else null;
         const gemv_p3tri_exp64_c6_sk8_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_exp64_c6_sk8_m1_rpt2") catch null else null;
         const gemv_p3tri_exp64_c17_sk8_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_exp64_c17_sk8_m1_rpt2") catch null else null;
+        const gemv_p3tri_c5_sk16_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_c5_sk16_m1_rpt2") catch null else null;
+        const gemv_p3tri_c6_sk16_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_c6_sk16_m1_rpt2") catch null else null;
+        const gemv_p3tri_c17_sk16_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_c17_sk16_m1_rpt2") catch null else null;
+        const gemv_p3tri_c18_sk16_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_c18_sk16_m1_rpt2") catch null else null;
+        const gemv_p3tri_exp64_c17_sk16_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_exp64_c17_sk16_m1_rpt2") catch null else null;
+        const gemv_plain8_dual_sk8_m1 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_plain8_dual_sk8_m1") catch null else null;
         const moe_fwht_i8 = device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_fwht_i8") catch null;
         const moe_gemv_pair = device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair") catch null;
         const moe_gemv_pair_sk4 = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_sk4") catch null else null;
@@ -431,6 +443,12 @@ pub const Hi2V7Kernels = struct {
             .gemv_p3tri_c18_sk8_m1_rpt2 = gemv_p3tri_c18_sk8_m1_rpt2,
             .gemv_p3tri_exp64_c6_sk8_m1_rpt2 = gemv_p3tri_exp64_c6_sk8_m1_rpt2,
             .gemv_p3tri_exp64_c17_sk8_m1_rpt2 = gemv_p3tri_exp64_c17_sk8_m1_rpt2,
+            .gemv_p3tri_c5_sk16_m1_rpt2 = gemv_p3tri_c5_sk16_m1_rpt2,
+            .gemv_p3tri_c6_sk16_m1_rpt2 = gemv_p3tri_c6_sk16_m1_rpt2,
+            .gemv_p3tri_c17_sk16_m1_rpt2 = gemv_p3tri_c17_sk16_m1_rpt2,
+            .gemv_p3tri_c18_sk16_m1_rpt2 = gemv_p3tri_c18_sk16_m1_rpt2,
+            .gemv_p3tri_exp64_c17_sk16_m1_rpt2 = gemv_p3tri_exp64_c17_sk16_m1_rpt2,
+            .gemv_plain8_dual_sk8_m1 = gemv_plain8_dual_sk8_m1,
             .moe_fwht_i8 = moe_fwht_i8,
             .moe_gemv_pair = moe_gemv_pair,
             .moe_gemv_pair_sk4 = moe_gemv_pair_sk4,
@@ -1224,6 +1242,55 @@ pub fn launchMatmul(
     );
 }
 
+/// Launches a dual-output plain8 AoS M=1 GEMV (e.g. k_proj + v_proj sharing x_i8).
+/// Returns true if dispatched, false if caller should fall back to separate launches.
+pub fn tryLaunchDualPlain8M1(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: Hi2V7Kernels,
+    mat0: Hi2V7Mat,
+    mat1: Hi2V7Mat,
+    x_i8_va: u64,
+    x_sc_va: u64,
+    x_raw_va: u64,
+    out0_va: u64,
+    out1_va: u64,
+    out_f32: bool,
+    x_raw_f32: bool,
+    opts: hal.DispatchOpts,
+) !bool {
+    const dk = k.gemv_plain8_dual_sk8_m1 orelse return false;
+    if (k.is_metal) return false;
+    if (mat0.uniform_cid != abi.HIX2_HI2V7_CID_PLAIN8 or mat1.uniform_cid != abi.HIX2_HI2V7_CID_PLAIN8) return false;
+    if ((mat0.flags & abi.HIX2_HI2V7_FLAG_SOA) != 0 or (mat1.flags & abi.HIX2_HI2V7_FLAG_SOA) != 0) return false;
+    if (mat0.blk_k != 0 or mat1.blk_k != 0) return false;
+    if (mat0.rows != mat1.rows or mat0.cols != mat1.cols) return false;
+    if (mat0.rot_in != mat1.rot_in or mat0.col_seed != mat1.col_seed) return false;
+    if (mat0.rot_out != 1 or mat1.rot_out != 1) return false;
+    if ((mat0.rows % 16) != 0 or (mat0.cols % 16) != 0) return false;
+    if ((mat0.codes_va & 15) != 0 or (mat1.codes_va & 15) != 0 or (x_i8_va & 15) != 0) return false;
+    var flags: u32 = 0;
+    if (out_f32) flags |= abi.HIX2_HI2V7_OUT_F32_BIT;
+    if (x_raw_f32) flags |= abi.HIX2_HI2V7_X_RAW_F32_BIT;
+    const args = abi.Hix2Hi2V7DualMatmulArgs{
+        .x_i8_va = x_i8_va,
+        .x_sc_va = x_sc_va,
+        .x_raw_va = x_raw_va,
+        .desc0_va = mat0.desc_va,
+        .desc1_va = mat1.desc_va,
+        .out0_va = out0_va,
+        .out1_va = out1_va,
+        .m_tokens = 1,
+        .out0_stride = mat0.rows,
+        .out1_stride = mat1.rows,
+        .x_stride = mat0.cols,
+        .x_raw_stride = mat0.cols,
+        .flags = flags,
+    };
+    try device.submitKernelEx(q, dk, .{ mat0.rows / 16, 2, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+    return true;
+}
+
 /// Launches the matching HI2 v7 GEMV/GEMM kernel (plus optional `unrot_out_128` when `rot_out == 128`).
 /// For `OUTER_SVH` + `rot_out == 128` with `out_f32 == false`, keeps unscaled matmul output in `f32`
 /// inside `f32_scratch_va` (chunking tokens if needed) through `unrot_out_128(..., is_f32=1)` + row
@@ -1428,6 +1495,18 @@ pub fn launchMatmulWithScratch(
             const grid_x: u32 = mat.rows / 16;
             const prefer_sk8 = (grid_x >= cu_count * 10);
             const rpt2_ok = !is_soa and (mat.rows % 32) == 0;
+            // Derive SK=16 threshold from detected CU count (zero hardcoded GPU constants).
+            const prefer_sk16_rpt2 = rpt2_ok and ((mat.rows / 32) >= cu_count * 2);
+            const w3_opt: ?struct { kd: hal.KernelDesc, blk: u32, rpt: u32 } = if (prefer_sk16_rpt2 and mat.blk_k == 0) switch (mat.uniform_cid) {
+                5 => if (k.gemv_p3tri_c5_sk16_m1_rpt2) |wk| .{ .kd = wk, .blk = 512, .rpt = 2 } else null,
+                6 => if (k.gemv_p3tri_c6_sk16_m1_rpt2) |wk| .{ .kd = wk, .blk = 512, .rpt = 2 } else null,
+                17 => if (k.gemv_p3tri_c17_sk16_m1_rpt2) |wk| .{ .kd = wk, .blk = 512, .rpt = 2 } else null,
+                18 => if (k.gemv_p3tri_c18_sk16_m1_rpt2) |wk| .{ .kd = wk, .blk = 512, .rpt = 2 } else null,
+                else => null,
+            } else if (prefer_sk16_rpt2 and mat.blk_k == 64 and mat.uniform_cid == 17 and k.gemv_p3tri_exp64_c17_sk16_m1_rpt2 != null)
+                .{ .kd = k.gemv_p3tri_exp64_c17_sk16_m1_rpt2.?, .blk = 512, .rpt = 2 }
+            else
+                null;
             const rpt2_opt: ?hal.KernelDesc = if (rpt2_ok and mat.blk_k == 0) switch (mat.uniform_cid) {
                 5 => k.gemv_p3tri_c5_sk8_m1_rpt2,
                 6 => k.gemv_p3tri_c6_sk8_m1_rpt2,
@@ -1439,7 +1518,11 @@ pub fn launchMatmulWithScratch(
                 17 => k.gemv_p3tri_exp64_c17_sk8_m1_rpt2,
                 else => null,
             } else null;
-            if (rpt2_opt) |rk| {
+            if (w3_opt) |wk| {
+                kd = wk.kd;
+                block = .{ wk.blk, 1, 1 };
+                grid = .{ mat.rows / (16 * wk.rpt), 1, 1 };
+            } else if (rpt2_opt) |rk| {
                 kd = rk;
                 block = .{ 256, 1, 1 };
                 grid = .{ mat.rows / 32, 1, 1 };

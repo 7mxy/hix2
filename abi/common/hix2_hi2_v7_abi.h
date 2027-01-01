@@ -106,6 +106,22 @@ struct Hix2Hi2V7MatmulArgs {
     uint32_t _pad0;
 };
 
+struct Hix2Hi2V7DualMatmulArgs {
+    uint64_t x_i8_va;      /* shared int8_t[1, x_stride] post-FWHT quantized input */
+    uint64_t x_sc_va;      /* shared float[1] activation row scale */
+    uint64_t x_raw_va;     /* optional f16 or f32 [1, x_raw_stride] for OutlierStrip */
+    uint64_t desc0_va;     /* const Hix2Hi2V7Desc* for matrix 0 (e.g. k_proj) */
+    uint64_t desc1_va;     /* const Hix2Hi2V7Desc* for matrix 1 (e.g. v_proj) */
+    uint64_t out0_va;      /* uint16_t (f16) or float (f32) [1, out0_stride] */
+    uint64_t out1_va;      /* uint16_t (f16) or float (f32) [1, out1_stride] */
+    uint32_t m_tokens;     /* must be 1 */
+    uint32_t out0_stride;  /* 0 => desc0.r_total */
+    uint32_t out1_stride;  /* 0 => desc1.r_total */
+    uint32_t x_stride;     /* 0 => k_cols */
+    uint32_t x_raw_stride; /* 0 => k_cols */
+    uint32_t flags;        /* HIX2_HI2V7_USE_SLC_BIT | OUT_F32_BIT | X_RAW_F32_BIT */
+};
+
 struct Hix2Hi2V7DecodeI8Args {
     uint64_t desc_va;   /* const Hix2Hi2V7Desc* */
     uint64_t out_i8_va; /* int8_t[ns, k_cols] destination */

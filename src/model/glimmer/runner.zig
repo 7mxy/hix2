@@ -2002,8 +2002,26 @@ pub const Runner = struct {
                 };
                 try self.submitKernel(self.k.rmsnorm_fwht_quant_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &rn_fwht, .{ .barrier = true });
                 try self.launchMatPreQuanted(lw.q_proj, self.scratch.h_norm.va, self.scratch.q_buf.va, m_tokens, false, .{ .barrier = true });
-                try self.launchMatPreQuanted(lw.k_proj, self.scratch.h_norm.va, self.scratch.k_buf.va, m_tokens, false, .{ .barrier = false });
-                try self.launchMatPreQuanted(lw.v_proj, self.scratch.h_norm.va, self.scratch.v_buf.va, m_tokens, false, .{ .barrier = false });
+                const fused_kv = (m_tokens == 1 and lw.k_proj == .hi2v7 and lw.v_proj == .hi2v7) and
+                    try hi2_v7_loader.tryLaunchDualPlain8M1(
+                        self.device,
+                        self.q,
+                        self.k.hi2_v7.?,
+                        lw.k_proj.hi2v7,
+                        lw.v_proj.hi2v7,
+                        self.scratch.act_i8.va,
+                        self.scratch.act_sc.va,
+                        self.scratch.h_norm.va,
+                        self.scratch.k_buf.va,
+                        self.scratch.v_buf.va,
+                        false,
+                        false,
+                        .{ .barrier = false },
+                    );
+                if (!fused_kv) {
+                    try self.launchMatPreQuanted(lw.k_proj, self.scratch.h_norm.va, self.scratch.k_buf.va, m_tokens, false, .{ .barrier = false });
+                    try self.launchMatPreQuanted(lw.v_proj, self.scratch.h_norm.va, self.scratch.v_buf.va, m_tokens, false, .{ .barrier = false });
+                }
                 try self.launchMatPreQuanted(lw.gate_proj, self.scratch.h_norm.va, self.scratch.attn_gate.va, m_tokens, false, .{ .barrier = false });
             } else {
                 const in_rn = abi.Hix2GlimmerRmsNormArgs{

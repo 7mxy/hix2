@@ -1682,8 +1682,18 @@ pub const DeepSeek41Engine = struct {
                 if (device.gfxTarget(dev) != hal.parseGfxTarget("gfx1030")) joint24 = false;
             }
         }
+        const allow_tail_borrow = ds41_runner.allowTailBorrow(
+            cfg.max_active_seqs,
+            tp_world,
+            cfg.max_chunk,
+            backend_kind == .kfd_aql and w_ranks[0].quant_mode == .fitq2,
+            cfg.approx_prefill or (cfg.fitq2_request_depth and eff_kv_ring == 0 and
+                util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_PROMPT_TAIL") orelse "0")),
+            util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_TAIL_CONE") orelse "0"),
+        );
         const rcfg = ds41_runner.RunnerConfig{
             .fitq2_index_scratch = ds41_runner.fitq2IndexScratch(&mc, tp_world, w_ranks[0].quant_mode == .fitq2, backend_kind == .kfd_aql and device.gfxTarget(dev_indices[0]) == hal.parseGfxTarget("gfx1030"), eff_kv_ring, eff_kv_i8),
+            .allow_tail_borrow = allow_tail_borrow,
             .min_verify_logits_cap = computeMinVerifyLogitsCap(
                 cfg.fitq2_request_depth,
                 tp_world,

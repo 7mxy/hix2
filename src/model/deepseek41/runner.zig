@@ -60,6 +60,7 @@ pub const RunnerConfig = struct {
     enforce_zero_eager_decode: bool = false,
     min_verify_logits_cap: u32 = 1,
     fitq2_index_scratch: bool = false,
+    allow_tail_borrow: bool = true,
 };
 
 // The i8 scorer consumes persistent quantized keys and f32 scales. Only
@@ -91,6 +92,18 @@ pub fn resolveIndexerSubChunk(
     return mla_kvstream.deriveIndexerSubChunk(spec, Runner.maxCompressedLen(mc, max_seq_len), max_chunk, 0);
 }
 
+pub fn allowTailBorrow(
+    max_active_seqs: usize,
+    tp_world: usize,
+    max_chunk: u32,
+    is_kfd_fitq2: bool,
+    prompt_tail_enabled: bool,
+    tail_cone_enabled: bool,
+) bool {
+    return max_active_seqs >= 2 and tp_world == 4 and max_chunk == 4096 and
+        is_kfd_fitq2 and prompt_tail_enabled and tail_cone_enabled;
+}
+
 /// Whether `forwardSharedTails` / `pairedPrefixes` borrow `cand_mask_va + 320 MiB` (`704 MiB`).
 /// Restricted strictly to `max_seq_len == 262144` with `m == 4096` and `max_comp_len >= 262144`.
 pub fn candMaskNeedsTailBorrow(is_metal: bool, max_seq_len: u32, m: usize, max_comp_len: usize) bool {
@@ -114,6 +127,37 @@ pub fn candMaskAllocBytes(
     }
     if (compact_only) return 0;
     return m * max_comp_len;
+}
+
+/// Active `selected_slots` count derived from `mc.index_source_layer_ids_len`
+/// (conservatively `16` when unset), matching `config.indexSourceSlotForLayer`.
+pub fn activeIndexSourceSlots(mc: *const model_config.ModelConfig) usize {
+    if (mc.index_source_layer_ids_len == 0) return 16;
+    return @min(@as(usize, mc.index_source_layer_ids_len), 16);
+}
+
+/// True when every Engram layer executes strictly before `candidate_source_layer_id`
+/// and tail borrowing (`pairedPrefixes`) cannot interleave lanes across that boundary,
+/// so `cand_idx_va` and the Engram working buffers (`emb`, `kv`, `kv_shard`) are
+/// strictly disjoint in time and may share one arena allocation.
+pub fn canAliasEngramAndCand(
+    mc: *const model_config.ModelConfig,
+    has_engram: bool,
+    allow_tail_borrow: bool,
+    cand_idx_cap: usize,
+) bool {
+    if (!has_engram or allow_tail_borrow or cand_idx_cap == 0 or mc.candidate_source_layer_id < 0) return false;
+    const cand_src: u32 = @intCast(mc.candidate_source_layer_id);
+    if (mc.engram_layer_ids_len > 0) {
+        if (mc.engram_layer_ids_len > mc.engram_layer_ids.len) return false;
+        for (mc.engram_layer_ids[0..mc.engram_layer_ids_len]) |lid| {
+            if (lid >= cand_src) return false;
+        }
+        return true;
+    }
+    if (mc.engram_layer_mask == 0) return false;
+    const highest_engram: u32 = 63 - @as(u32, @clz(mc.engram_layer_mask));
+    return highest_engram < cand_src;
 }
 
 /// Derive the token sub-chunk size for fused mHC gates + pre_mix + rmsnorm so the
@@ -2950,9 +2994,13 @@ pub const Runner = struct {
         if (cand_mask_bytes > 0) {
             tot += cand_mask_bytes + 256; // cand_mask (per-rank runner scratch, not per-slot KvState)
         }
-        if (!is_metal and mc.candidate_source_layer_id >= 0 and mc.candidate_topk_blocks > 0 and mc.candidate_block_size > 0) {
-            const cand_cap = @min(max_comp_len, @as(usize, mc.candidate_topk_blocks) * @as(usize, mc.candidate_block_size));
-            tot += m * cand_cap * 4 + m * 4 + 512; // compact cand_idx + cand_cnt
+        const cand_idx_cap_est: usize = if (!is_metal and mc.candidate_source_layer_id >= 0 and mc.candidate_topk_blocks > 0 and mc.candidate_block_size > 0)
+            @min(max_comp_len, @as(usize, mc.candidate_topk_blocks) * @as(usize, mc.candidate_block_size))
+        else
+            0;
+        const cand_idx_bytes_est: usize = if (cand_idx_cap_est > 0) std.mem.alignForward(usize, m * cand_idx_cap_est * 4, 256) else 0;
+        if (cand_idx_cap_est > 0) {
+            tot += cand_idx_bytes_est + m * 4 + 512; // compact cand_idx + cand_cnt
         }
         tot += m * @as(usize, mc.head_dim) * 2 + 256; // comp_kv_stage_va for kv_i8 / rkv / ring
         if (!is_metal) {
@@ -2960,8 +3008,9 @@ pub const Runner = struct {
             tot += m * @as(usize, mc.indexer_n_heads) * @as(usize, mc.indexer_head_dim) + m * @as(usize, mc.indexer_n_heads) * 4 + 512; // q_idx_i8 + q_idx_sc
             tot += @as(usize, megakernel.MEGA_MAX_M) * @as(usize, megakernel.MEGA_MAX_CTAS) * 4 * 2 + 512; // mega argmax val/idx
         }
+        const sel_slots: usize = activeIndexSourceSlots(mc);
         const sel_alloc_rows: usize = computeSelAllocRows(m, @max(tp_world, 1));
-        tot += 16 * sel_alloc_rows * mc.indexer_budget * 4 + 4096; // selected_slots (padded to W * m_chunk)
+        tot += sel_slots * sel_alloc_rows * mc.indexer_budget * 4 + 4096; // selected_slots (padded to W * m_chunk)
         if (!is_metal and tp_world > 1) {
             const shard_rows = computeIdxSelShardRows(m, tp_world);
             tot += shard_rows * mc.indexer_budget * 4 + 256; // idx_sel_shard_va
@@ -2993,12 +3042,20 @@ pub const Runner = struct {
             tot += 8 * 512 * 512 * 2 + 256; // #307 mat_kv scratch (4 MiB/rank)
         }
         tot += verify_cap * 4 + 64 + 256; // next_tok
+        const alias_engram_cand = canAliasEngramAndCand(mc, has_engram, rcfg.allow_tail_borrow, cand_idx_cap_est);
         if (has_engram) {
             const n_hash_cols: usize = (@max(mc.engram_max_ngram_size, 2) - 1) * @max(mc.engram_n_heads, 1);
-            tot += m * n_hash_cols * @max(mc.engram_head_dim, 256) * 2 + 256; // engram_emb
-            tot += m * (hc + 1) * h * 2 + 256; // engram_kv
-            if (tp_world > 1) {
-                tot += m * (((hc + 1) * h) / @max(tp_world, 1) + 32) * 2 + 256; // engram_kv_shard
+            const engram_emb_est = std.mem.alignForward(usize, m * n_hash_cols * @max(mc.engram_head_dim, 256) * 2, 256);
+            const engram_kv_est = std.mem.alignForward(usize, m * (hc + 1) * h * 2, 256);
+            const engram_kv_shard_est: usize = if (tp_world > 1)
+                std.mem.alignForward(usize, m * (((hc + 1) * h) / @max(tp_world, 1) + 32) * 2, 256)
+            else
+                0;
+            const engram_total_est = engram_emb_est + engram_kv_est + engram_kv_shard_est;
+            if (alias_engram_cand) {
+                tot += @max(cand_idx_bytes_est, engram_total_est) - cand_idx_bytes_est + 256;
+            } else {
+                tot += engram_total_est + 768; // engram_emb + engram_kv + engram_kv_shard
             }
         }
         if (quant_mode == .fitq2) {
@@ -3007,7 +3064,7 @@ pub const Runner = struct {
                     o_tot_loc * (o_grp_in_sz + h) + (o_groups_loc + 2) * 512;
                 tot += per_layer * mc.num_hidden_layers;
             }
-            tot += fitq2_experts.Forward.scratchBytes(m, @intCast(tk), @intCast(h), mc.intermediate_size);
+            tot += fitq2_experts.Forward.scratchBytes(m, @intCast(tk), @intCast(h), @intCast(inter_loc));
             tot += denseFitq2ScratchBytes(m, @intCast(@max(max_k, o_grp_in)));
             if (!is_metal) tot += 12 * 1024 * 1024 + 256; // dense FITQ2 two-pass decoded int8 weight buffer
             if (has_engram) tot += denseFitq2ScratchBytes(m, mc.engram_head_dim * mc.engram_n_heads * (@max(mc.engram_max_ngram_size, 2) - 1));
@@ -3192,13 +3249,16 @@ pub const Runner = struct {
                 cand_idx_cap_u32 > 0 and
                 k.indexer_topk_radix != null and
                 k.indexer_score_i8_compact != null;
-            const cand_mask_bytes = candMaskAllocBytes(
-                is_metal,
-                cand_mask_compact_only,
-                rcfg.max_seq_len,
-                m,
-                max_comp_len,
-            );
+            const cand_mask_bytes = if (!rcfg.allow_tail_borrow and cand_mask_compact_only)
+                0
+            else
+                candMaskAllocBytes(
+                    is_metal,
+                    cand_mask_compact_only,
+                    rcfg.max_seq_len,
+                    m,
+                    max_comp_len,
+                );
             const scratch_bytes = estimateScratchBytesForInit(
                 &w_r.mc,
                 rcfg,
@@ -3225,7 +3285,7 @@ pub const Runner = struct {
             var arena = try VramArena.init(device, dev_i, scratch_bytes, mem_kind);
             errdefer arena.deinit(device);
             const fitq2_expert_forward = if (needs_fitq2_experts)
-                try fitq2_experts.Forward.init(&arena, fitq2_kernels.?, @intCast(m), @intCast(tk), @intCast(h), @intCast(inter))
+                try fitq2_experts.Forward.init(&arena, fitq2_kernels.?, @intCast(m), @intCast(tk), @intCast(h), @intCast(inter_loc))
             else
                 null;
             const fitq2_decode_stage = if (fitq2_decode_enabled)
@@ -3341,13 +3401,16 @@ pub const Runner = struct {
             const scores_elems: usize = @max(idx_sub_m * max_comp_len, @min(m, 8) * crs_scratch);
             const scores_va = (try arena.alloc(scores_elems * 4, 256)).va;
             const cand_mask_va: u64 = if (cand_mask_bytes > 0) (try arena.alloc(cand_mask_bytes, 256)).va else 0;
-            const cand_idx_va: u64 = if (cand_idx_cap_u32 > 0) (try arena.alloc(m * @as(usize, cand_idx_cap_u32) * 4, 256)).va else 0;
+            const alias_engram_cand = canAliasEngramAndCand(&w_r.mc, w_r.engram != null, rcfg.allow_tail_borrow, cand_idx_cap_u32);
+            const cand_idx_bytes: usize = if (cand_idx_cap_u32 > 0) std.mem.alignForward(usize, m * @as(usize, cand_idx_cap_u32) * 4, 256) else 0;
+            var cand_idx_va: u64 = if (cand_idx_cap_u32 > 0 and !alias_engram_cand) (try arena.alloc(cand_idx_bytes, 256)).va else 0;
             const cand_cnt_va: u64 = if (cand_idx_cap_u32 > 0) (try arena.alloc(m * 4, 256)).va else 0;
             const sel_alloc_rows: usize = computeSelAllocRows(m, w_ranks.len);
             const idx_sel_shard_rows: usize = if (!is_metal and w_ranks.len > 1) computeIdxSelShardRows(m, w_ranks.len) else 0;
             const idx_sel_shard_va: u64 = if (idx_sel_shard_rows > 0) (try arena.alloc(idx_sel_shard_rows * mc.indexer_budget * 4, 256)).va else 0;
-            var selected_slots: [16]u64 = undefined;
-            for (&selected_slots) |*slot| {
+            const n_sel_slots: usize = activeIndexSourceSlots(&w_r.mc);
+            var selected_slots: [16]u64 = @splat(0);
+            for (selected_slots[0..n_sel_slots]) |*slot| {
                 slot.* = (try arena.alloc(sel_alloc_rows * mc.indexer_budget * 4, 256)).va;
             }
             const o_va = (try arena.alloc(m * n_heads_loc * mc.head_dim * 2, 256)).va;
@@ -3437,20 +3500,40 @@ pub const Runner = struct {
                         engram_raw_sc_s[bi][es] = try ea.alloc(m * n_cols * tbl.n_scales, 256);
                     }
                 }
-                if (max_wkv_k > 0) {
-                    const emb_sl = try arena.alloc(m * max_wkv_k * 2, 256);
-                    engram_emb_va = emb_sl.va;
-                    engram_emb_size = emb_sl.size;
+                const emb_b: usize = if (max_wkv_k > 0) std.mem.alignForward(usize, m * max_wkv_k * 2, 256) else 0;
+                const kv_b: usize = std.mem.alignForward(usize, m * (hc + 1) * h * 2, 256);
+                const kv_sh_b: usize = if (w_ranks.len > 1) std.mem.alignForward(usize, m * (((hc + 1) * h) / w_ranks.len + 32) * 2, 256) else 0;
+                if (alias_engram_cand) {
+                    const cand_src: usize = @intCast(w_r.mc.candidate_source_layer_id);
+                    for (w_r.layers, 0..) |lay, li| {
+                        std.debug.assert(lay.engram == null or li < cand_src);
+                    }
+                    const shared = try arena.alloc(@max(cand_idx_bytes, emb_b + kv_b + kv_sh_b), 256);
+                    cand_idx_va = shared.va;
+                    if (emb_b > 0) {
+                        engram_emb_va = shared.va;
+                        engram_emb_size = emb_b;
+                    }
+                    engram_kv_va = shared.va + emb_b;
+                    if (kv_sh_b > 0) {
+                        engram_kv_shard_va = shared.va + emb_b + kv_b;
+                    }
+                } else {
+                    if (emb_b > 0) {
+                        const emb_sl = try arena.alloc(emb_b, 256);
+                        engram_emb_va = emb_sl.va;
+                        engram_emb_size = emb_sl.size;
+                    }
+                    engram_kv_va = (try arena.alloc(kv_b, 256)).va;
+                    if (kv_sh_b > 0) {
+                        engram_kv_shard_va = (try arena.alloc(kv_sh_b, 256)).va;
+                    }
                 }
                 if (engram_fitq_k > 0) {
                     engram_fitq2 = .{
                         .kernels = fitq2_kernels.?,
                         .scratch = try fitq2_projection.Scratch.alloc(&arena, @intCast(m), engram_fitq_k),
                     };
-                }
-                engram_kv_va = (try arena.alloc(m * (hc + 1) * h * 2, 256)).va;
-                if (w_ranks.len > 1) {
-                    engram_kv_shard_va = (try arena.alloc(m * (((hc + 1) * h) / w_ranks.len + 32) * 2, 256)).va;
                 }
                 engram_arena = ea;
             }
@@ -9859,6 +9942,7 @@ pub const Runner = struct {
                     for (inputs) |item| if (item.kv.ranks[ri].index_k_i8_vas[k] == 0) return false;
                 }
             }
+            if (rk.cand_mask_va == 0) return false;
         }
         // At 262K capacity we have a 1024 MiB dense candidate mask.
         // The 73,728-position guard limits writes to its first 288 MiB.
@@ -9974,7 +10058,7 @@ pub const Runner = struct {
         for (self.ranks, 0..) |*rk, ri| {
             if (rk.rank != ri or self.device.gfxTarget(rk.dev_idx) != hal.parseGfxTarget("gfx1030") or
                 rk.w.quant_mode != .fitq2 or rk.engram_arena == null or rk.w.fitq2_pager == null or
-                !rk.w.fitq2_pager.?.canUsePrefillDualStage()) return false;
+                !rk.w.fitq2_pager.?.canUsePrefillDualStage() or rk.cand_mask_va == 0) return false;
             var owner: ?usize = null;
             for (rk.w.layers[0..21]) |lay| {
                 if (lay.is_index_source) owner = lay.index_source_slot;
@@ -17913,6 +17997,100 @@ test "deepseek41 candMaskAllocBytes drops 1M-2M dense scratch on compact RDNA pa
     const compact = Runner.estimateScratchBytesForInit(&mc, rcfg1m, 4, 0, false, false, false, .fitq2, 0);
     try t.expectEqual(m2k * Runner.maxCompressedLen(&mc, 1_048_576) + 256, full - compact);
     try t.expect(full - compact >= 2 * 1024 * 1024 * 1024);
+
+    // 262K m=4096: allowTailBorrow=false gates off the 1024 MiB tail borrow region,
+    // and Forward.scratchBytes uses moe_inter_local instead of full intermediate_size.
+    try t.expect(!allowTailBorrow(1, 4, 4096, true, true, true));
+    try t.expect(!allowTailBorrow(4, 4, 4096, true, false, true));
+    try t.expect(!allowTailBorrow(4, 4, 4096, true, true, false));
+    try t.expect(allowTailBorrow(4, 4, 4096, true, true, true));
+    var mc262 = mc;
+    mc262.candidate_topk_blocks = 2048;
+    mc262.candidate_block_size = 8;
+    mc262.num_experts_per_tok = 6;
+    const rcfg4k: RunnerConfig = .{ .max_seq_len = 262_144, .max_chunk = 4096, .allow_tail_borrow = false };
+    const full4k = Runner.estimateScratchBytesForInit(&mc262, rcfg4k, 4, 0, false, false, false, .fitq2, null);
+    const compact4k = Runner.estimateScratchBytesForInit(&mc262, rcfg4k, 4, 0, false, false, false, .fitq2, 0);
+    try t.expectEqual(m4k * Runner.maxCompressedLen(&mc262, 262_144) + 256, full4k - compact4k);
+    try t.expect(full4k - compact4k > 1024 * 1024 * 1024);
+    try t.expect(fitq2_experts.Forward.scratchBytes(4096, 6, 5120, 2304) -
+        fitq2_experts.Forward.scratchBytes(4096, 6, 5120, 1152) > 64 * 1024 * 1024);
+}
+
+test "activeIndexSourceSlots and canAliasEngramAndCand reclaim scratch dynamically" {
+    const t = std.testing;
+    var mc = model_config.defaultsForArch(.deepseek41);
+    mc.hidden_size = 5120;
+    mc.num_attention_heads = 64;
+    mc.head_dim = 512;
+    mc.q_lora_rank = 1536;
+    mc.o_lora_rank = 512;
+    mc.intermediate_size = 2304;
+    mc.shared_expert_intermediate_size = 2304;
+    mc.n_routed_experts = 384;
+    mc.num_experts_per_tok = 6;
+    mc.hc_count = 4;
+    mc.indexer_budget = 512;
+    mc.kv_source_layer_ids_len = 1;
+    mc.kv_source_layer_ids[0] = 3;
+    mc.compress_ratios[3] = 1;
+    mc.candidate_source_layer_id = 20;
+    mc.candidate_topk_blocks = 2048;
+    mc.candidate_block_size = 8;
+    mc.engram_max_ngram_size = 4;
+    mc.engram_n_heads = 8;
+    mc.engram_head_dim = 256;
+
+    // activeIndexSourceSlots: 0 -> conservative 16, explicit len -> clamped [1..16].
+    mc.index_source_layer_ids_len = 0;
+    try t.expectEqual(@as(usize, 16), activeIndexSourceSlots(&mc));
+    mc.index_source_layer_ids_len = 8;
+    try t.expectEqual(@as(usize, 8), activeIndexSourceSlots(&mc));
+    const rcfg4k: RunnerConfig = .{ .max_seq_len = 262_144, .max_chunk = 4096, .allow_tail_borrow = false };
+    mc.index_source_layer_ids_len = 0;
+    const sel16 = Runner.estimateScratchBytesForInit(&mc, rcfg4k, 4, 0, false, false, false, .fitq2, 0);
+    mc.index_source_layer_ids_len = 8;
+    const sel8 = Runner.estimateScratchBytesForInit(&mc, rcfg4k, 4, 0, false, false, false, .fitq2, 0);
+    try t.expectEqual(@as(usize, 8) * computeSelAllocRows(4096, 4) * mc.indexer_budget * 4, sel16 - sel8);
+    try t.expectEqual(@as(usize, 64 * 1024 * 1024), sel16 - sel8);
+
+    // canAliasEngramAndCand: disjoint engram_layer_ids & mask vs overlapping / tail-borrow.
+    mc.engram_layer_ids_len = 2;
+    mc.engram_layer_ids[0] = 1;
+    mc.engram_layer_ids[1] = 14;
+    mc.engram_layer_mask = 0;
+    try t.expect(canAliasEngramAndCand(&mc, true, false, 16384));
+    try t.expect(!canAliasEngramAndCand(&mc, false, false, 16384));
+    try t.expect(!canAliasEngramAndCand(&mc, true, true, 16384));
+    try t.expect(!canAliasEngramAndCand(&mc, true, false, 0));
+
+    // Engram layer at or after candidate_source_layer_id disables aliasing.
+    mc.engram_layer_ids[1] = 20;
+    try t.expect(!canAliasEngramAndCand(&mc, true, false, 16384));
+
+    // Mask-only fallback respects highest set bit against candidate_source_layer_id.
+    mc.engram_layer_ids_len = 0;
+    mc.engram_layer_mask = (@as(u64, 1) << 1) | (@as(u64, 1) << 19);
+    try t.expect(canAliasEngramAndCand(&mc, true, false, 16384));
+    mc.engram_layer_mask = (@as(u64, 1) << 1) | (@as(u64, 1) << 20);
+    try t.expect(!canAliasEngramAndCand(&mc, true, false, 16384));
+    mc.engram_layer_mask = 0;
+    try t.expect(!canAliasEngramAndCand(&mc, true, false, 16384));
+
+    // Verify estimateScratchBytesForInit reflects the alias savings at 262K m=4096.
+    mc.engram_layer_ids_len = 2;
+    mc.engram_layer_ids[0] = 1;
+    mc.engram_layer_ids[1] = 14;
+    const rcfg4k_tb: RunnerConfig = .{ .max_seq_len = 262_144, .max_chunk = 4096, .allow_tail_borrow = true };
+    const no_alias = Runner.estimateScratchBytesForInit(&mc, rcfg4k_tb, 4, 0, false, true, false, .fitq2, 0);
+    const aliased = Runner.estimateScratchBytesForInit(&mc, rcfg4k, 4, 0, false, true, false, .fitq2, 0);
+    const cand_b = std.mem.alignForward(usize, 4096 * 16384 * 4, 256);
+    const n_hash_cols: usize = (@max(mc.engram_max_ngram_size, 2) - 1) * @max(mc.engram_n_heads, 1);
+    const emb_b = std.mem.alignForward(usize, 4096 * n_hash_cols * @max(mc.engram_head_dim, 256) * 2, 256);
+    const kv_b = std.mem.alignForward(usize, 4096 * (mc.hc_count + 1) * mc.hidden_size * 2, 256);
+    const kv_sh_b = std.mem.alignForward(usize, 4096 * (((mc.hc_count + 1) * mc.hidden_size) / 4 + 32) * 2, 256);
+    try t.expectEqual(@min(cand_b, emb_b + kv_b + kv_sh_b) + 512, no_alias - aliased);
+    try t.expect(no_alias - aliased >= 256 * 1024 * 1024);
 }
 
 test "computeRankSkewSummary identifies straggling MoE rank and ar2 wait spread" {

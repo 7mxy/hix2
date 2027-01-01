@@ -3501,8 +3501,18 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 target_spec: arch_spec.ArchSpec,
                 has_dspine2: bool,
             ) struct { kv: u64, scratch: u64, floor: u64 } {
+                const tail_cone_en = util_mod.env.parseBoolTrue(util_mod.env.getSlice("HIX2_DS41_FITQ2_TAIL_CONE") orelse "0");
+                const tail_borrow = ds41_runner.allowTailBorrow(
+                    4,
+                    tp_world,
+                    chk,
+                    !is_mtl and qm == .fitq2,
+                    true,
+                    tail_cone_en,
+                );
                 const rc = ds41_runner.RunnerConfig{
                     .fitq2_index_scratch = ds41_runner.fitq2IndexScratch(mc_ptr, tp_world, qm == .fitq2, !is_mtl and target_spec.id == .gfx1030, kv_res_toks, kv_i8_en),
+                    .allow_tail_borrow = tail_borrow,
                     .min_verify_logits_cap = if (tp_world == 4 and qm == .fitq2 and util_mod.env.parseBoolTrue(util_mod.env.getSlice("HIX2_DS41_FITQ2_JOINT24") orelse "0")) 24 else if (has_dspine2) 24 else 1,
                     .max_seq_len = max_s,
                     .max_chunk = chk,
@@ -3514,7 +3524,10 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 };
                 const bk: hal.BackendKind = if (is_mtl) .metal else .kfd_aql;
                 const kv = ds41_runner.KvState.estimateBytesForArch(mc_ptr, rc, target_spec, bk);
-                const scr = ds41_runner.Runner.estimateScratchBytesEx(mc_ptr, rc, tp_world, 0, is_mtl, engram_h, mtp_h, qm);
+                const compact_cand_est = !is_mtl and qm == .fitq2 and target_spec.supportsPortableSdot4() and
+                    mc_ptr.candidate_source_layer_id >= 0 and mc_ptr.candidate_topk_blocks > 0 and mc_ptr.candidate_block_size > 0 and
+                    util_mod.env.getDsv41I8IdxMode() != .off and !tail_borrow;
+                const scr = ds41_runner.Runner.estimateScratchBytesForInit(mc_ptr, rc, tp_world, 0, is_mtl, engram_h, mtp_h, qm, if (compact_cand_est) @as(usize, 0) else null);
                 return .{ .kv = kv, .scratch = scr, .floor = kv +| scr +| mtp_rt_b +| steer_b };
             }
         }.calc;

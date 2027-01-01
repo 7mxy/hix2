@@ -9123,9 +9123,10 @@ pub const Runner = struct {
         var did_ring_spotlight: bool = false;
 
         if (rkv.main_kv_is_rkv and (self.is_metal or head_dim <= 512)) {
+            const use_pf_sdot4 = (rkv.kv_mode == .hi2_8b and head_dim == 512 and mc.qk_rope_head_dim == 64 and slot_m > 8 and rk.k.sparse_mla_rkv_8b_pf_sdot4 != null);
             const rkv_mla_k = (switch (rkv.kv_mode) {
                 .hi2_8b => if (head_dim == 512 and mc.qk_rope_head_dim == 64)
-                    (if (slot_m > 8) (rk.k.sparse_mla_rkv_8b_pf_sdot4 orelse rk.k.sparse_mla_rkv_8b) else rk.k.sparse_mla_rkv_8b)
+                    (if (use_pf_sdot4) rk.k.sparse_mla_rkv_8b_pf_sdot4 else rk.k.sparse_mla_rkv_8b)
                 else
                     rk.k.sparse_mla_rkv_8b_gen,
                 .hi2_6b => rk.k.sparse_mla_rkv_6b,
@@ -9173,7 +9174,16 @@ pub const Runner = struct {
                 .sink_rows = @intCast(RKV_SINK_ROWS),
                 .pad0 = 0,
             };
-            try self.sub(rk, rkv_mla_k, .{ (n_heads_loc + 7) / 8, slot_m, eff_split_k }, .{ 256, 1, 1 }, rkv_args);
+            const use_pf_fa2 = !self.is_metal and use_pf_sdot4;
+            try self.sub(rk, rkv_mla_k, .{
+                if (use_pf_fa2) (n_heads_loc + 15) / 16 else (n_heads_loc + 7) / 8,
+                slot_m,
+                eff_split_k,
+            }, .{
+                if (use_pf_fa2) 512 else 256,
+                1,
+                1,
+            }, rkv_args);
             if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_rkv_pos });
             if (eff_split_k > 1) {
                 const red_args = abi.Hix2Ds41SparseMlaMqaArgs{

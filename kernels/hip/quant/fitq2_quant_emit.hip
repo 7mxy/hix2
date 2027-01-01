@@ -90,6 +90,26 @@ void hix2_fitq2_quant_a8_blk128(Hix2FitqQuantA8Blk128Args args) {
     hix2_kir::fitq2_quant_a8_blk128_impl(args);
 }
 
+extern "C" __global__ __launch_bounds__(256, 4)
+void hix2_fitq2_quant_a8_blk128_rot128_1d(Hix2FitqQuantA8Blk128Args args) {
+    hix2_kir::kir_quant_a8_blk128_rot128_fast_run<false>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4)
+void hix2_fitq2_quant_a8_blk128_rot128_2d(Hix2FitqQuantA8Blk128Args args) {
+    hix2_kir::kir_quant_a8_blk128_rot128_fast_run<true>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void hix2_fitq2_unrot_quant_a8_blk128_rot128_1d(Hix2FitqUnrotQuantA8Blk128Args args) {
+    hix2_kir::kir_unrot_quant_a8_blk128_rot128_run<false>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4)
+void hix2_fitq2_unrot_quant_a8_blk128_rot128_2d(Hix2FitqUnrotQuantA8Blk128Args args) {
+    hix2_kir::kir_unrot_quant_a8_blk128_rot128_run<true>(args);
+}
+
 __device__ __forceinline__ float fitq2_clamped_relu2_scalar(float v, float clamp_scale) {
     if (v <= 0.0f) return 0.0f;
     const float z = (clamp_scale > 0.0f) ? (clamp_scale * tanhf(v / clamp_scale)) : v;

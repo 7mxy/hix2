@@ -1932,8 +1932,8 @@ const MtpRankView = struct {
                 .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
                 ._pad = 0,
             };
-            const lds: u32 = if (proj.desc.rot_in > 1024) 16384 else 0;
-            try device.submitKernelEx(self.q, fk.quant_a8_blk128, .{ tokens, 1, 1 }, .{ 256, 1, 1 }, lds, std.mem.asBytes(&quant), null, opts);
+            const ql = fk.selectQuantA8Blk128(tokens, k, proj.desc.rot_in);
+            try device.submitKernelEx(self.q, ql.kd, ql.grid, ql.block, ql.lds, std.mem.asBytes(&quant), null, opts);
             if (patch_kind) |pk| {
                 try MtpRuntime.recordPatchTo(allocator, cap_patches, cap_graph, pk, patch_stage, @offsetOf(abi.Hix2FitqQuantA8Blk128Args, "x_va"));
             }

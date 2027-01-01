@@ -385,8 +385,8 @@ pub const Projection = struct {
             .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
             ._pad = 0,
         };
-        const lds: u32 = if (kernels.is_metal) 0 else if (self.desc.rot_in > 1024) 16384 else 0;
-        try device.submitKernelEx(q, kernels.quant_a8_blk128, .{ tokens, 1, 1 }, .{ 256, 1, 1 }, lds, std.mem.asBytes(&quant), null, opts);
+        const ql = kernels.selectQuantA8Blk128(tokens, k, self.desc.rot_in);
+        try device.submitKernelEx(q, ql.kd, ql.grid, ql.block, ql.lds, std.mem.asBytes(&quant), null, opts);
     }
 
     pub fn submitMatmul(

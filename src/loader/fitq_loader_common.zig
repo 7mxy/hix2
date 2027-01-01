@@ -1515,6 +1515,10 @@ pub const Fitq2Kernels = struct {
     has_metal_nax_twopass: bool = false,
     is_metal: bool = false,
     quant_a8_blk128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    quant_a8_blk128_rot128_1d: ?hal.KernelDesc = null,
+    quant_a8_blk128_rot128_2d: ?hal.KernelDesc = null,
+    unrot_quant_a8_blk128_rot128_1d: ?hal.KernelDesc = null,
+    unrot_quant_a8_blk128_rot128_2d: ?hal.KernelDesc = null,
     swiglu_quant_a8_blk128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     swiglu_quant_a8_blk128_128t: ?hal.KernelDesc = null,
     clamped_swiglu_quant_a8_blk128: ?hal.KernelDesc = null,
@@ -1712,6 +1716,10 @@ pub const Fitq2Kernels = struct {
         var fk: Fitq2Kernels = .{
             .loaded = true,
             .quant_a8_blk128 = try device.getKernel(mod, "hix2_fitq2_quant_a8_blk128"),
+            .quant_a8_blk128_rot128_1d = device.getKernel(mod, "hix2_fitq2_quant_a8_blk128_rot128_1d") catch null,
+            .quant_a8_blk128_rot128_2d = device.getKernel(mod, "hix2_fitq2_quant_a8_blk128_rot128_2d") catch null,
+            .unrot_quant_a8_blk128_rot128_1d = device.getKernel(mod, "hix2_fitq2_unrot_quant_a8_blk128_rot128_1d") catch null,
+            .unrot_quant_a8_blk128_rot128_2d = device.getKernel(mod, "hix2_fitq2_unrot_quant_a8_blk128_rot128_2d") catch null,
             .swiglu_quant_a8_blk128 = try device.getKernel(mod, "hix2_fitq2_swiglu_quant_a8_blk128"),
             .swiglu_quant_a8_blk128_128t = device.getKernel(mod, "hix2_fitq2_swiglu_quant_a8_blk128_128t") catch null,
             .clamped_swiglu_quant_a8_blk128 = device.getKernel(mod, "hix2_fitq2_clamped_swiglu_quant_a8_blk128") catch null,
@@ -1755,6 +1763,81 @@ pub const Fitq2Kernels = struct {
             } else |_| {}
         } else |_| {}
         return fk;
+    }
+
+    pub const QuantLaunch = struct {
+        kd: hal.KernelDesc,
+        grid: [3]u32,
+        block: [3]u32,
+        lds: u32,
+    };
+
+    /// Selects the zero-LDS rot_in in {1, 128} fast quant_a8_blk128 variant when available
+    /// (2D grid for low-M decode <= 64 rows, 1D grid for wider prefill), else the generic kernel.
+    pub fn selectQuantA8Blk128(
+        self: *const Fitq2Kernels,
+        tokens: u32,
+        k_cols: u32,
+        rot_in: u32,
+    ) QuantLaunch {
+        const k_blk = (k_cols + 127) / 128;
+        if (!self.is_metal and (rot_in <= 1 or rot_in == 128) and k_blk > 0) {
+            if (tokens <= 64) {
+                if (self.quant_a8_blk128_rot128_2d) |kd| {
+                    return .{
+                        .kd = kd,
+                        .grid = .{ (k_blk + 3) / 4, tokens, 1 },
+                        .block = .{ 128, 1, 1 },
+                        .lds = 0,
+                    };
+                }
+            }
+            if (self.quant_a8_blk128_rot128_1d) |kd| {
+                return .{
+                    .kd = kd,
+                    .grid = .{ tokens, 1, 1 },
+                    .block = .{ 256, 1, 1 },
+                    .lds = 0,
+                };
+            }
+        }
+        return .{
+            .kd = self.quant_a8_blk128,
+            .grid = .{ tokens, 1, 1 },
+            .block = .{ 256, 1, 1 },
+            .lds = if (self.is_metal) 0 else quantDynLdsBytes(rot_in),
+        };
+    }
+
+    /// Selects the fused zero-LDS unrot_out + quant_a8_blk128 variant when eligible.
+    pub fn selectUnrotQuantA8Blk128(
+        self: *const Fitq2Kernels,
+        tokens: u32,
+        k_cols: u32,
+        rot_out: u32,
+        rot_in: u32,
+    ) ?QuantLaunch {
+        const k_blk = (k_cols + 127) / 128;
+        if (self.is_metal or k_blk == 0 or rot_out > 128 or (rot_in > 1 and rot_in != 128)) return null;
+        if (tokens <= 64) {
+            if (self.unrot_quant_a8_blk128_rot128_2d) |kd| {
+                return .{
+                    .kd = kd,
+                    .grid = .{ (k_blk + 3) / 4, tokens, 1 },
+                    .block = .{ 128, 1, 1 },
+                    .lds = 0,
+                };
+            }
+        }
+        if (self.unrot_quant_a8_blk128_rot128_1d) |kd| {
+            return .{
+                .kd = kd,
+                .grid = .{ tokens, 1, 1 },
+                .block = .{ 256, 1, 1 },
+                .lds = 0,
+            };
+        }
+        return null;
     }
 
     pub fn load(
@@ -1828,4 +1911,57 @@ test "fitq_loader_common helpers: dir path, quantDynLdsBytes, v4 masks, selectGr
     try std.testing.expectEqual(@as(u64, 0x202), ck.selectGroupedKernel(true, true, 4).symbol_ptr);
     try std.testing.expectEqual(@as(u64, 0x101), ck.selectGroupedKernel(true, false, 5).symbol_ptr);
     try std.testing.expectEqual(@as(u64, 0x102), ck.selectGroupedKernel(false, true, 4).symbol_ptr);
+}
+
+test "Fitq2Kernels.selectQuantA8Blk128 and selectUnrotQuantA8Blk128" {
+    const mkDesc = struct {
+        fn d(id: u64) hal.KernelDesc {
+            var kd = std.mem.zeroes(hal.KernelDesc);
+            kd.symbol_ptr = id;
+            return kd;
+        }
+    }.d;
+    const fk: Fitq2Kernels = .{
+        .quant_a8_blk128 = mkDesc(0x10),
+        .quant_a8_blk128_rot128_1d = mkDesc(0x11),
+        .quant_a8_blk128_rot128_2d = mkDesc(0x12),
+        .unrot_quant_a8_blk128_rot128_1d = mkDesc(0x21),
+        .unrot_quant_a8_blk128_rot128_2d = mkDesc(0x22),
+    };
+    // Low-M rot_in in {0, 1, 128} picks 2D fast kernel (ceil(5120/128/4) = 10 CTAs/row)
+    const q8 = fk.selectQuantA8Blk128(8, 5120, 128);
+    try std.testing.expectEqual(@as(u64, 0x12), q8.kd.symbol_ptr);
+    try std.testing.expectEqual([3]u32{ 10, 8, 1 }, q8.grid);
+    try std.testing.expectEqual([3]u32{ 128, 1, 1 }, q8.block);
+    try std.testing.expectEqual(@as(u32, 0), q8.lds);
+
+    const q64_r0 = fk.selectQuantA8Blk128(64, 1280, 0);
+    try std.testing.expectEqual(@as(u64, 0x12), q64_r0.kd.symbol_ptr);
+    try std.testing.expectEqual([3]u32{ 3, 64, 1 }, q64_r0.grid);
+
+    // Wide prefill (> 64 rows) picks 1D fast kernel
+    const q512 = fk.selectQuantA8Blk128(512, 5120, 128);
+    try std.testing.expectEqual(@as(u64, 0x11), q512.kd.symbol_ptr);
+    try std.testing.expectEqual([3]u32{ 512, 1, 1 }, q512.grid);
+    try std.testing.expectEqual([3]u32{ 256, 1, 1 }, q512.block);
+
+    // rot_in > 128 falls back to generic kernel with dynamic LDS
+    const q256 = fk.selectQuantA8Blk128(8, 5120, 2048);
+    try std.testing.expectEqual(@as(u64, 0x10), q256.kd.symbol_ptr);
+    try std.testing.expectEqual(quantDynLdsBytes(2048), q256.lds);
+
+    // Metal always stays on generic kernel
+    var fk_m = fk;
+    fk_m.is_metal = true;
+    try std.testing.expectEqual(@as(u64, 0x10), fk_m.selectQuantA8Blk128(8, 5120, 128).kd.symbol_ptr);
+    try std.testing.expect(fk_m.selectUnrotQuantA8Blk128(8, 5120, 128, 128) == null);
+
+    // Fused unrot+quant selection
+    const uq8 = fk.selectUnrotQuantA8Blk128(8, 5120, 128, 128).?;
+    try std.testing.expectEqual(@as(u64, 0x22), uq8.kd.symbol_ptr);
+    try std.testing.expectEqual([3]u32{ 10, 8, 1 }, uq8.grid);
+    const uq512 = fk.selectUnrotQuantA8Blk128(512, 5120, 128, 1).?;
+    try std.testing.expectEqual(@as(u64, 0x21), uq512.kd.symbol_ptr);
+    try std.testing.expect(fk.selectUnrotQuantA8Blk128(8, 5120, 256, 128) == null);
+    try std.testing.expect(fk.selectUnrotQuantA8Blk128(8, 5120, 128, 256) == null);
 }

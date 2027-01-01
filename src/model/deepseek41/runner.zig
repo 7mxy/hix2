@@ -1241,6 +1241,7 @@ pub const Ds41Kernels = struct {
     mhc_pre_mix: hal.KernelDesc,
     mhc_combine: hal.KernelDesc,
     mhc_collapse: hal.KernelDesc,
+    mhc_combine_collapse: ?hal.KernelDesc = null,
     rope_partial: hal.KernelDesc,
     kv_window_store: hal.KernelDesc,
     compress_pool: hal.KernelDesc,
@@ -1479,6 +1480,7 @@ pub const Ds41Kernels = struct {
                 .mhc_gates_p1_gemm = "hix2_ds41_mhc_gates_p1_gemm",
                 .mhc_gates_p1_pre_mix = "hix2_ds41_mhc_gates_p1_pre_mix",
                 .gate_norm = "hix2_ds41_gate_norm",
+                .mhc_combine_collapse = "hix2_ds41_mhc_combine_collapse",
             }, .allow_missing);
             try kernel_bundle.loadOptionalInto(&out, device, mla_mod, .{
                 .indexer_score_bm32 = "hix2_ds41_indexer_score_bm32",
@@ -4689,11 +4691,59 @@ pub const Runner = struct {
         try self.sub(rk, rk.k.mhc_gates_p2, .{ m_tokens, 1, 1 }, .{ 32, 1, 1 }, args);
     }
 
+    fn canUseMhcCombineCollapse(
+        self: *const Runner,
+        rk: *const RankState,
+        gates_va: u64,
+        norm_w_va: u64,
+        h: u32,
+        res_f32: u32,
+    ) bool {
+        return !self.is_metal and !self.fitq2_greedy_order and res_f32 != 0 and h == 5120 and
+            rk.k.mhc_combine_collapse != null and
+            (rk.res_va & 15) == 0 and (rk.delta_va & 7) == 0 and
+            (gates_va & 15) == 0 and (norm_w_va & 7) == 0 and (rk.norm_out_va & 7) == 0;
+    }
+
+    fn submitMhcCombineCollapseChunked(
+        self: *Runner,
+        rk: *RankState,
+        gates_va: u64,
+        norm_w_va: u64,
+        w_is_bf16: bool,
+        m_tokens: u32,
+        hc: u32,
+        h: u32,
+        eps: f32,
+        res_f32: u32,
+    ) !void {
+        const sub_cap = deriveMhcNormSubChunk(rk.arch_spec_v, m_tokens, hc, h, res_f32 != 0);
+        const res_eb: u64 = 4;
+        var m0: u32 = 0;
+        while (m0 < m_tokens) : (m0 += sub_cap) {
+            const sm: u32 = @min(sub_cap, m_tokens - m0);
+            try self.sub(rk, rk.k.mhc_combine_collapse.?, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineCollapseArgs{
+                .res_va = rk.res_va + @as(u64, m0) * hc * h * res_eb,
+                .delta_va = rk.delta_va + @as(u64, m0) * h * 2,
+                .gates_va = gates_va + @as(u64, m0) * mhc_gates_cols * 4,
+                .norm_w_va = norm_w_va,
+                .out_va = rk.norm_out_va + @as(u64, m0) * h * 2,
+                .m_tokens = sm,
+                .hidden = h,
+                .w_is_bf16 = @intFromBool(w_is_bf16),
+                .res_is_f32 = res_f32,
+                .rms_eps = eps,
+                .pad0 = 0,
+            });
+        }
+    }
+
     fn submitShardedMhcGates(
         self: *Runner,
         li: usize,
         is_ffn: bool,
         do_combine_first: bool,
+        fuse_ffn_collapse: bool,
         cur_gates_vas: []const u64,
         out_gates_vas: []const u64,
         m_tokens: u32,
@@ -4703,24 +4753,49 @@ pub const Runner = struct {
         res_f32: u32,
         sinkhorn_iters: u32,
         hc_eps: f32,
-    ) !void {
+    ) !bool {
         const w = self.ranks.len;
         const m_chunk = computeIdxTokenShard(m_tokens, w, 0).m_chunk;
         const res_eb: u64 = if (res_f32 != 0) 4 else 2;
         var in_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
         var out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        var did_collapse = do_combine_first and is_ffn and fuse_ffn_collapse;
+        if (did_collapse) {
+            for (self.ranks, 0..) |*rk, ri| {
+                const lay = &rk.w.layers[li];
+                if (!self.canUseMhcCombineCollapse(rk, cur_gates_vas[ri], lay.ffn_norm_va, h, res_f32)) {
+                    did_collapse = false;
+                    break;
+                }
+            }
+        }
         for (self.ranks, 0..) |*rk, ri| {
             if (do_combine_first) {
-                const mhc_gy: u32 = if (self.is_metal) (h + 255) / 256 else (h + 511) / 512;
-                try self.sub(rk, rk.k.mhc_combine, .{ m_tokens, mhc_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
-                    .res_va = rk.res_va,
-                    .delta_va = rk.delta_va,
-                    .gates_va = cur_gates_vas[ri],
-                    .m_tokens = m_tokens,
-                    .hidden = h,
-                    .res_is_f32 = res_f32,
-                    .pad0 = 0,
-                });
+                if (did_collapse) {
+                    const lay = &rk.w.layers[li];
+                    try self.submitMhcCombineCollapseChunked(
+                        rk,
+                        cur_gates_vas[ri],
+                        lay.ffn_norm_va,
+                        lay.ffn_norm_is_bf16,
+                        m_tokens,
+                        hc,
+                        h,
+                        eps,
+                        res_f32,
+                    );
+                } else {
+                    const mhc_gy: u32 = if (self.is_metal) (h + 255) / 256 else (h + 511) / 512;
+                    try self.sub(rk, rk.k.mhc_combine, .{ m_tokens, mhc_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
+                        .res_va = rk.res_va,
+                        .delta_va = rk.delta_va,
+                        .gates_va = cur_gates_vas[ri],
+                        .m_tokens = m_tokens,
+                        .hidden = h,
+                        .res_is_f32 = res_f32,
+                        .pad0 = 0,
+                    });
+                }
             }
             const s = computeIdxTokenShard(m_tokens, w, ri);
             if (s.m_loc > 0) {
@@ -4752,6 +4827,7 @@ pub const Runner = struct {
             @as(usize, m_chunk) * mhc_gates_cols,
             self.tp_queues[0..w],
         );
+        return did_collapse;
     }
 
     const M1KernelSel = struct { kd: hal.KernelDesc, blk: [3]u32, row_div: u32 = 16 };
@@ -6162,7 +6238,8 @@ pub const Runner = struct {
                 .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
                 ._pad = 0,
             };
-            try self.device.submitKernelEx(rk.q, kernels.quant_a8_blk128, .{ tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qargs), null, .{ .barrier = ordered });
+            const ql = kernels.selectQuantA8Blk128(tokens, k, fm.desc.rot_in);
+            try self.device.submitKernelEx(rk.q, ql.kd, ql.grid, ql.block, ql.lds, std.mem.asBytes(&qargs), null, .{ .barrier = ordered });
         }
         if (phase == .quantize) return;
         if (phase != .rotate) {
@@ -10339,6 +10416,7 @@ pub const Runner = struct {
             cur_prev_gates_vas[ri] = rk.prev_gates_va;
         }
         var engram_wkv_prelaunched_li: ?usize = null;
+        var prev_attn_norm_fused = false;
         var ep_sample_toks: u32 = 0;
         if (parity_graph == null and span_mode == .full) {
             if (self.expert_profile_sampler) |*ep| {
@@ -10525,8 +10603,9 @@ pub const Runner = struct {
                 );
                 if (shard_mhc_attn) {
                     if (do_prof) try profTick.tick(self, &p_acc, 0, &t_ph, use_gpu_ts, all_ranks, &ts_len);
-                    try self.submitShardedMhcGates(
+                    _ = try self.submitShardedMhcGates(
                         li,
+                        false,
                         false,
                         false,
                         cur_gates_vas[0..self.ranks.len],
@@ -10540,6 +10619,8 @@ pub const Runner = struct {
                         mc.hc_eps,
                     );
                 }
+                const attn_norm_prefused = prev_attn_norm_fused;
+                prev_attn_norm_fused = false;
                 for (self.ranks, 0..) |*rk, ri| {
                     const patches_out: ?*std.ArrayList(DecodePatch) = if (parity_graph) |pg| &pg.ranks[ri].patches else null;
                     const active_graph: *const ?aql_graph.AqlGraph = if (parity_graph) |pg| &pg.ranks[ri].segs[if (ri == 0) cur_seg else 0] else &null_graph;
@@ -10675,7 +10756,9 @@ pub const Runner = struct {
                                 .has_prev = @intFromBool(has_prev),
                             });
                         } else {
-                            if (!attn_p1_pre_mix and !self.is_metal and res_f32 != 0 and h == 5120) {
+                            if (attn_norm_prefused) {
+                                // Already fused into previous layer's mhc_combine_collapse.
+                            } else if (!attn_p1_pre_mix and !self.is_metal and res_f32 != 0 and h == 5120) {
                                 try self.sub(rk, rk.k.mhc_collapse, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCollapseArgs{
                                     .res_va = sub_res_va,
                                     .prev_gates_va = if (has_prev) sub_prev_gates_va else 0,
@@ -11811,11 +11894,14 @@ pub const Runner = struct {
                     m_tokens,
                     self.ranks[0].mhc_gates_shard_va != 0,
                 );
+                var did_ffn_combine_collapse = false;
                 if (shard_mhc_ffn) {
-                    try self.submitShardedMhcGates(
+                    const want_ffn_fuse = !attn_ar_mhc_fused and self.ranks[0].w.quant_mode == .fitq2;
+                    did_ffn_combine_collapse = try self.submitShardedMhcGates(
                         li,
                         true,
                         !attn_ar_mhc_fused,
+                        want_ffn_fuse,
                         cur_gates_vas[0..self.ranks.len],
                         cur_prev_gates_vas[0..self.ranks.len],
                         m_tokens,
@@ -11964,7 +12050,9 @@ pub const Runner = struct {
                                 .has_prev = 1,
                             });
                         } else {
-                            if (!ffn_p1_pre_mix and !self.is_metal and res_f32 != 0 and h == 5120) {
+                            if (did_ffn_combine_collapse) {
+                                // Already fused into submitShardedMhcGates mhc_combine_collapse.
+                            } else if (!ffn_p1_pre_mix and !self.is_metal and res_f32 != 0 and h == 5120) {
                                 try self.sub(rk, rk.k.mhc_collapse, .{ sm, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCollapseArgs{
                                     .res_va = sub_res_va,
                                     .prev_gates_va = sub_gates_va,
@@ -13323,17 +13411,56 @@ pub const Runner = struct {
                 if (do_prof) try profTick.tick(self, &p_acc, 12, &t_ph, use_gpu_ts, all_ranks, &ts_len);
 
                 if (!ffn_ar_mhc_fused) {
-                    const mhc_gy = if (self.is_metal) (h + 255) / 256 else (h + 511) / 512;
-                    for (self.ranks, 0..) |*rk, ri| {
-                        try self.sub(rk, rk.k.mhc_combine, .{ m_tokens, mhc_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
-                            .res_va = rk.res_va,
-                            .delta_va = rk.delta_va,
-                            .gates_va = cur_prev_gates_vas[ri],
-                            .m_tokens = m_tokens,
-                            .hidden = h,
-                            .res_is_f32 = res_f32,
-                            .pad0 = 0,
-                        });
+                    var can_fuse_next = (li + 1 < layer_count) and tail_step == null and !taper and
+                        !steer_post_active and !capture_dspark_taps and self.d7_native == null and
+                        parity_graph == null and self.ranks[0].w.layers[li + 1].engram == null and
+                        self.ranks[0].w.quant_mode == .fitq2 and
+                        shouldShardMhcGates(
+                            self.is_metal,
+                            self.ranks.len,
+                            self.tp_group != null,
+                            false,
+                            m_tokens,
+                            self.ranks[0].mhc_gates_shard_va != 0,
+                        );
+                    if (can_fuse_next) {
+                        for (self.ranks, 0..) |*rk, ri| {
+                            const nlay = &rk.w.layers[li + 1];
+                            if (!self.canUseMhcCombineCollapse(rk, cur_prev_gates_vas[ri], nlay.attn_norm_va, h, res_f32)) {
+                                can_fuse_next = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (can_fuse_next) {
+                        for (self.ranks, 0..) |*rk, ri| {
+                            const nlay = &rk.w.layers[li + 1];
+                            try self.submitMhcCombineCollapseChunked(
+                                rk,
+                                cur_prev_gates_vas[ri],
+                                nlay.attn_norm_va,
+                                nlay.attn_norm_is_bf16,
+                                m_tokens,
+                                hc,
+                                h,
+                                eps,
+                                res_f32,
+                            );
+                        }
+                        prev_attn_norm_fused = true;
+                    } else {
+                        const mhc_gy = if (self.is_metal) (h + 255) / 256 else (h + 511) / 512;
+                        for (self.ranks, 0..) |*rk, ri| {
+                            try self.sub(rk, rk.k.mhc_combine, .{ m_tokens, mhc_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
+                                .res_va = rk.res_va,
+                                .delta_va = rk.delta_va,
+                                .gates_va = cur_prev_gates_vas[ri],
+                                .m_tokens = m_tokens,
+                                .hidden = h,
+                                .res_is_f32 = res_f32,
+                                .pad0 = 0,
+                            });
+                        }
                     }
                 }
             }

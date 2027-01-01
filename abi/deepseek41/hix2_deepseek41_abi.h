@@ -156,6 +156,20 @@ struct Hix2Ds41MhcCollapseArgs {
     uint32_t res_is_f32;
 };
 
+struct Hix2Ds41MhcCombineCollapseArgs {
+    uint64_t res_va;    /* f32[m_tokens, 4, hidden] updated in-place */
+    uint64_t delta_va;  /* uint16_t[m_tokens, hidden] (f16) */
+    uint64_t gates_va;  /* float[m_tokens, 24] */
+    uint64_t norm_w_va; /* uint16_t[hidden] (f16 or bf16) */
+    uint64_t out_va;    /* uint16_t[m_tokens, hidden] (f16) */
+    uint32_t m_tokens;
+    uint32_t hidden;
+    uint32_t w_is_bf16;
+    uint32_t res_is_f32;
+    float rms_eps;
+    uint32_t pad0;
+};
+
 struct Hix2Ds41RopeArgs {
     uint64_t x_va;         /* uint16_t[m_tokens, n_heads, head_dim] in-place */
     uint32_t m_tokens;
@@ -1201,6 +1215,7 @@ static_assert(sizeof(struct Hix2Ds41MhcGatesArgs) == 64, "Hix2Ds41MhcGatesArgs s
 static_assert(sizeof(struct Hix2Ds41MhcPreMixArgs) == 40, "Hix2Ds41MhcPreMixArgs size");
 static_assert(sizeof(struct Hix2Ds41MhcCombineArgs) == 40, "Hix2Ds41MhcCombineArgs size");
 static_assert(sizeof(struct Hix2Ds41MhcCollapseArgs) == 56, "Hix2Ds41MhcCollapseArgs size");
+static_assert(sizeof(struct Hix2Ds41MhcCombineCollapseArgs) == 64, "Hix2Ds41MhcCombineCollapseArgs size");
 static_assert(sizeof(struct Hix2Ds41RopeArgs) == 64, "Hix2Ds41RopeArgs size");
 static_assert(sizeof(struct Hix2Ds41KvWindowStoreArgs) == 32, "Hix2Ds41KvWindowStoreArgs size");
 static_assert(sizeof(struct Hix2Ds41CompressPoolArgs) == 32, "Hix2Ds41CompressPoolArgs size");

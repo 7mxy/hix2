@@ -338,4 +338,178 @@ __device__ __forceinline__ void kir_quant_a8_blk128_run(
         dyn_lds, out_w, out_sc_row, out_sum_row, k_cols, rot_in, true, tid);
 }
 
+// Fast blk128 quantization with 1-NR reciprocal (exact to <1 ULP across f16 range;
+// exact IEEE fallback outside [1e-20, 1e20]) and fused zero-LDS DPP16 reductions.
+__device__ __forceinline__ void kir_quantize_blk128_wave32_fast(
+    float (&v)[4],
+    G_PTR(uint32_t) out_w,
+    G_PTR(float) out_sc_row,
+    G_PTR(int32_t) out_sum_row,
+    uint32_t kb,
+    uint32_t col,
+    uint32_t k_cols,
+    uint32_t lane) {
+    float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    amax = wave_max_f32_dpp_asm(amax);
+
+    const float sc = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+    float inv = 0.0f;
+    if (amax > 1.0e-20f && amax < 1.0e20f) {
+#if defined(HIX2_RDNA)
+        float r = __builtin_amdgcn_rcpf(amax);
+        r = r * fmaf(-amax, r, 2.0f);
+        inv = 127.0f * r;
+#else
+        inv = 127.0f / amax;
+#endif
+    } else if (amax > 0.0f) {
+        inv = 127.0f / amax;
+    }
+
+    int32_t sum_loc = 0;
+    if (col < k_cols) {
+        const uint32_t q4 = hix2_pack_i8x4_from_f(v[0], v[1], v[2], v[3], inv);
+        out_w[col >> 2] = q4;
+        sum_loc = kir_dot4_i8(q4, 0x01010101u, 0);
+    }
+    sum_loc = wave_sum_i32<true>(sum_loc);
+
+    if (lane == 0u) {
+        out_sc_row[kb] = sc;
+        out_sum_row[kb] = sum_loc;
+    }
+}
+
+// Dedicated zero-LDS fast path for rot_in in {1, 128}.
+// Grid2D=false: grid=(n_rows, 1), block=256 (8 waves/CTA stride over k_blk).
+// Grid2D=true:  grid=(ceil(k_blk/4), n_rows), block=128 (4 waves/CTA, low-M decode).
+template <bool Grid2D, typename ArgsT>
+__device__ __forceinline__ void kir_quant_a8_blk128_rot128_fast_run(const ArgsT& args) {
+    const uint32_t row = Grid2D ? static_cast<uint32_t>(blockIdx.y) : static_cast<uint32_t>(blockIdx.x);
+    if (row >= args.n_rows) return;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t k_cols = args.k_cols;
+    const uint32_t k_blk = (k_cols + 127u) >> 7;
+    const uint32_t stride = (args.x_stride != 0u) ? args.x_stride : k_cols;
+    const bool apply_rot = (args.rot_in == 128u);
+
+    G_CPTR(uint16_t) xp = reinterpret_cast<G_CPTR(uint16_t)>(args.x_va) + static_cast<uint64_t>(row) * stride;
+    G_CPTR(uint32_t) sig = (apply_rot && args.sign_in_va != 0ull)
+        ? reinterpret_cast<G_CPTR(uint32_t)>(args.sign_in_va)
+        : nullptr;
+    G_PTR(uint32_t) out_w = reinterpret_cast<G_PTR(uint32_t)>(args.out_i8_va) +
+        (static_cast<uint64_t>(row) * k_cols >> 2);
+    G_PTR(float) out_sc_row = reinterpret_cast<G_PTR(float)>(args.out_sc_va) +
+        static_cast<uint64_t>(row) * k_blk;
+    G_PTR(int32_t) out_sum_row = reinterpret_cast<G_PTR(int32_t)>(args.out_sum_va) +
+        static_cast<uint64_t>(row) * k_blk;
+
+    if constexpr (Grid2D) {
+        const uint32_t kb = static_cast<uint32_t>(blockIdx.x) * 4u + wave;
+        if (kb >= k_blk) return;
+        const uint32_t col = kb * 128u + lane * 4u;
+        float v[4];
+        kir_load_unpacked_signed4(xp, sig, col, k_cols, apply_rot, v);
+        if (apply_rot) hix2_fwht_block_wave32_regs(v, lane, 128u);
+        kir_quantize_blk128_wave32_fast(v, out_w, out_sc_row, out_sum_row, kb, col, k_cols, lane);
+    } else {
+        for (uint32_t kb = wave; kb < k_blk; kb += 8u) {
+            const uint32_t col = kb * 128u + lane * 4u;
+            float v[4];
+            kir_load_unpacked_signed4(xp, sig, col, k_cols, apply_rot, v);
+            if (apply_rot) hix2_fwht_block_wave32_regs(v, lane, 128u);
+            kir_quantize_blk128_wave32_fast(v, out_w, out_sc_row, out_sum_row, kb, col, k_cols, lane);
+        }
+    }
+}
+
+// Fused zero-LDS unrot_out (rot_out in [1..128]) + exact f16 round-trip + quant_a8_blk128 (rot_in in {1, 128}).
+// Eliminates one launch, one global barrier, and one f16 VRAM round-trip when write_unrot == 0.
+template <bool Grid2D, typename ArgsT>
+__device__ __forceinline__ void kir_unrot_quant_a8_blk128_rot128_tile(
+    const ArgsT& args,
+    uint32_t row,
+    uint32_t kb,
+    uint32_t k_cols,
+    uint32_t k_blk,
+    uint32_t stride,
+    uint32_t lane) {
+    const uint32_t col = kb * 128u + lane * 4u;
+    const bool valid = (col + 3u < k_cols);
+    G_PTR(uint16_t) yp = reinterpret_cast<G_PTR(uint16_t)>(args.y_va) + static_cast<uint64_t>(row) * stride;
+    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (valid) {
+        const uint2 yv = kir_load_h4_bits(yp + col);
+        hix2_unpack_h2_word(yv.x, v[0], v[1]);
+        hix2_unpack_h2_word(yv.y, v[2], v[3]);
+    }
+    if (args.rot_out > 1u) {
+        hix2_fwht_block_wave32_regs(v, lane, args.rot_out);
+        if (args.out_signs_va != 0ull && valid) {
+            const uint32_t sw = reinterpret_cast<G_CPTR(uint32_t)>(args.out_signs_va)[col >> 5];
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) v[i] = hix2_apply_sign_word(v[i], sw, col + i);
+        }
+    }
+    // Exact f16 round-trip matches standalone unrot_out -> quant_a8_blk128 bit-for-bit.
+    uint16_t h[4] = {0u, 0u, 0u, 0u};
+    if (valid) {
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) h[i] = hix2_f2h_bits(v[i]);
+        if (args.write_unrot != 0u) {
+            uint2 pv;
+            pv.x = static_cast<uint32_t>(h[0]) | (static_cast<uint32_t>(h[1]) << 16);
+            pv.y = static_cast<uint32_t>(h[2]) | (static_cast<uint32_t>(h[3]) << 16);
+            *reinterpret_cast<G_PTR(uint2)>(yp + col) = pv;
+        }
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) v[i] = hix2_h_bits2f(h[i]);
+    } else {
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) v[i] = 0.0f;
+    }
+
+    const bool apply_rot_in = (args.rot_in == 128u);
+    if (apply_rot_in) {
+        if (args.sign_in_va != 0ull && valid) {
+            const uint32_t sw = reinterpret_cast<G_CPTR(uint32_t)>(args.sign_in_va)[col >> 5];
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) v[i] = hix2_apply_sign_word(v[i], sw, col + i);
+        }
+        hix2_fwht_block_wave32_regs(v, lane, 128u);
+    }
+
+    G_PTR(uint32_t) out_w = reinterpret_cast<G_PTR(uint32_t)>(args.out_i8_va) +
+        (static_cast<uint64_t>(row) * k_cols >> 2);
+    G_PTR(float) out_sc_row = reinterpret_cast<G_PTR(float)>(args.out_sc_va) +
+        static_cast<uint64_t>(row) * k_blk;
+    G_PTR(int32_t) out_sum_row = reinterpret_cast<G_PTR(int32_t)>(args.out_sum_va) +
+        static_cast<uint64_t>(row) * k_blk;
+    kir_quantize_blk128_wave32_fast(v, out_w, out_sc_row, out_sum_row, kb, col, k_cols, lane);
+}
+
+template <bool Grid2D, typename ArgsT>
+__device__ __forceinline__ void kir_unrot_quant_a8_blk128_rot128_run(const ArgsT& args) {
+    const uint32_t row = Grid2D ? static_cast<uint32_t>(blockIdx.y) : static_cast<uint32_t>(blockIdx.x);
+    if (row >= args.n_rows) return;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t k_cols = args.k_cols;
+    const uint32_t k_blk = (k_cols + 127u) >> 7;
+    const uint32_t stride = (args.y_stride != 0u) ? args.y_stride : k_cols;
+
+    if constexpr (Grid2D) {
+        const uint32_t kb = static_cast<uint32_t>(blockIdx.x) * 4u + wave;
+        if (kb >= k_blk) return;
+        kir_unrot_quant_a8_blk128_rot128_tile<true>(args, row, kb, k_cols, k_blk, stride, lane);
+    } else {
+        for (uint32_t kb = wave; kb < k_blk; kb += 8u) {
+            kir_unrot_quant_a8_blk128_rot128_tile<false>(args, row, kb, k_cols, k_blk, stride, lane);
+        }
+    }
+}
+
 } // namespace hix2_kir

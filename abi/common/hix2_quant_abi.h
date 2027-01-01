@@ -672,6 +672,21 @@ struct Hix2FitqQuantA8Blk128Args {
     uint32_t _pad;
 };
 
+struct Hix2FitqUnrotQuantA8Blk128Args {
+    uint64_t y_va;         /* uint16_t[n_rows, y_stride] (read; written back if write_unrot != 0) */
+    uint64_t out_signs_va; /* uint32_t[k_cols/32], or 0 if rot_out <= 1 */
+    uint64_t sign_in_va;   /* uint32_t[k_cols/32], or 0 if rot_in <= 1 */
+    uint64_t out_i8_va;    /* int8_t[n_rows, k_cols] */
+    uint64_t out_sc_va;    /* float[n_rows, ceil(k_cols / 128)] */
+    uint64_t out_sum_va;   /* int32_t[n_rows, ceil(k_cols / 128)] */
+    uint32_t n_rows;
+    uint32_t k_cols;
+    uint32_t rot_out;      /* power of 2 in [1..128] */
+    uint32_t rot_in;       /* 1 or 128 */
+    uint32_t y_stride;     /* 0 => k_cols */
+    uint32_t write_unrot;  /* 0 => quantize only, 1 => also write unrotated f16 to y_va */
+};
+
 struct Hix2FitqSwigluQuantA8Args {
     uint64_t gate_up_va;   /* uint16_t[n_pairs, gate_up_stride] */
     uint64_t w13_descs_va; /* Hix2FitqDesc* for w13 output unrot (optional, 0 if already unrotated) */
@@ -1108,6 +1123,7 @@ static_assert(sizeof(struct Hix2GgmlGemmA8Args) == 88, "Hix2GgmlGemmA8Args size"
 static_assert(sizeof(struct Hix2FitqDesc) == 64, "Hix2FitqDesc size");
 static_assert(sizeof(struct Hix2FitqQuantA8Args) == 56, "Hix2FitqQuantA8Args size");
 static_assert(sizeof(struct Hix2FitqQuantA8Blk128Args) == 64, "Hix2FitqQuantA8Blk128Args size");
+static_assert(sizeof(struct Hix2FitqUnrotQuantA8Blk128Args) == 72, "Hix2FitqUnrotQuantA8Blk128Args size");
 static_assert(sizeof(struct Hix2FitqSwigluQuantA8Args) == 72, "Hix2FitqSwigluQuantA8Args size");
 static_assert(sizeof(struct Hix2FitqClampedSwigluQuantA8Args) == 80, "Hix2FitqClampedSwigluQuantA8Args size");
 static_assert(sizeof(struct Hix2FitqUnrotOutArgs) == 56, "Hix2FitqUnrotOutArgs size");

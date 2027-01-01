@@ -685,6 +685,8 @@ struct Hix2FitqUnrotQuantA8Blk128Args {
     uint32_t rot_in;       /* 1 or 128 */
     uint32_t y_stride;     /* 0 => k_cols */
     uint32_t write_unrot;  /* 0 => quantize only, 1 => also write unrotated f16 to y_va */
+    uint32_t out_k_stride; /* 0 => k_cols; enables strided column-group writes */
+    uint32_t _pad;
 };
 
 struct Hix2FitqSwigluQuantA8Args {
@@ -1123,7 +1125,7 @@ static_assert(sizeof(struct Hix2GgmlGemmA8Args) == 88, "Hix2GgmlGemmA8Args size"
 static_assert(sizeof(struct Hix2FitqDesc) == 64, "Hix2FitqDesc size");
 static_assert(sizeof(struct Hix2FitqQuantA8Args) == 56, "Hix2FitqQuantA8Args size");
 static_assert(sizeof(struct Hix2FitqQuantA8Blk128Args) == 64, "Hix2FitqQuantA8Blk128Args size");
-static_assert(sizeof(struct Hix2FitqUnrotQuantA8Blk128Args) == 72, "Hix2FitqUnrotQuantA8Blk128Args size");
+static_assert(sizeof(struct Hix2FitqUnrotQuantA8Blk128Args) == 80, "Hix2FitqUnrotQuantA8Blk128Args size");
 static_assert(sizeof(struct Hix2FitqSwigluQuantA8Args) == 72, "Hix2FitqSwigluQuantA8Args size");
 static_assert(sizeof(struct Hix2FitqClampedSwigluQuantA8Args) == 80, "Hix2FitqClampedSwigluQuantA8Args size");
 static_assert(sizeof(struct Hix2FitqUnrotOutArgs) == 56, "Hix2FitqUnrotOutArgs size");

@@ -1818,7 +1818,7 @@ pub const Fitq2Kernels = struct {
         rot_in: u32,
     ) ?QuantLaunch {
         const k_blk = (k_cols + 127) / 128;
-        if (self.is_metal or k_blk == 0 or rot_out > 128 or (rot_in > 1 and rot_in != 128)) return null;
+        if (self.is_metal or k_blk == 0 or (rot_out > 1 and (rot_out > 128 or !std.math.isPowerOfTwo(rot_out))) or (rot_in > 1 and rot_in != 128)) return null;
         if (tokens <= 64) {
             if (self.unrot_quant_a8_blk128_rot128_2d) |kd| {
                 return .{
@@ -1962,6 +1962,7 @@ test "Fitq2Kernels.selectQuantA8Blk128 and selectUnrotQuantA8Blk128" {
     try std.testing.expectEqual([3]u32{ 10, 8, 1 }, uq8.grid);
     const uq512 = fk.selectUnrotQuantA8Blk128(512, 5120, 128, 1).?;
     try std.testing.expectEqual(@as(u64, 0x21), uq512.kd.symbol_ptr);
+    try std.testing.expect(fk.selectUnrotQuantA8Blk128(8, 5120, 96, 128) == null);
     try std.testing.expect(fk.selectUnrotQuantA8Blk128(8, 5120, 256, 128) == null);
     try std.testing.expect(fk.selectUnrotQuantA8Blk128(8, 5120, 128, 256) == null);
 }

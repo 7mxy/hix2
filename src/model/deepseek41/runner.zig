@@ -4782,7 +4782,7 @@ pub const Runner = struct {
         h: u32,
         res_f32: u32,
     ) bool {
-        return !self.is_metal and !self.fitq2_greedy_order and res_f32 != 0 and h == 5120 and
+        return !self.is_metal and !self.fitq2_ordered_verify and res_f32 != 0 and h == 5120 and
             rk.k.mhc_combine_collapse != null and
             (rk.res_va & 15) == 0 and (rk.delta_va & 7) == 0 and
             (gates_va & 15) == 0 and (norm_w_va & 7) == 0 and (rk.norm_out_va & 7) == 0;
@@ -6157,6 +6157,88 @@ pub const Runner = struct {
     ) !void {
         const proj = self.configureFitq2Proj(rk, fm);
         return proj.submitWithOpts(self.device, rk.q, kernels, scratch, x_va, x_stride, out_va, out_stride, tokens, .{ .flush_doorbell = false }, sopts);
+    }
+
+    fn submitFitq2DenseSkipUnrot(
+        self: *const Runner,
+        rk: *const RankState,
+        fm: fitq2_projection.Projection,
+        kernels: *const fitq_loader_common.Fitq2Kernels,
+        scratch: fitq2_projection.Scratch,
+        x_va: u64,
+        x_stride: u32,
+        out_va: u64,
+        out_stride: u32,
+        tokens: u32,
+    ) !void {
+        if (util.env.fitq2_preset.active == .off) {
+            return self.submitFitq2DenseOpts(rk, fm, kernels, scratch, x_va, x_stride, out_va, out_stride, tokens, .{ .skip_unrot = true });
+        }
+        try self.submitFitq2Phase(rk, fm, kernels, scratch, x_va, x_stride, out_va, out_stride, tokens, false, .quantize, true);
+        try self.submitFitq2Phase(rk, fm, kernels, scratch, x_va, x_stride, out_va, out_stride, tokens, true, .multiply, true);
+    }
+
+    fn canFuseWoAToB(
+        self: *const Runner,
+        rk: *const RankState,
+        wo_a_groups: []const weights_mod.Ds41Mat,
+        wo_b_mat: weights_mod.Ds41Mat,
+        o_rank: u32,
+        m_tokens: u32,
+    ) bool {
+        if (self.is_metal or m_tokens == 0 or o_rank == 0 or (o_rank & 127) != 0) return false;
+        const st = if (rk.dense_fitq2) |*s| s else return false;
+        if (wo_b_mat != .fitq2) return false;
+        const wo_b = wo_b_mat.fitq2;
+        const o_tot_u64 = @as(u64, wo_a_groups.len) * o_rank;
+        if (o_tot_u64 == 0 or o_tot_u64 > std.math.maxInt(u32)) return false;
+        const o_tot: u32 = @intCast(o_tot_u64);
+        if (o_tot == 0 or (o_tot & 127) != 0 or wo_b.desc.k_cols != o_tot) return false;
+        const blocks = @as(usize, m_tokens) * (o_tot / 128);
+        if (st.scratch.activation.size < @as(usize, m_tokens) * o_tot or
+            st.scratch.scales.size < blocks * @sizeOf(f32) or
+            st.scratch.sums.size < blocks * @sizeOf(i32)) return false;
+        for (wo_a_groups) |mg| {
+            if (mg != .fitq2) return false;
+            if (mg.fitq2.desc.r_total != o_rank) return false;
+            if (st.kernels.selectUnrotQuantA8Blk128(m_tokens, o_rank, mg.fitq2.desc.rot_out, wo_b.desc.rot_in) == null) return false;
+        }
+        return true;
+    }
+
+    fn submitUnrotQuantWoAToB(
+        self: *const Runner,
+        rk: *const RankState,
+        wo_a_groups: []const weights_mod.Ds41Mat,
+        wo_b: fitq2_projection.Projection,
+        o_rank: u32,
+        m_tokens: u32,
+    ) !void {
+        const st = &rk.dense_fitq2.?;
+        const o_tot: u32 = @intCast(wo_a_groups.len * o_rank);
+        const grp_k_blk: u32 = o_rank / 128;
+        const grp_sign_words: u32 = o_rank / 32;
+        for (wo_a_groups, 0..) |mg, g| {
+            const fm = mg.fitq2;
+            const ql = st.kernels.selectUnrotQuantA8Blk128(m_tokens, o_rank, fm.desc.rot_out, wo_b.desc.rot_in).?;
+            const uq_args = abi.Hix2FitqUnrotQuantA8Blk128Args{
+                .y_va = rk.grouped_va + @as(u64, g) * o_rank * 2,
+                .out_signs_va = fm.desc.out_signs_va,
+                .sign_in_va = if (wo_b.desc.sign_in_va != 0) wo_b.desc.sign_in_va + @as(u64, g) * grp_sign_words * @sizeOf(u32) else 0,
+                .out_i8_va = st.scratch.activation.va + @as(u64, g) * o_rank,
+                .out_sc_va = st.scratch.scales.va + @as(u64, g) * grp_k_blk * @sizeOf(f32),
+                .out_sum_va = st.scratch.sums.va + @as(u64, g) * grp_k_blk * @sizeOf(i32),
+                .n_rows = m_tokens,
+                .k_cols = o_rank,
+                .rot_out = fm.desc.rot_out,
+                .rot_in = wo_b.desc.rot_in,
+                .y_stride = o_tot,
+                .write_unrot = 0,
+                .out_k_stride = o_tot,
+                ._pad = 0,
+            };
+            try self.device.submitKernelEx(rk.q, ql.kd, ql.grid, ql.block, ql.lds, std.mem.asBytes(&uq_args), null, .{ .flush_doorbell = false, .barrier = (g == 0) });
+        }
     }
 
     fn submitFitq2Dense(
@@ -11641,6 +11723,7 @@ pub const Runner = struct {
                         try profTick.local(self, ri, 3, &local_marks, &ts_len);
                     } else if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 3, &t_ph, use_gpu_ts, all_ranks, &ts_len);
                     const o_grp_in = (n_heads_loc * head_dim) / o_groups_loc;
+                    var fused_wo_a_to_b = false;
                     var wo_a_all_hi2 = (mtl != null and lay.wo_a_descs_va != 0);
                     var wo_a_all_2p = wo_a_all_hi2 and
                         (m_tokens >= self.rcfg.prefill_nax_min_m) and
@@ -11835,8 +11918,14 @@ pub const Runner = struct {
                             );
                         }
                     } else if (o_groups_loc == 1) {
-                        try self.quantizeAct(rk, rk.o_va, m_tokens, o_grp_in, rk.x_i8_va, rk.x_sc_va);
-                        try self.submitMat(rk, lay.wo_a_groups[0], rk.o_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.grouped_va);
+                        if (self.canFuseWoAToB(rk, lay.wo_a_groups[0..1], lay.wo_b, o_rank, m_tokens)) {
+                            const st = &rk.dense_fitq2.?;
+                            try self.submitFitq2DenseSkipUnrot(rk, lay.wo_a_groups[0].fitq2, &st.kernels, st.scratch, rk.o_va, o_grp_in, rk.grouped_va, o_rank, m_tokens);
+                            fused_wo_a_to_b = true;
+                        } else {
+                            try self.quantizeAct(rk, rk.o_va, m_tokens, o_grp_in, rk.x_i8_va, rk.x_sc_va);
+                            try self.submitMat(rk, lay.wo_a_groups[0], rk.o_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.grouped_va);
+                        }
                     } else {
                         const row_in_stride = n_heads_loc * head_dim;
                         const row_out_stride = o_groups_loc * o_rank;
@@ -11851,6 +11940,9 @@ pub const Runner = struct {
                                     break;
                                 }
                             }
+                        }
+                        if (!all_strided_hi2) {
+                            fused_wo_a_to_b = self.canFuseWoAToB(rk, lay.wo_a_groups[0..o_groups_loc], lay.wo_b, o_rank, m_tokens);
                         }
                         if (all_strided_hi2) {
                             // Batch all o_groups_loc FWHT-128+INT8 quantizations into a single launch (grid.y = o_groups_loc).
@@ -11907,7 +11999,11 @@ pub const Runner = struct {
                             const skip_out_copy = (!self.is_metal and mat_g != .f16_or_bf16);
                             if (skip_in_copy_fitq2) {
                                 const st = &rk.dense_fitq2.?;
-                                try self.submitFitq2Dense(rk, mat_g.fitq2, &st.kernels, st.scratch, grp_in_va, row_in_stride, grp_out_va, row_out_stride, m_tokens);
+                                if (fused_wo_a_to_b) {
+                                    try self.submitFitq2DenseSkipUnrot(rk, mat_g.fitq2, &st.kernels, st.scratch, grp_in_va, row_in_stride, grp_out_va, row_out_stride, m_tokens);
+                                } else {
+                                    try self.submitFitq2Dense(rk, mat_g.fitq2, &st.kernels, st.scratch, grp_in_va, row_in_stride, grp_out_va, row_out_stride, m_tokens);
+                                }
                                 continue;
                             } else if (skip_in_copy) {
                                 try self.sub(rk, rk.k.ds41_fwht_quant_i8_strided.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41FwhtQuantStridedArgs{
@@ -11950,8 +12046,19 @@ pub const Runner = struct {
                         }
                     }
                     const o_tot = o_groups_loc * o_rank;
-                    try self.quantizeActWithOff(rk, rk.grouped_va, m_tokens, o_tot, lay.wo_b.colOff(), rk.x_i8_va, rk.x_sc_va);
-                    try self.submitMat(rk, lay.wo_b, rk.grouped_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.delta_va);
+                    if (fused_wo_a_to_b) {
+                        const st = &rk.dense_fitq2.?;
+                        const wo_b = lay.wo_b.fitq2;
+                        try self.submitUnrotQuantWoAToB(rk, lay.wo_a_groups[0..o_groups_loc], wo_b, o_rank, m_tokens);
+                        if (util.env.fitq2_preset.active == .off) {
+                            try self.submitFitq2DenseOpts(rk, wo_b, &st.kernels, st.scratch, rk.grouped_va, o_tot, rk.delta_va, wo_b.desc.r_total, m_tokens, .{ .skip_quant = true });
+                        } else {
+                            try self.submitFitq2Phase(rk, wo_b, &st.kernels, st.scratch, rk.grouped_va, o_tot, rk.delta_va, wo_b.desc.r_total, m_tokens, true, .full, true);
+                        }
+                    } else {
+                        try self.quantizeActWithOff(rk, rk.grouped_va, m_tokens, o_tot, lay.wo_b.colOff(), rk.x_i8_va, rk.x_sc_va);
+                        try self.submitMat(rk, lay.wo_b, rk.grouped_va, rk.x_i8_va, rk.x_sc_va, m_tokens, rk.delta_va);
+                    }
                 }
 
                 if (do_prof) try profTick.tick(self, &p_acc, 4, &t_ph, use_gpu_ts, all_ranks, &ts_len);

@@ -481,12 +481,14 @@ __device__ __forceinline__ void kir_unrot_quant_a8_blk128_rot128_tile(
         hix2_fwht_block_wave32_regs(v, lane, 128u);
     }
 
+    const uint32_t out_stride = (args.out_k_stride != 0u) ? args.out_k_stride : k_cols;
+    const uint32_t out_k_blk = (out_stride + 127u) >> 7;
     G_PTR(uint32_t) out_w = reinterpret_cast<G_PTR(uint32_t)>(args.out_i8_va) +
-        (static_cast<uint64_t>(row) * k_cols >> 2);
+        (static_cast<uint64_t>(row) * out_stride >> 2);
     G_PTR(float) out_sc_row = reinterpret_cast<G_PTR(float)>(args.out_sc_va) +
-        static_cast<uint64_t>(row) * k_blk;
+        static_cast<uint64_t>(row) * out_k_blk;
     G_PTR(int32_t) out_sum_row = reinterpret_cast<G_PTR(int32_t)>(args.out_sum_va) +
-        static_cast<uint64_t>(row) * k_blk;
+        static_cast<uint64_t>(row) * out_k_blk;
     kir_quantize_blk128_wave32_fast(v, out_w, out_sc_row, out_sum_row, kb, col, k_cols, lane);
 }
 

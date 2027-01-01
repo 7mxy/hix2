@@ -3135,10 +3135,12 @@ pub const DeepSeek41Engine = struct {
         }
         if (n < 2) return false;
 
-        const row_budget: usize = @min(@as(usize, 24), self.rn.verify_logits_cap);
-        const per_slot_rows: usize = @min(@as(usize, 6), row_budget / n);
-        if (per_slot_rows < 2) return false;
-        const max_k_slot: usize = per_slot_rows - 1;
+        var requested: usize = 0;
+        for (segs[0..n]) |seg| {
+            if (self.slots[seg.idx].sampling.hix2_d7_ordered_pairs) requested += 1;
+        }
+        const plan = d7mod.batchPlan(n, requested, self.rn.fitq2_greedy_order and !self.rn.is_metal, self.rn.verify_logits_cap) orelse return false;
+        n = plan.slots;
 
         var refs: [24]ds41_runner.BatchSlotRef = undefined;
         var tokens: [24]u32 = undefined;
@@ -3151,9 +3153,11 @@ pub const DeepSeek41Engine = struct {
             const anchor_tok = sl.history.items[p_pos];
             const rem_gen: usize = if (sl.sampling.max_tokens > 0) (sl.sampling.max_tokens -| sl.generated_count) else std.math.maxInt(usize);
             const rem_ctx: usize = self.cfg.max_seq_len -| (p_pos + 1);
-            const eff_k = @min(max_k_slot, @min(rem_gen -| 1, rem_ctx -| 1));
             try self.d7_slots[sl.slot_idx].?.validateAnchor(p_pos - sl.orig_prompt_len, anchor_tok);
-            seg.ids = try self.rn.d7DraftSlot(sl.slot_idx, &sl.kv, p_pos, anchor_tok);
+            const floor = if (plan.ordered) sl.sampling.hix2_d7_min_confidence else 0;
+            const draft = try self.rn.d7DraftPrefix(sl.slot_idx, &sl.kv, p_pos, anchor_tok, floor);
+            const eff_k = @min(plan.drafts, draft.len, rem_gen -| 1, rem_ctx -| 1);
+            seg.ids = draft.ids;
             seg.k = eff_k;
             seg.off = used;
             seg.width = eff_k + 1;
@@ -3218,6 +3222,10 @@ pub const DeepSeek41Engine = struct {
             defer self.rn.fitq2_narrow_index = prev_ni;
             defer self.rn.fitq2_gate_norm = prev_gn;
             defer self.rn.fitq2_limit_gate = prev_lg;
+            const previous_order = self.rn.fitq2_ordered_verify;
+            const previous_group = self.rn.fitq2_group_index;
+            defer self.rn.fitq2_ordered_verify = previous_order;
+            defer self.rn.fitq2_group_index = previous_group;
             self.rn.d7_prompt = 0; // batch path dispatches strictly via refs[si].d7_slot
             if (self.w.quant_mode == .fitq2 and !self.rn.is_metal and
                 self.rn.device.gfxTarget(self.rn.ranks[0].dev_idx) == hal.parseGfxTarget("gfx1030"))
@@ -3247,8 +3255,12 @@ pub const DeepSeek41Engine = struct {
                 self.rn.fitq2_mask_copy = use_mc;
                 self.rn.fitq2_defer_engram = use_de;
                 self.rn.fitq2_narrow_index = true;
-                self.rn.fitq2_gate_norm = use_gn;
+                self.rn.fitq2_gate_norm = use_gn and !plan.ordered;
                 self.rn.fitq2_limit_gate = use_lg;
+                if (plan.ordered) {
+                    self.rn.fitq2_ordered_verify = true;
+                    self.rn.fitq2_group_index = self.rn.fitq2_joint_shardq and self.rn.fitq2_group_index_supported;
+                }
                 self.rn.fitq2_gate_first = true;
                 self.rn.fitq2_resident_first = false;
                 self.rn.fitq2_frequency = false;
@@ -3319,7 +3331,7 @@ pub const DeepSeek41Engine = struct {
             }
             const t_d0 = std.Io.Timestamp.now(self.rn.io, .awake);
             try self.d7_slots[sl.slot_idx].?.validateAnchor(p_pos - sl.orig_prompt_len, anchor_tok);
-            // Joint verification has a different reduction order and keeps its own row budget.
+            // Individual turns may still use the full seven proposals.
             const draft = try self.rn.d7DraftPrefix(sl.slot_idx, &sl.kv, p_pos, anchor_tok, sl.sampling.hix2_d7_min_confidence);
             const ids = draft.ids;
             const eff_k = @min(max_k_avail, draft.len);

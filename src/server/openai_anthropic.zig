@@ -1407,6 +1407,10 @@ pub fn parseApiRequestWithOpts(
     };
 
     const preset = util.env.fitq2_preset;
+    if (root.get("hix2_d7_ordered_pairs")) |raw| {
+        if (raw != .bool) return error.InvalidJsonBody;
+        sampling.hix2_d7_ordered_pairs = raw.bool;
+    }
     if (root.get("hix2_d7_min_confidence")) |raw| {
         const pct = jsonInt(raw) orelse return error.InvalidJsonBody;
         if (pct < 0 or pct > 100) return error.InvalidJsonBody;
@@ -6027,6 +6031,13 @@ test "D7 confidence parser accepts integer percentages with or without the TP4 p
         var base = try api(alloc, "POST", url, "{" ++ msg, "mistral5", .mistral5);
         defer base.deinit();
         try std.testing.expectEqual(@as(u8, 0), base.sampling.hix2_d7_min_confidence);
+        try std.testing.expect(!base.sampling.hix2_d7_ordered_pairs);
+        const pairs = "{\"hix2_d7_ordered_pairs\":";
+        var joint = try api(alloc, "POST", url, pairs ++ "true,\"hix2_d7_min_confidence\":20," ++ msg, "mistral5", .mistral5);
+        defer joint.deinit();
+        try std.testing.expect(joint.sampling.hix2_d7_ordered_pairs);
+        try std.testing.expectEqual(@as(u8, 20), joint.sampling.hix2_d7_min_confidence);
+        try std.testing.expectError(error.InvalidJsonBody, api(alloc, "POST", url, pairs ++ "1," ++ msg, "mistral5", .mistral5));
         var capped = try api(alloc, "POST", url, field ++ "20," ++ msg, "mistral5", .mistral5);
         defer capped.deinit();
         try std.testing.expectEqual(@as(u8, 20), capped.sampling.hix2_d7_min_confidence);

@@ -176,10 +176,13 @@ __device__ __forceinline__ float v7_load_x_raw_elem(
     uint32_t col,
     bool x_raw_f32) {
     const size_t off = static_cast<size_t>(m) * x_raw_stride + col;
+    // Prevent AMDGPU clang from promoting dynamic activation loads (x_raw_va) to
+    // SMEM/K$ scalar loads (s_load_*), which are not coherent with prior-kernel VMEM writes.
     if (x_raw_f32) {
-        return reinterpret_cast<G_CPTR(float)>(x_raw_va)[off];
+        return reinterpret_cast<const volatile __attribute__((address_space(1))) float*>(x_raw_va)[off];
     }
-    return hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(x_raw_va)[off]);
+    return hix2_h_bits2f(
+        reinterpret_cast<const volatile __attribute__((address_space(1))) uint16_t*>(x_raw_va)[off]);
 }
 
 __device__ __forceinline__ float v7_outlier_dot_f32(
@@ -3655,6 +3658,9 @@ extern "C" __global__ __launch_bounds__(512) void hix2_v7_gemv_p3tri_c17_sk16_m1
 }
 extern "C" __global__ __launch_bounds__(512) void hix2_v7_gemv_p3tri_c18_sk16_m1_rpt2(Hix2Hi2V7MatmulArgs args) {
     v7_gemv_p3tri_cid_sk_d4_rpt2_run<18, 16u, false>(args);
+}
+extern "C" __global__ __launch_bounds__(512) void hix2_v7_gemv_p3tri_exp64_c6_sk16_m1_rpt2(Hix2Hi2V7MatmulArgs args) {
+    v7_gemv_p3tri_cid_sk_d4_rpt2_run<6, 16u, true>(args);
 }
 extern "C" __global__ __launch_bounds__(512) void hix2_v7_gemv_p3tri_exp64_c17_sk16_m1_rpt2(Hix2Hi2V7MatmulArgs args) {
     v7_gemv_p3tri_cid_sk_d4_rpt2_run<17, 16u, true>(args);

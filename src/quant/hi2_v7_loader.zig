@@ -181,6 +181,7 @@ pub const Hi2V7Kernels = struct {
     gemv_p3tri_c6_sk16_m1_rpt2: ?hal.KernelDesc = null,
     gemv_p3tri_c17_sk16_m1_rpt2: ?hal.KernelDesc = null,
     gemv_p3tri_c18_sk16_m1_rpt2: ?hal.KernelDesc = null,
+    gemv_p3tri_exp64_c6_sk16_m1_rpt2: ?hal.KernelDesc = null,
     gemv_p3tri_exp64_c17_sk16_m1_rpt2: ?hal.KernelDesc = null,
     gemv_plain8_dual_sk8_m1: ?hal.KernelDesc = null,
     gemm_w4nl_perm_wmma: ?hal.KernelDesc = null,
@@ -297,6 +298,7 @@ pub const Hi2V7Kernels = struct {
         const gemv_p3tri_c6_sk16_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_c6_sk16_m1_rpt2") catch null else null;
         const gemv_p3tri_c17_sk16_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_c17_sk16_m1_rpt2") catch null else null;
         const gemv_p3tri_c18_sk16_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_c18_sk16_m1_rpt2") catch null else null;
+        const gemv_p3tri_exp64_c6_sk16_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_exp64_c6_sk16_m1_rpt2") catch null else null;
         const gemv_p3tri_exp64_c17_sk16_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_exp64_c17_sk16_m1_rpt2") catch null else null;
         const gemv_plain8_dual_sk8_m1 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_plain8_dual_sk8_m1") catch null else null;
         const moe_fwht_i8 = device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_fwht_i8") catch null;
@@ -447,6 +449,7 @@ pub const Hi2V7Kernels = struct {
             .gemv_p3tri_c6_sk16_m1_rpt2 = gemv_p3tri_c6_sk16_m1_rpt2,
             .gemv_p3tri_c17_sk16_m1_rpt2 = gemv_p3tri_c17_sk16_m1_rpt2,
             .gemv_p3tri_c18_sk16_m1_rpt2 = gemv_p3tri_c18_sk16_m1_rpt2,
+            .gemv_p3tri_exp64_c6_sk16_m1_rpt2 = gemv_p3tri_exp64_c6_sk16_m1_rpt2,
             .gemv_p3tri_exp64_c17_sk16_m1_rpt2 = gemv_p3tri_exp64_c17_sk16_m1_rpt2,
             .gemv_plain8_dual_sk8_m1 = gemv_plain8_dual_sk8_m1,
             .moe_fwht_i8 = moe_fwht_i8,
@@ -1507,18 +1510,23 @@ pub fn launchMatmulWithScratch(
             const grid_x: u32 = mat.rows / 16;
             const prefer_sk8 = (grid_x >= cu_count * 10);
             const rpt2_ok = !is_soa and (mat.rows % 32) == 0;
-            // Derive SK=16 threshold from detected CU count (zero hardcoded GPU constants).
-            const prefer_sk16_rpt2 = rpt2_ok and ((mat.rows / 32) >= cu_count * 2);
+            // SK=16, DEEP=4 consumes 16*4*16 = 1024 K-elements per unrolled loop iteration;
+            // require >= 2 iterations (cols >= 2048) to amortize 512-thread launch + LDS barrier overhead.
+            // For exp64 (blk_k=64), 16*4*16*4 = 4096 K-elements per wave cycle; require >= 12288 cols so
+            // sk16 beats sk8 (medium K=4992/9984 run faster with sk8 tail-wave outlier slack hiding).
+            const prefer_sk16_rpt2 = rpt2_ok and (mat.cols >= 2048);
+            const prefer_exp64_sk16_rpt2 = rpt2_ok and (mat.cols >= 12288);
             const w3_opt: ?struct { kd: hal.KernelDesc, blk: u32, rpt: u32 } = if (prefer_sk16_rpt2 and mat.blk_k == 0) switch (mat.uniform_cid) {
                 5 => if (k.gemv_p3tri_c5_sk16_m1_rpt2) |wk| .{ .kd = wk, .blk = 512, .rpt = 2 } else null,
                 6 => if (k.gemv_p3tri_c6_sk16_m1_rpt2) |wk| .{ .kd = wk, .blk = 512, .rpt = 2 } else null,
                 17 => if (k.gemv_p3tri_c17_sk16_m1_rpt2) |wk| .{ .kd = wk, .blk = 512, .rpt = 2 } else null,
                 18 => if (k.gemv_p3tri_c18_sk16_m1_rpt2) |wk| .{ .kd = wk, .blk = 512, .rpt = 2 } else null,
                 else => null,
-            } else if (prefer_sk16_rpt2 and mat.blk_k == 64 and mat.uniform_cid == 17 and k.gemv_p3tri_exp64_c17_sk16_m1_rpt2 != null)
-                .{ .kd = k.gemv_p3tri_exp64_c17_sk16_m1_rpt2.?, .blk = 512, .rpt = 2 }
-            else
-                null;
+            } else if (prefer_exp64_sk16_rpt2 and mat.blk_k == 64) switch (mat.uniform_cid) {
+                6 => if (k.gemv_p3tri_exp64_c6_sk16_m1_rpt2) |wk| .{ .kd = wk, .blk = 512, .rpt = 2 } else null,
+                17 => if (k.gemv_p3tri_exp64_c17_sk16_m1_rpt2) |wk| .{ .kd = wk, .blk = 512, .rpt = 2 } else null,
+                else => null,
+            } else null;
             const rpt2_opt: ?hal.KernelDesc = if (rpt2_ok and mat.blk_k == 0) switch (mat.uniform_cid) {
                 5 => k.gemv_p3tri_c5_sk8_m1_rpt2,
                 6 => k.gemv_p3tri_c6_sk8_m1_rpt2,
@@ -3187,6 +3195,12 @@ test "launchMatmul routes dense p3tri/exp64 (HIP) and cid=9/38 sk16 (Metal)" {
         .gemv_p3tri_c6_sk4_m1 = mkKd(36),
         .gemv_p3tri_exp64_c6_sk4_m1 = mkKd(37),
         .gemv_p3tri_exp64_c6_sk4_m4 = mkKd(38),
+        .gemv_p3tri_c6_sk8_m1_rpt2 = mkKd(44),
+        .gemv_p3tri_c6_sk16_m1_rpt2 = mkKd(45),
+        .gemv_p3tri_exp64_c6_sk8_m1_rpt2 = mkKd(49),
+        .gemv_p3tri_exp64_c6_sk16_m1_rpt2 = mkKd(46),
+        .gemv_p3tri_exp64_c17_sk8_m1_rpt2 = mkKd(47),
+        .gemv_p3tri_exp64_c17_sk16_m1_rpt2 = mkKd(48),
         .gemv_dense_sk16_aos_c9 = mkKd(40),
         .gemv_dense_sk16_aos_c38 = mkKd(41),
         .gemv_dense_sk16_aos_exp_c9 = mkKd(42),
@@ -3223,7 +3237,38 @@ test "launchMatmul routes dense p3tri/exp64 (HIP) and cid=9/38 sk16 (Metal)" {
     m_down.k_out = 8;
     fake.order_len = 0;
     try launchMatmul(fake.device(), undefined, k, m_down, 0x3000_0000, 0x4000_0000, 0x5000_0000, 0, 1, m_down.rows, m_down.cols, m_down.cols, false, false, true, .{});
-    try std.testing.expectEqual(@as(u8, 37), fake.order_log[0]); // exp64_c6_sk4_m1
+    try std.testing.expectEqual(@as(u8, 46), fake.order_log[0]); // exp64_c6_sk16_m1_rpt2 (cols=19968 >= 12288)
+
+    var m_down_tp4 = m_down;
+    m_down_tp4.cols = 4992;
+    fake.order_len = 0;
+    try launchMatmul(fake.device(), undefined, k, m_down_tp4, 0x3000_0000, 0x4000_0000, 0x5000_0000, 0, 1, m_down_tp4.rows, m_down_tp4.cols, m_down_tp4.cols, false, false, true, .{});
+    try std.testing.expectEqual(@as(u8, 49), fake.order_log[0]); // exp64_c6_sk8_m1_rpt2 (cols=4992 < 12288)
+
+    // Small-N / large-K (q/g TP=4: 1024x6656) picks sk16; large-N / small-K (o_proj TP=4: 6656x1024) picks sk8.
+    var m_qg = m_c5_big;
+    m_qg.rows = 1024;
+    m_qg.cols = 6656;
+    m_qg.uniform_cid = 6;
+    m_qg.n_words = 24;
+    fake.order_len = 0;
+    try launchMatmul(fake.device(), undefined, k, m_qg, 0x3000_0000, 0x4000_0000, 0, 0, 1, m_qg.rows, m_qg.cols, m_qg.cols, false, false, true, .{});
+    try std.testing.expectEqual(@as(u8, 45), fake.order_log[0]); // c6_sk16_m1_rpt2
+
+    var m_o = m_qg;
+    m_o.rows = 6656;
+    m_o.cols = 1024;
+    fake.order_len = 0;
+    try launchMatmul(fake.device(), undefined, k, m_o, 0x3000_0000, 0x4000_0000, 0, 0, 1, m_o.rows, m_o.cols, m_o.cols, false, false, true, .{});
+    try std.testing.expectEqual(@as(u8, 44), fake.order_log[0]); // c6_sk8_m1_rpt2
+
+    var m_c17_med = m_down;
+    m_c17_med.uniform_cid = 17;
+    m_c17_med.cols = 4992;
+    m_c17_med.n_words = 26;
+    fake.order_len = 0;
+    try launchMatmul(fake.device(), undefined, k, m_c17_med, 0x3000_0000, 0x4000_0000, 0x5000_0000, 0, 1, m_c17_med.rows, m_c17_med.cols, m_c17_med.cols, false, false, true, .{});
+    try std.testing.expectEqual(@as(u8, 47), fake.order_log[0]); // exp64_c17_sk8_m1_rpt2 (cols < 12288)
 
     // Truncated descriptor (n_words < kMinWords=24 for cid=6) must fall back to scalar reference.
     var m_down_trunc = m_down;

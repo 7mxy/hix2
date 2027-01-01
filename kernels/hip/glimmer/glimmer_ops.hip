@@ -129,6 +129,61 @@ void hix2_glimmer_rmsnorm_f16(Hix2GlimmerRmsNormArgs a) {
     G_PTR(uint16_t) out = reinterpret_cast<G_PTR(uint16_t)>(a.out_va) + off;
     __shared__ float s_red[8];
 
+    if ((a.hidden & 7u) == 0u && ((a.x_va | a.out_va | a.resid_va | a.w_va) & 15u) == 0u) {
+        const uint32_t n_u4 = a.hidden >> 3;
+        G_CPTR(uint4) x4 = reinterpret_cast<G_CPTR(uint4)>(x);
+        G_CPTR(uint4) r4 = (resid != nullptr) ? reinterpret_cast<G_CPTR(uint4)>(resid + off) : nullptr;
+        G_CPTR(float4) w4 = (w != nullptr) ? reinterpret_cast<G_CPTR(float4)>(w) : nullptr;
+        G_PTR(uint4) o4 = reinterpret_cast<G_PTR(uint4)>(out);
+
+        float sq = 0.0f;
+        for (uint32_t i = tid; i < n_u4; i += 256u) {
+            const uint4 xv4 = x4[i];
+            const float2 a0 = __half22float2(__builtin_bit_cast(__half2, xv4.x));
+            const float2 a1 = __half22float2(__builtin_bit_cast(__half2, xv4.y));
+            const float2 a2 = __half22float2(__builtin_bit_cast(__half2, xv4.z));
+            const float2 a3 = __half22float2(__builtin_bit_cast(__half2, xv4.w));
+            sq += a0.x * a0.x + a0.y * a0.y + a1.x * a1.x + a1.y * a1.y +
+                  a2.x * a2.x + a2.y * a2.y + a3.x * a3.x + a3.y * a3.y;
+        }
+        const float inv = rsqrtf(hix2_kir::block_sum_f32<256>(sq, tid, s_red) / static_cast<float>(a.hidden) + a.eps);
+
+        for (uint32_t i = tid; i < n_u4; i += 256u) {
+            const uint4 xv4 = x4[i];
+            uint4 rv4 = make_uint4(0u, 0u, 0u, 0u);
+            if (r4 != nullptr) rv4 = r4[i];
+            float4 wa = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            float4 wb = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            if (w4 != nullptr) {
+                wa = w4[i * 2u + 0u];
+                wb = w4[i * 2u + 1u];
+            }
+            uint32_t pk[4];
+            {
+                const float2 xv = __half22float2(__builtin_bit_cast(__half2, xv4.x));
+                const float2 rv = (r4 != nullptr) ? __half22float2(__builtin_bit_cast(__half2, rv4.x)) : make_float2(0.0f, 0.0f);
+                pk[0] = hix2_kir::pack_h2_bits_rn((xv.x * inv) * wa.x + rv.x, (xv.y * inv) * wa.y + rv.y);
+            }
+            {
+                const float2 xv = __half22float2(__builtin_bit_cast(__half2, xv4.y));
+                const float2 rv = (r4 != nullptr) ? __half22float2(__builtin_bit_cast(__half2, rv4.y)) : make_float2(0.0f, 0.0f);
+                pk[1] = hix2_kir::pack_h2_bits_rn((xv.x * inv) * wa.z + rv.x, (xv.y * inv) * wa.w + rv.y);
+            }
+            {
+                const float2 xv = __half22float2(__builtin_bit_cast(__half2, xv4.z));
+                const float2 rv = (r4 != nullptr) ? __half22float2(__builtin_bit_cast(__half2, rv4.z)) : make_float2(0.0f, 0.0f);
+                pk[2] = hix2_kir::pack_h2_bits_rn((xv.x * inv) * wb.x + rv.x, (xv.y * inv) * wb.y + rv.y);
+            }
+            {
+                const float2 xv = __half22float2(__builtin_bit_cast(__half2, xv4.w));
+                const float2 rv = (r4 != nullptr) ? __half22float2(__builtin_bit_cast(__half2, rv4.w)) : make_float2(0.0f, 0.0f);
+                pk[3] = hix2_kir::pack_h2_bits_rn((xv.x * inv) * wb.z + rv.x, (xv.y * inv) * wb.w + rv.y);
+            }
+            o4[i] = make_uint4(pk[0], pk[1], pk[2], pk[3]);
+        }
+        return;
+    }
+
     float sq = 0.0f;
     for (uint32_t h = tid; h < a.hidden; h += 256u) {
         const float v = hix2_h_bits2f(x[h]);

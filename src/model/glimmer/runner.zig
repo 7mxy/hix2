@@ -2059,6 +2059,7 @@ pub const Runner = struct {
         use_tiled_attn: bool,
         attn_splits: u32,
         aux_cursor: usize = 0,
+        next_in_norm_fused: bool = false,
     };
 
     fn makeForwardStepCtx(
@@ -2248,7 +2249,9 @@ pub const Runner = struct {
                     .eps = mc.rms_norm_eps,
                     .pad = lw.q_proj.hi2v7.col_seed,
                 };
-                try self.submitKernel(self.k.rmsnorm_fwht_quant_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &rn_fwht, .{ .barrier = true });
+                if (!ctx.next_in_norm_fused) {
+                    try self.submitKernel(self.k.rmsnorm_fwht_quant_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &rn_fwht, .{ .barrier = true });
+                }
                 try self.launchMatPreQuanted(lw.q_proj, self.scratch.h_norm.va, self.scratch.q_buf.va, m_tokens, false, .{ .barrier = true });
                 const fused_kv = (m_tokens == 1 and lw.k_proj == .hi2v7 and lw.v_proj == .hi2v7) and
                     try hi2_v7_loader.tryLaunchDualPlain8M1(
@@ -2776,6 +2779,24 @@ pub const Runner = struct {
         }
     }
 
+    fn canFuseNextLayerInNorm(self: *const Runner, li: usize, ctx: *const ForwardStepCtx) bool {
+        if (li + 1 >= self.w.layers.len) return false;
+        if (ctx.steer_ctx_opt != null or ctx.capture_aux_vas != null) return false;
+        if (self.k.post_add_rmsnorm_fwht_quant_i8 == null) return false;
+        const nlw = &self.w.layers[li + 1];
+        const next_has_qkv_lora: bool = if (ctx.solospec_rt) |ss|
+            (ctx.onepass_opt != null and ctx.onepass_opt.?.draft_len > 0 and ss.layerHasQkvLora(li + 1))
+        else
+            false;
+        if (next_has_qkv_lora) return false;
+        const next_qkvg_all_fq4 = (nlw.q_proj == .fq4 and nlw.k_proj == .fq4 and nlw.v_proj == .fq4 and nlw.gate_proj == .fq4 and (self.w.mc.hidden_size & 255) == 0);
+        if (next_qkvg_all_fq4) return false;
+        return self.canFuseHi2V7Act(nlw.q_proj, 8192, false) and
+            canShareActivationQuant(nlw.q_proj, nlw.k_proj) and
+            canShareActivationQuant(nlw.k_proj, nlw.v_proj) and
+            canShareActivationQuant(nlw.v_proj, nlw.gate_proj);
+    }
+
     fn encodeLayerPost(self: *Runner, li: usize, ctx: *ForwardStepCtx) !void {
         const mc = &self.w.mc;
         const H = mc.hidden_size;
@@ -2787,6 +2808,27 @@ pub const Runner = struct {
         const capture_aux_vas = ctx.capture_aux_vas;
         const target_layers = ctx.target_layers;
         {
+            if (self.canFuseNextLayerInNorm(li, ctx)) {
+                const nlw = &self.w.layers[li + 1];
+                const pa_fwht = abi.Hix2GlimmerPostAddRmsNormQuantArgs{
+                    .x_va = self.scratch.ffn_out.va,
+                    .w_post_va = lw.post_ffn_norm_va,
+                    .resid_va = self.scratch.h_resid.va,
+                    .w_next_va = nlw.input_norm_va,
+                    .out_i8_va = self.scratch.act_i8.va,
+                    .out_sc_va = self.scratch.act_sc.va,
+                    .out_gsum_va = @as(u64, nlw.q_proj.hi2v7.col_seed),
+                    .m_tokens = m_tokens,
+                    .hidden = H,
+                    .eps_post = mc.post_norm_eps,
+                    .eps_next = mc.rms_norm_eps,
+                };
+                try self.submitKernel(self.k.post_add_rmsnorm_fwht_quant_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &pa_fwht, .{ .barrier = true });
+                ctx.next_in_norm_fused = true;
+                return;
+            }
+            ctx.next_in_norm_fused = false;
+
             // 7) post_feedforward_layernorm + residual add -> h_resid updated in-place
             const pf_rn = abi.Hix2GlimmerRmsNormArgs{
                 .x_va = self.scratch.ffn_out.va,

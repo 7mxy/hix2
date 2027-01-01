@@ -339,6 +339,114 @@ pub const MtpDepthState = struct {
     }
 };
 
+/// Self-calibrating per-batch-regime speculative cost guard.
+/// Compares measured `ns / emitted_token` of batched speculative verify against
+/// batched AR decode (including MTP sync cost) with zero hardcoded device constants.
+pub const BatchSpecCostGuard = struct {
+    pub const NUM_REGIMES: usize = 3; // B==2, B==3, B>=4
+    pub const WARMUP_SAMPLES: u32 = 4;
+    pub const PROBE_INTERVAL: u32 = 64;
+    pub const EMA_DECAY: f64 = 0.80;
+    pub const ENTER_BYPASS_RATIO: f64 = 1.02;
+    pub const EXIT_BYPASS_RATIO: f64 = 0.98;
+
+    const Regime = struct {
+        spec_ns_per_tok: f64 = 0.0,
+        ar_ns_per_tok: f64 = 0.0,
+        spec_samples: u32 = 0,
+        ar_samples: u32 = 0,
+        bypassed: bool = false,
+        bypass_steps: u32 = 0,
+    };
+
+    regimes: [NUM_REGIMES]Regime = @splat(.{}),
+
+    pub fn regimeIndex(batch_size: usize) ?usize {
+        if (batch_size < 2) return null;
+        if (batch_size == 2) return 0;
+        if (batch_size == 3) return 1;
+        return 2;
+    }
+
+    pub fn shouldBypass(self: *BatchSpecCostGuard, batch_size: usize) bool {
+        const idx = regimeIndex(batch_size) orelse return false;
+        const r = &self.regimes[idx];
+        if (r.spec_samples < WARMUP_SAMPLES) return false;
+        if (r.ar_samples < WARMUP_SAMPLES) return true;
+        if (r.bypassed) {
+            r.bypass_steps +%= 1;
+            if (r.bypass_steps >= PROBE_INTERVAL) {
+                r.bypass_steps = 0;
+                return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    fn updateEma(cur: f64, samples: u32, sample: f64) f64 {
+        if (samples == 0) return sample;
+        const eff_d = if (samples < WARMUP_SAMPLES)
+            @as(f64, @floatFromInt(samples)) / @as(f64, @floatFromInt(samples + 1))
+        else
+            EMA_DECAY;
+        return eff_d * cur + (1.0 - eff_d) * sample;
+    }
+
+    fn recompute(r: *Regime) void {
+        if (r.spec_samples < WARMUP_SAMPLES or r.ar_samples < WARMUP_SAMPLES) return;
+        if (r.ar_ns_per_tok <= 0.0) return;
+        const ratio = r.spec_ns_per_tok / r.ar_ns_per_tok;
+        if (!r.bypassed and ratio > ENTER_BYPASS_RATIO) {
+            r.bypassed = true;
+            r.bypass_steps = 0;
+        } else if (r.bypassed and ratio < EXIT_BYPASS_RATIO) {
+            r.bypassed = false;
+            r.bypass_steps = 0;
+        }
+    }
+
+    pub fn observeSpec(self: *BatchSpecCostGuard, batch_size: usize, step_ns: i128, emitted_toks: usize) void {
+        const idx = regimeIndex(batch_size) orelse return;
+        if (step_ns <= 0 or emitted_toks == 0) return;
+        const r = &self.regimes[idx];
+        const sample = @as(f64, @floatFromInt(step_ns)) / @as(f64, @floatFromInt(emitted_toks));
+        r.spec_ns_per_tok = updateEma(r.spec_ns_per_tok, r.spec_samples, sample);
+        r.spec_samples +|= 1;
+        recompute(r);
+    }
+
+    pub fn observeAr(self: *BatchSpecCostGuard, batch_size: usize, step_ns: i128, emitted_toks: usize) void {
+        const idx = regimeIndex(batch_size) orelse return;
+        if (step_ns <= 0 or emitted_toks == 0) return;
+        const r = &self.regimes[idx];
+        const sample = @as(f64, @floatFromInt(step_ns)) / @as(f64, @floatFromInt(emitted_toks));
+        r.ar_ns_per_tok = updateEma(r.ar_ns_per_tok, r.ar_samples, sample);
+        r.ar_samples +|= 1;
+        recompute(r);
+    }
+
+    fn logTransition(batch_size: usize, prev: bool, r: *const Regime) void {
+        if (r.bypassed != prev) {
+            std.log.info("[hix2-mtp] batch_cost_guard B={d} bypassed={} spec_ms_tok={d:.2} ar_ms_tok={d:.2}", .{ batch_size, r.bypassed, r.spec_ns_per_tok / 1.0e6, r.ar_ns_per_tok / 1.0e6 });
+        }
+    }
+
+    pub fn observeSpecAndLog(self: *BatchSpecCostGuard, batch_size: usize, step_ns: i128, emitted_toks: usize) void {
+        const idx = regimeIndex(batch_size) orelse return;
+        const prev = self.regimes[idx].bypassed;
+        self.observeSpec(batch_size, step_ns, emitted_toks);
+        logTransition(batch_size, prev, &self.regimes[idx]);
+    }
+
+    pub fn observeArAndLog(self: *BatchSpecCostGuard, batch_size: usize, step_ns: i128, emitted_toks: usize) void {
+        const idx = regimeIndex(batch_size) orelse return;
+        const prev = self.regimes[idx].bypassed;
+        self.observeAr(batch_size, step_ns, emitted_toks);
+        logTransition(batch_size, prev, &self.regimes[idx]);
+    }
+};
+
 /// Picks global argmax token ID across vocab-sharded ranks with lowest-ID tie-breaking.
 pub fn pickGlobalArgmaxPair(vals: []const f32, local_ids: []const u32, vocab_offs: []const u32) u32 {
     var best_val: f32 = -std.math.inf(f32);
@@ -512,4 +620,38 @@ test "mtp_core MtpDepthState adaptive K, bypass backoff, argmax tie-break, stop 
     try std.testing.expectEqual(@as(u32, 0), zc.count_u32);
     const d2d = buildD2DCopyDesc(0x1000, 0x2000, 256);
     try std.testing.expectEqual(@as(u32, 64), d2d.count_u32);
+}
+
+test "BatchSpecCostGuard bypasses slower batched MTP and recovers on probe" {
+    var g = BatchSpecCostGuard{};
+    try std.testing.expect(!g.shouldBypass(1));
+    for (0..BatchSpecCostGuard.WARMUP_SAMPLES) |_| {
+        try std.testing.expect(!g.shouldBypass(4));
+        g.observeSpec(4, 52_000_000, 4); // 13.0 ms/tok
+    }
+    try std.testing.expect(!g.shouldBypass(2)); // Regime isolation: B=2 unaffected.
+    for (0..BatchSpecCostGuard.WARMUP_SAMPLES) |_| {
+        try std.testing.expect(g.shouldBypass(4));
+        g.observeAr(4, 38_000_000, 4); // 9.5 ms/tok
+    }
+    try std.testing.expect(g.regimes[2].bypassed);
+    for (0..BatchSpecCostGuard.PROBE_INTERVAL - 1) |_| {
+        try std.testing.expect(g.shouldBypass(4));
+    }
+    try std.testing.expect(!g.shouldBypass(4));
+    for (0..12) |_| {
+        g.observeSpec(4, 24_000_000, 4); // 6.0 ms/tok < 9.5 ms/tok
+    }
+    try std.testing.expect(!g.regimes[2].bypassed);
+    try std.testing.expect(!g.shouldBypass(4));
+    for (0..BatchSpecCostGuard.WARMUP_SAMPLES) |_| {
+        try std.testing.expect(!g.shouldBypass(2));
+        g.observeSpec(2, 20_000_000, 4); // 5.0 ms/tok
+    }
+    for (0..BatchSpecCostGuard.WARMUP_SAMPLES) |_| {
+        try std.testing.expect(g.shouldBypass(2));
+        g.observeAr(2, 18_000_000, 2); // 9.0 ms/tok
+    }
+    try std.testing.expect(!g.regimes[0].bypassed);
+    try std.testing.expect(!g.shouldBypass(2));
 }

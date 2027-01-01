@@ -9,6 +9,7 @@
 #include "hix2_kir_math.h"
 #include "hix2_kir_mma.h"
 #include "hix2_kir_reduce.h"
+#include "hix2_kir_rkv_gqa.h"
 #include "hix2_wmma.h"
 #include "hix2_fwht.h"
 #include "../quant/hix2_fq4_quant_util.h"
@@ -1416,6 +1417,132 @@ extern "C" __global__ __launch_bounds__(256)
 void hix2_glimmer_attn_tiled_split_bq8_i8(Hix2GlimmerAttnArgs a) {
     constexpr bool kWmma = hix2_kir::kTargetArch.has_wmma_f16;
     glimmer_attn_tiled_run<true, kWmma, true, kWmma ? 128u : 64u>(a);
+}
+
+// ---------------------------------------------------------------------------
+// 6b. Pure-sdot4 INT8-P tiled prefill attention for opted-in INT8_PER32 KV
+//     (144 B/rec: 128 i8 + 4x packed (f16 sc, f16 zp), no FWHT-32).
+//     Reuses hix2_kir::rkv_gqa_prefill_d128_sdot4_impl with PlainInt8Per32=true.
+//     Grid: (ceil(m_tokens / chunk_br), n_kv, n_splits), Block: (128, 1, 1)
+//     where chunk_br = 32 / (n_q / n_kv). Never used on lossless FP16 KV.
+// ---------------------------------------------------------------------------
+template <bool IsSplit>
+__device__ __forceinline__ void glimmer_attn_prefill_i8_sdot4_impl(const Hix2GlimmerAttnArgs& a) {
+    constexpr uint32_t kHeadDim = 128u;
+    constexpr uint32_t kRecBytes = 144u;
+    constexpr float kLn2 = 0.6931471805599453f;
+    constexpr float kAttnScaleL2 = 0.08838834764831845f * hix2_kir::kLog2e;
+    if (a.head_dim != kHeadDim || a.kv_mode != 1u || a.n_kv == 0u || (a.n_q % a.n_kv) != 0u) return;
+    const uint32_t gqa = a.n_q / a.n_kv;
+    if (gqa == 0u || gqa > 16u) return;
+    const uint32_t chunk_br = hix2_kir::kRkvGqaPfRows / gqa;
+    const uint32_t t0 = static_cast<uint32_t>(blockIdx.x) * chunk_br;
+    const uint32_t kv_h = static_cast<uint32_t>(blockIdx.y);
+    const uint32_t sp = IsSplit ? static_cast<uint32_t>(blockIdx.z) : 0u;
+    const uint32_t ns = IsSplit ? a.n_splits : 1u;
+    if (t0 >= a.m_tokens || kv_h >= a.n_kv || (IsSplit && sp >= ns)) return;
+
+    const uint64_t pool_recs = static_cast<uint64_t>(a.n_kv) * a.page_size;
+    const uint64_t blk_bytes = pool_recs * 2ull * kRecBytes;
+    const uint64_t v_blk_off = pool_recs * kRecBytes;
+    const uint64_t kh_rec_off = static_cast<uint64_t>(kv_h) * a.page_size;
+    const uint32_t ring = (a.kv_ring_slots != 0u) ? a.kv_ring_slots : a.window;
+    G_CPTR(uint8_t) kv_pool = reinterpret_cast<G_CPTR(uint8_t)>(a.kv_pool_va);
+    G_CPTR(uint32_t) bt = reinterpret_cast<G_CPTR(uint32_t)>(a.block_table_va);
+    G_CPTR(uint16_t) q_base = reinterpret_cast<G_CPTR(uint16_t)>(a.q_va);
+    G_CPTR(uint16_t) gate_base = reinterpret_cast<G_CPTR(uint16_t)>(a.gate_va);
+    G_PTR(uint16_t) out_base = reinterpret_cast<G_PTR(uint16_t)>(a.out_va);
+    G_PTR(float) partial_base = reinterpret_cast<G_PTR(float)>(a.partial_va);
+
+    auto load_q = [&](uint32_t tq, uint32_t g, uint32_t kg, uint32_t, uint32_t, uint32_t, float qf[16]) __attribute__((always_inline)) {
+        const uint32_t h = kv_h * gqa + g;
+        G_CPTR(uint4) qp = reinterpret_cast<G_CPTR(uint4)>(
+            q_base + (static_cast<uint64_t>(t0 + tq) * a.n_q + h) * kHeadDim + kg * 16u);
+        #pragma unroll
+        for (uint32_t u = 0u; u < 2u; ++u) {
+            const uint4 qv = qp[u];
+            hix2_unpack_h2_word(qv.x, qf[u * 8u + 0u], qf[u * 8u + 1u]);
+            hix2_unpack_h2_word(qv.y, qf[u * 8u + 2u], qf[u * 8u + 3u]);
+            hix2_unpack_h2_word(qv.z, qf[u * 8u + 4u], qf[u * 8u + 5u]);
+            hix2_unpack_h2_word(qv.w, qf[u * 8u + 6u], qf[u * 8u + 7u]);
+        }
+    };
+
+    auto resolve_kv = [&](uint32_t kp, G_CPTR(uint8_t)& k_rec, G_CPTR(uint8_t)& v_rec) __attribute__((always_inline)) {
+        const uint32_t eff_p = (a.window != 0u) ? (kp % ring) : kp;
+        const uint32_t pb = bt[eff_p / a.page_size];
+        const uint32_t ps = eff_p % a.page_size;
+        G_CPTR(uint8_t) blk = kv_pool + static_cast<uint64_t>(pb) * blk_bytes;
+        k_rec = blk + (kh_rec_off + ps) * kRecBytes;
+        v_rec = blk + v_blk_off + (kh_rec_off + ps) * kRecBytes;
+    };
+
+    auto no_rel = [&](uint32_t, uint32_t, uint32_t) __attribute__((always_inline)) -> float { return 0.0f; };
+
+    auto epilogue = [&](uint32_t tq, uint32_t g, uint32_t kg_e, uint32_t d_off_e, float m_r, float l_r, const float of[16]) __attribute__((always_inline)) {
+        const uint32_t h = kv_h * gqa + g;
+        const uint32_t tok = t0 + tq;
+        if constexpr (!IsSplit) {
+            const float inv_l = (l_r > 0.0f) ? (1.0f / l_r) : 0.0f;
+            const uint64_t out_off = (static_cast<uint64_t>(tok) * a.n_q + h) * kHeadDim + d_off_e;
+            G_PTR(uint2) op = reinterpret_cast<G_PTR(uint2)>(out_base + out_off);
+            if (gate_base != nullptr) {
+                G_CPTR(uint4) gp = reinterpret_cast<G_CPTR(uint4)>(gate_base + out_off);
+                #pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const uint4 g4 = gp[i];
+                    float g0, g1, g2, g3;
+                    hix2_unpack_h2_word(g4.x, g0, g1);
+                    hix2_unpack_h2_word(g4.y, g2, g3);
+                    const float r0 = hix2_round_f16_f(of[i * 8 + 0] * inv_l) * glimmer_sigmoid_f32(g0);
+                    const float r1 = hix2_round_f16_f(of[i * 8 + 1] * inv_l) * glimmer_sigmoid_f32(g1);
+                    const float r2 = hix2_round_f16_f(of[i * 8 + 2] * inv_l) * glimmer_sigmoid_f32(g2);
+                    const float r3 = hix2_round_f16_f(of[i * 8 + 3] * inv_l) * glimmer_sigmoid_f32(g3);
+                    op[2 * i] = make_uint2(hix2_kir::rkv_gqa_pack_h2(r0, r1), hix2_kir::rkv_gqa_pack_h2(r2, r3));
+                    hix2_unpack_h2_word(g4.z, g0, g1);
+                    hix2_unpack_h2_word(g4.w, g2, g3);
+                    const float r4 = hix2_round_f16_f(of[i * 8 + 4] * inv_l) * glimmer_sigmoid_f32(g0);
+                    const float r5 = hix2_round_f16_f(of[i * 8 + 5] * inv_l) * glimmer_sigmoid_f32(g1);
+                    const float r6 = hix2_round_f16_f(of[i * 8 + 6] * inv_l) * glimmer_sigmoid_f32(g2);
+                    const float r7 = hix2_round_f16_f(of[i * 8 + 7] * inv_l) * glimmer_sigmoid_f32(g3);
+                    op[2 * i + 1] = make_uint2(hix2_kir::rkv_gqa_pack_h2(r4, r5), hix2_kir::rkv_gqa_pack_h2(r6, r7));
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    op[i] = make_uint2(
+                        hix2_kir::rkv_gqa_pack_h2(of[i * 4 + 0] * inv_l, of[i * 4 + 1] * inv_l),
+                        hix2_kir::rkv_gqa_pack_h2(of[i * 4 + 2] * inv_l, of[i * 4 + 3] * inv_l));
+                }
+            }
+        } else {
+            G_PTR(float) ps = partial_base +
+                ((static_cast<uint64_t>(tok) * a.n_q + h) * ns + sp) * 130u;
+            if (kg_e == 0u) {
+                ps[0] = (l_r > 0.0f) ? (m_r * kLn2) : -INFINITY;
+                ps[1] = l_r;
+            }
+            G_PTR(float4) pd = reinterpret_cast<G_PTR(float4)>(ps + 2u + d_off_e);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                pd[i] = make_float4(of[i * 4 + 0], of[i * 4 + 1], of[i * 4 + 2], of[i * 4 + 3]);
+            }
+        }
+    };
+
+    hix2_kir::rkv_gqa_prefill_d128_sdot4_impl<8u, 8u, IsSplit, false, true>(
+        t0, a.m_tokens, a.start_pos, a.window, gqa, sp, ns, kAttnScaleL2,
+        load_q, resolve_kv, no_rel, epilogue);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2)
+void hix2_glimmer_attn_prefill_i8_sdot4(Hix2GlimmerAttnArgs a) {
+    glimmer_attn_prefill_i8_sdot4_impl<false>(a);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2)
+void hix2_glimmer_attn_prefill_split_i8_sdot4(Hix2GlimmerAttnArgs a) {
+    glimmer_attn_prefill_i8_sdot4_impl<true>(a);
 }
 
 // ---------------------------------------------------------------------------

@@ -155,6 +155,9 @@ pub const Hi2V7Kernels = struct {
     gemm_plain8_sdot4_bm64_bn128: ?hal.KernelDesc = null,
     gemm_p3tri_sdot4_bm64_bn64: ?hal.KernelDesc = null,
     gemm_p3tri_exp64_sdot4_bm64_bn64: ?hal.KernelDesc = null,
+    gemm_p3tri_c5_sdot4_bm128_bn64: ?hal.KernelDesc = null,
+    gemm_p3tri_c6_sdot4_bm128_bn64: ?hal.KernelDesc = null,
+    gemm_p3tri_exp64_c6_sdot4_bm128_bn64: ?hal.KernelDesc = null,
     gemv_p3tri_sk4_m1: ?hal.KernelDesc = null,
     gemv_p3tri_sk8_m1: ?hal.KernelDesc = null,
     gemv_p3tri_sk4_m4: ?hal.KernelDesc = null,
@@ -272,6 +275,9 @@ pub const Hi2V7Kernels = struct {
         const gemm_plain8_sdot4_bm64_bn128 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemm_plain8_sdot4_bm64_bn128") catch null else null;
         const gemm_p3tri_sdot4_bm64_bn64 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemm_p3tri_sdot4_bm64_bn64") catch null else null;
         const gemm_p3tri_exp64_sdot4_bm64_bn64 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemm_p3tri_exp64_sdot4_bm64_bn64") catch null else null;
+        const gemm_p3tri_c5_sdot4_bm128_bn64 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemm_p3tri_c5_sdot4_bm128_bn64") catch null else null;
+        const gemm_p3tri_c6_sdot4_bm128_bn64 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemm_p3tri_c6_sdot4_bm128_bn64") catch null else null;
+        const gemm_p3tri_exp64_c6_sdot4_bm128_bn64 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemm_p3tri_exp64_c6_sdot4_bm128_bn64") catch null else null;
         const gemv_p3tri_sk4_m1 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_sk4_m1") catch null else null;
         const gemv_p3tri_sk8_m1 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_sk8_m1") catch null else null;
         const gemv_p3tri_sk4_m4 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_sk4_m4") catch null else null;
@@ -423,6 +429,9 @@ pub const Hi2V7Kernels = struct {
             .gemm_plain8_sdot4_bm64_bn128 = gemm_plain8_sdot4_bm64_bn128,
             .gemm_p3tri_sdot4_bm64_bn64 = gemm_p3tri_sdot4_bm64_bn64,
             .gemm_p3tri_exp64_sdot4_bm64_bn64 = gemm_p3tri_exp64_sdot4_bm64_bn64,
+            .gemm_p3tri_c5_sdot4_bm128_bn64 = gemm_p3tri_c5_sdot4_bm128_bn64,
+            .gemm_p3tri_c6_sdot4_bm128_bn64 = gemm_p3tri_c6_sdot4_bm128_bn64,
+            .gemm_p3tri_exp64_c6_sdot4_bm128_bn64 = gemm_p3tri_exp64_c6_sdot4_bm128_bn64,
             .gemv_p3tri_sk4_m1 = gemv_p3tri_sk4_m1,
             .gemv_p3tri_sk8_m1 = gemv_p3tri_sk8_m1,
             .gemv_p3tri_sk4_m4 = gemv_p3tri_sk4_m4,
@@ -1491,6 +1500,25 @@ pub fn launchMatmulWithScratch(
         } else if (p8_fast_ok and mc >= 16 and (mat.rows % 64) == 0 and (mat.cols % 64) == 0 and k.gemm_plain8_sdot4_bm64_bn64 != null) {
             kd = k.gemm_plain8_sdot4_bm64_bn64.?;
             grid = .{ (mat.rows + 63) / 64, (mc + 63) / 64, 1 };
+            block = .{ 256, 1, 1 };
+        } else if (p3tri_gemm_ok and !is_soa and mat.n_words >= p3tri_min_words and mc >= 64 and
+            mat.blk_k == 0 and mat.uniform_cid == 5 and k.gemm_p3tri_c5_sdot4_bm128_bn64 != null)
+        {
+            kd = k.gemm_p3tri_c5_sdot4_bm128_bn64.?;
+            grid = .{ (mat.rows + 63) / 64, (mc + 127) / 128, 1 };
+            block = .{ 256, 1, 1 };
+        } else if (p3tri_gemm_ok and !is_soa and mat.n_words >= p3tri_min_words and mc >= 64 and
+            mat.blk_k == 0 and mat.uniform_cid == 6 and k.gemm_p3tri_c6_sdot4_bm128_bn64 != null)
+        {
+            kd = k.gemm_p3tri_c6_sdot4_bm128_bn64.?;
+            grid = .{ (mat.rows + 63) / 64, (mc + 127) / 128, 1 };
+            block = .{ 256, 1, 1 };
+        } else if (p3tri_gemm_ok and !is_soa and mat.n_words >= p3tri_min_words and mc >= 64 and
+            mat.blk_k == 64 and mat.exp_u4_va != 0 and (mat.cols % 128) == 0 and
+            mat.uniform_cid == 6 and k.gemm_p3tri_exp64_c6_sdot4_bm128_bn64 != null)
+        {
+            kd = k.gemm_p3tri_exp64_c6_sdot4_bm128_bn64.?;
+            grid = .{ (mat.rows + 63) / 64, (mc + 127) / 128, 1 };
             block = .{ 256, 1, 1 };
         } else if (p3tri_gemm_ok and mat.blk_k == 0 and k.gemm_p3tri_sdot4_bm64_bn64 != null) {
             kd = k.gemm_p3tri_sdot4_bm64_bn64.?;
@@ -3188,6 +3216,9 @@ test "launchMatmul routes dense p3tri/exp64 (HIP) and cid=9/38 sk16 (Metal)" {
         .fwht_quant_i8 = mkKd(16),
         .gemm_p3tri_sdot4_bm64_bn64 = mkKd(30),
         .gemm_p3tri_exp64_sdot4_bm64_bn64 = mkKd(31),
+        .gemm_p3tri_c5_sdot4_bm128_bn64 = mkKd(50),
+        .gemm_p3tri_c6_sdot4_bm128_bn64 = mkKd(51),
+        .gemm_p3tri_exp64_c6_sdot4_bm128_bn64 = mkKd(52),
         .gemv_p3tri_sk4_m1 = mkKd(32),
         .gemv_p3tri_sk8_m1 = mkKd(33),
         .gemv_p3tri_exp64_sk4_m1 = mkKd(34),
@@ -3283,7 +3314,24 @@ test "launchMatmul routes dense p3tri/exp64 (HIP) and cid=9/38 sk16 (Metal)" {
 
     fake.order_len = 0;
     try launchMatmul(fake.device(), undefined, k, m_down, 0x3000_0000, 0x4000_0000, 0x5000_0000, 0, 64, m_down.rows, m_down.cols, m_down.cols, false, false, false, .{});
+    try std.testing.expectEqual(@as(u8, 52), fake.order_log[0]); // gemm_p3tri_exp64_c6_sdot4_bm128_bn64
+
+    fake.order_len = 0;
+    try launchMatmul(fake.device(), undefined, k, m_down, 0x3000_0000, 0x4000_0000, 0x5000_0000, 0, 32, m_down.rows, m_down.cols, m_down.cols, false, false, false, .{});
     try std.testing.expectEqual(@as(u8, 31), fake.order_log[0]); // gemm_p3tri_exp64_sdot4_bm64_bn64
+
+    var m_c5_pf = m_c5_big;
+    m_c5_pf.rows = 4992;
+    fake.order_len = 0;
+    try launchMatmul(fake.device(), undefined, k, m_c5_pf, 0x3000_0000, 0x4000_0000, 0, 0, 128, m_c5_pf.rows, m_c5_pf.cols, m_c5_pf.cols, false, false, false, .{});
+    try std.testing.expectEqual(@as(u8, 50), fake.order_log[0]); // gemm_p3tri_c5_sdot4_bm128_bn64
+
+    var m_c6_pf = m_c5_pf;
+    m_c6_pf.uniform_cid = 6;
+    m_c6_pf.n_words = 24;
+    fake.order_len = 0;
+    try launchMatmul(fake.device(), undefined, k, m_c6_pf, 0x3000_0000, 0x4000_0000, 0, 0, 128, m_c6_pf.rows, m_c6_pf.cols, m_c6_pf.cols, false, false, false, .{});
+    try std.testing.expectEqual(@as(u8, 51), fake.order_log[0]); // gemm_p3tri_c6_sdot4_bm128_bn64
 
     // Metal 4 cid=9 & cid=38 AoS sk16 parity routing
     k.is_metal = true;

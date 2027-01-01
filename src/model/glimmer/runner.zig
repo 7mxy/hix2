@@ -1900,6 +1900,38 @@ pub const Runner = struct {
         };
     }
 
+    fn i8Sdot4PrefillEligible(
+        kv_mode: types.KvCacheMode,
+        wmma_enabled: bool,
+        m_tokens: u32,
+        head_group: u32,
+        hd: u32,
+        has_unsplit: bool,
+        has_split: bool,
+    ) bool {
+        return kv_mode == .int8_per32 and
+            !wmma_enabled and
+            m_tokens >= 16 and
+            hd == 128 and
+            head_group > 0 and
+            head_group <= 16 and
+            (32 % head_group) == 0 and
+            has_unsplit and
+            has_split;
+    }
+
+    fn canUseI8Sdot4Prefill(self: *const Runner, m_tokens: u32, head_group: u32, hd: u32) bool {
+        return i8Sdot4PrefillEligible(
+            self.kv_mode,
+            self.wmma_enabled,
+            m_tokens,
+            head_group,
+            hd,
+            self.k.attn_prefill_i8_sdot4 != null,
+            self.k.attn_prefill_split_i8_sdot4 != null,
+        );
+    }
+
     fn computeGlimmerAttnSplits(self: *const Runner, m_tokens: u32, kv_len_hint: u32, is_batched: bool) u32 {
         const arch = arch_spec.specForGfxTarget(self.device.gfxTarget(self.dev_idx));
         const cu_count = prefill_heuristics.cuCount(self.device, self.dev_idx);
@@ -1908,7 +1940,13 @@ pub const Runner = struct {
         const kv_heads = self.w.tp.kv_heads_loc;
         const head_group: u32 = q_heads / @max(@as(u32, 1), kv_heads);
         const use_tiled_attn: bool = (!is_batched and m_tokens > 8 and (64 % head_group) == 0);
-        const br: u32 = if (use_tiled_attn) selectTiledAttnLayout(self.wmma_enabled, m_tokens, head_group).bq else 1;
+        const br: u32 = if (use_tiled_attn)
+            (if (self.canUseI8Sdot4Prefill(m_tokens, head_group, mc.head_dim))
+                @as(u32, 32) / head_group
+            else
+                selectTiledAttnLayout(self.wmma_enabled, m_tokens, head_group).bq)
+        else
+            1;
         const rec_bytes: u64 = @intCast((kv_pager.headRecordBytesK(self.kv_mode, mc.head_dim) + kv_pager.headRecordBytesV(self.kv_mode, mc.head_dim)) / 2);
         const kv_bytes_per_key: u64 = 2 * @as(u64, kv_heads) * rec_bytes;
         return prefill_heuristics.computeAttnSplitsForArch(
@@ -2502,32 +2540,54 @@ pub const Runner = struct {
                 }
             } else if (use_tiled_attn) {
                 const G = Q_heads / KV_heads;
-                const attn_layout = selectTiledAttnLayout(self.wmma_enabled, m_tokens, G);
-                if (m_tokens <= MAX_LOGIT_ROWS and attn_splits > 1) {
-                    const tiled_split_k = if (attn_layout.use_bq8)
-                        (if (self.kv_mode == .int8_per32) self.k.attn_tiled_split_bq8_i8 else self.k.attn_tiled_split_bq8_f16)
-                    else if (self.wmma_enabled)
-                        (if (self.kv_mode == .int8_per32) self.k.attn_tiled_split_i8 else self.k.attn_tiled_split_f16)
-                    else
-                        (if (self.kv_mode == .int8_per32) self.k.attn_tiled_split_nowmma_i8 else self.k.attn_tiled_split_nowmma_f16);
-                    try self.submitKernel(tiled_split_k, .{ (m_tokens + attn_layout.bq - 1) / attn_layout.bq, KV_heads, attn_splits }, .{ attn_layout.threads, 1, 1 }, &aa, .{ .barrier = true });
-                    if (capturing and !is_batched) {
-                        if (active_graph) |g| {
-                            try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerAttnArgs, "start_pos"), layer_pos_patch);
+                if (self.canUseI8Sdot4Prefill(m_tokens, G, hd)) {
+                    const chunk_br: u32 = 32 / G;
+                    const gx: u32 = (m_tokens + chunk_br - 1) / chunk_br;
+                    if (m_tokens <= MAX_LOGIT_ROWS and attn_splits > 1) {
+                        const sp_k = self.k.attn_prefill_split_i8_sdot4 orelse return error.MissingGlimmerI8PrefillKernel;
+                        try self.submitKernel(sp_k, .{ gx, KV_heads, attn_splits }, .{ 128, 1, 1 }, &aa, .{ .barrier = true });
+                        if (capturing and !is_batched) {
+                            if (active_graph) |g| {
+                                try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerAttnArgs, "start_pos"), layer_pos_patch);
+                            }
+                        }
+                        try self.submitKernel(self.k.attn_combine, .{ m_tokens, Q_heads, 1 }, .{ 32, 1, 1 }, &aa, .{ .barrier = true });
+                    } else {
+                        try self.submitKernel(self.k.attn_prefill_i8_sdot4.?, .{ gx, KV_heads, 1 }, .{ 128, 1, 1 }, &aa, .{ .barrier = true });
+                        if (capturing and !is_batched) {
+                            if (active_graph) |g| {
+                                try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerAttnArgs, "start_pos"), layer_pos_patch);
+                            }
                         }
                     }
-                    try self.submitKernel(self.k.attn_combine, .{ m_tokens, Q_heads, 1 }, .{ 32, 1, 1 }, &aa, .{ .barrier = true });
                 } else {
-                    const tiled_k = if (attn_layout.use_bq8)
-                        (if (self.kv_mode == .int8_per32) self.k.attn_tiled_bq8_i8 else self.k.attn_tiled_bq8_f16)
-                    else if (self.wmma_enabled)
-                        (if (self.kv_mode == .int8_per32) self.k.attn_tiled_i8 else self.k.attn_tiled_f16)
-                    else
-                        (if (self.kv_mode == .int8_per32) self.k.attn_tiled_nowmma_i8 else self.k.attn_tiled_nowmma_f16);
-                    try self.submitKernel(tiled_k, .{ (m_tokens + attn_layout.bq - 1) / attn_layout.bq, KV_heads, 1 }, .{ attn_layout.threads, 1, 1 }, &aa, .{ .barrier = true });
-                    if (capturing and !is_batched) {
-                        if (active_graph) |g| {
-                            try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerAttnArgs, "start_pos"), layer_pos_patch);
+                    const attn_layout = selectTiledAttnLayout(self.wmma_enabled, m_tokens, G);
+                    if (m_tokens <= MAX_LOGIT_ROWS and attn_splits > 1) {
+                        const tiled_split_k = if (attn_layout.use_bq8)
+                            (if (self.kv_mode == .int8_per32) self.k.attn_tiled_split_bq8_i8 else self.k.attn_tiled_split_bq8_f16)
+                        else if (self.wmma_enabled)
+                            (if (self.kv_mode == .int8_per32) self.k.attn_tiled_split_i8 else self.k.attn_tiled_split_f16)
+                        else
+                            (if (self.kv_mode == .int8_per32) self.k.attn_tiled_split_nowmma_i8 else self.k.attn_tiled_split_nowmma_f16);
+                        try self.submitKernel(tiled_split_k, .{ (m_tokens + attn_layout.bq - 1) / attn_layout.bq, KV_heads, attn_splits }, .{ attn_layout.threads, 1, 1 }, &aa, .{ .barrier = true });
+                        if (capturing and !is_batched) {
+                            if (active_graph) |g| {
+                                try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerAttnArgs, "start_pos"), layer_pos_patch);
+                            }
+                        }
+                        try self.submitKernel(self.k.attn_combine, .{ m_tokens, Q_heads, 1 }, .{ 32, 1, 1 }, &aa, .{ .barrier = true });
+                    } else {
+                        const tiled_k = if (attn_layout.use_bq8)
+                            (if (self.kv_mode == .int8_per32) self.k.attn_tiled_bq8_i8 else self.k.attn_tiled_bq8_f16)
+                        else if (self.wmma_enabled)
+                            (if (self.kv_mode == .int8_per32) self.k.attn_tiled_i8 else self.k.attn_tiled_f16)
+                        else
+                            (if (self.kv_mode == .int8_per32) self.k.attn_tiled_nowmma_i8 else self.k.attn_tiled_nowmma_f16);
+                        try self.submitKernel(tiled_k, .{ (m_tokens + attn_layout.bq - 1) / attn_layout.bq, KV_heads, 1 }, .{ attn_layout.threads, 1, 1 }, &aa, .{ .barrier = true });
+                        if (capturing and !is_batched) {
+                            if (active_graph) |g| {
+                                try g.recordPatch(0, @offsetOf(abi.Hix2GlimmerAttnArgs, "start_pos"), layer_pos_patch);
+                            }
                         }
                     }
                 }
@@ -5295,4 +5355,14 @@ test "Metal GPU parity: Glimmer ops, HI2 v7 (cid 40/41/43), and FITQ 2.0" {
         try dev.copyD2H(std.mem.sliceAsBytes(&d_sc_got), arena.buf, d_sc.offset);
         for (d_sc_got) |s| try std.testing.expect(s > 0.0 and std.math.isFinite(s));
     }
+}
+
+test "glimmer i8 sdot4 prefill eligibility requires both unsplit and split symbols" {
+    try std.testing.expect(Runner.i8Sdot4PrefillEligible(.int8_per32, false, 16, 8, 128, true, true));
+    // Unsplit-only or split-only must fall back to tiled attention so split planning matches dispatch.
+    try std.testing.expect(!Runner.i8Sdot4PrefillEligible(.int8_per32, false, 16, 8, 128, true, false));
+    try std.testing.expect(!Runner.i8Sdot4PrefillEligible(.int8_per32, false, 16, 8, 128, false, true));
+    try std.testing.expect(!Runner.i8Sdot4PrefillEligible(.fp16, false, 16, 8, 128, true, true));
+    try std.testing.expect(!Runner.i8Sdot4PrefillEligible(.int8_per32, true, 16, 8, 128, true, true));
+    try std.testing.expect(!Runner.i8Sdot4PrefillEligible(.int8_per32, false, 15, 8, 128, true, true));
 }

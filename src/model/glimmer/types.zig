@@ -341,6 +341,8 @@ pub const Kernels = struct {
     attn_tiled_bq8_i8: hal.KernelDesc,
     attn_tiled_split_bq8_f16: hal.KernelDesc,
     attn_tiled_split_bq8_i8: hal.KernelDesc,
+    attn_prefill_i8_sdot4: ?hal.KernelDesc = null,
+    attn_prefill_split_i8_sdot4: ?hal.KernelDesc = null,
     swiglu: hal.KernelDesc,
     logit_scale_softcap: hal.KernelDesc,
     embed_gather_f16: hal.KernelDesc,
@@ -516,6 +518,8 @@ pub fn loadKernelsFull(
         .rmsnorm_fwht_quant_i8 = "hix2_glimmer_rmsnorm_fwht_quant_i8",
         .post_add_rmsnorm_fwht_quant_i8 = "hix2_glimmer_post_add_rmsnorm_fwht_quant_i8",
         .swiglu_strip_fwht_quant_i8 = "hix2_glimmer_swiglu_strip_fwht_quant_i8",
+        .attn_prefill_i8_sdot4 = "hix2_glimmer_attn_prefill_i8_sdot4",
+        .attn_prefill_split_i8_sdot4 = "hix2_glimmer_attn_prefill_split_i8_sdot4",
     }, .allow_missing);
     const fq4_syms = .{
         .fq4_embed_lookup = "hix2_fq4_embed_lookup",

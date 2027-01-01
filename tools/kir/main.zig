@@ -859,8 +859,8 @@ pub fn main(init: std.process.Init) !u8 {
 // Unit tests
 // ===========================================================================
 
-test "all 13 canonical RDNA targets and vgprFileSpec aliases" {
-    try std.testing.expectEqual(@as(usize, 13), targets.ALL_TARGETS.len);
+test "all 14 canonical RDNA targets and vgprFileSpec aliases" {
+    try std.testing.expectEqual(@as(usize, 14), targets.ALL_TARGETS.len);
     for (targets.ALL_TARGETS) |t| {
         try std.testing.expectEqual(@as(u32, 32), t.wave_size);
         try std.testing.expectEqual(@as(u32, 2), t.simds_per_cu);

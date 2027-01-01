@@ -2,7 +2,7 @@
 //! Hardware specs & CU/cache-aware runtime scheduler for RDNA1 / RDNA2 / RDNA3 / RDNA4.
 const std = @import("std");
 
-pub const ArchId = enum { gfx1010, gfx1011, gfx1012, gfx1030, gfx1031, gfx1100, gfx1101, gfx1102, gfx1103, gfx1150, gfx1151, gfx1200, gfx1201 };
+pub const ArchId = enum { gfx1010, gfx1011, gfx1012, gfx1030, gfx1031, gfx1100, gfx1101, gfx1102, gfx1103, gfx1150, gfx1151, gfx1200, gfx1201, gfx1036 };
 
 pub const ArchFamily = enum { rdna1, rdna2, rdna3, rdna4 };
 
@@ -85,6 +85,7 @@ pub fn specFor(id: ArchId) ArchSpec {
         .gfx1151 => .{ .id = .gfx1151, .family = .rdna3, .default_cus = 40, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1536, .vgpr_granule = 24, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_alloc_granule = 1024, .lds_banks = 32, .l0_kb = 32, .l1_kb = 256, .l2_mb = 4, .l3_infinity_cache_mb = 32, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = false, .has_dot2_f16 = true, .has_wmma_f16 = true, .has_wmma_bf16 = true, .has_wmma_i8 = true, .has_wmma_i4 = true, .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 }, .vcn = .{ .vcn_major = 4, .vcn_minor = 0, .vcn_instances = 2, .jpeg_rings = 2, .unified_queue = true, .has_hw_jpeg = true, .direct_packetj_0x4000 = true, .y_pitch_align_bytes = 256, .height_align_px = 16, .max_surface_dim = 16384 } },
         .gfx1200 => .{ .id = .gfx1200, .family = .rdna4, .default_cus = 32, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1536, .vgpr_granule = 24, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_alloc_granule = 1024, .lds_banks = 32, .l0_kb = 32, .l1_kb = 256, .l2_mb = 4, .l3_infinity_cache_mb = 32, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = false, .has_dot2_f16 = true, .has_wmma_f16 = true, .has_wmma_bf16 = true, .has_wmma_i8 = true, .has_wmma_i4 = true, .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 }, .vcn = .{ .vcn_major = 5, .vcn_minor = 0, .vcn_instances = 1, .jpeg_rings = 1, .unified_queue = true, .has_hw_jpeg = true, .direct_packetj_0x4000 = false, .y_pitch_align_bytes = 256, .height_align_px = 16, .max_surface_dim = 16384 } },
         .gfx1201 => .{ .id = .gfx1201, .family = .rdna4, .default_cus = 64, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1536, .vgpr_granule = 24, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_alloc_granule = 1024, .lds_banks = 32, .l0_kb = 32, .l1_kb = 256, .l2_mb = 8, .l3_infinity_cache_mb = 64, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = false, .has_dot2_f16 = true, .has_wmma_f16 = true, .has_wmma_bf16 = true, .has_wmma_i8 = true, .has_wmma_i4 = true, .wmma_mnk = .{ .m = 16, .n = 16, .k = 16 }, .vcn = .{ .vcn_major = 5, .vcn_minor = 0, .vcn_instances = 1, .jpeg_rings = 1, .unified_queue = true, .has_hw_jpeg = true, .direct_packetj_0x4000 = false, .y_pitch_align_bytes = 256, .height_align_px = 16, .max_surface_dim = 16384 } },
+        .gfx1036 => .{ .id = .gfx1036, .family = .rdna2, .default_cus = 2, .wave_size = 32, .simds_per_cu = 2, .vgprs_per_simd = 1024, .vgpr_granule = 16, .max_waves_per_simd = 16, .lds_per_cu_bytes = 65536, .lds_alloc_granule = 1024, .lds_banks = 32, .l0_kb = 16, .l1_kb = 128, .l2_mb = 1, .l3_infinity_cache_mb = 0, .cache_line_bytes = 128, .has_dot4_i8 = true, .has_dot8_i4 = true, .has_dot2_f16 = true, .has_wmma_f16 = false, .has_wmma_bf16 = false, .has_wmma_i8 = false, .has_wmma_i4 = false, .wmma_mnk = .{ .m = 0, .n = 0, .k = 0 }, .vcn = .{ .vcn_major = 3, .vcn_minor = 1, .vcn_instances = 1, .jpeg_rings = 1, .unified_queue = false, .has_hw_jpeg = true, .direct_packetj_0x4000 = true, .y_pitch_align_bytes = 256, .height_align_px = 16, .max_surface_dim = 16384 } },
     };
 }
 
@@ -102,6 +103,7 @@ pub fn parseArchName(name: []const u8) ?ArchId {
     if (std.mem.eql(u8, name, "gfx1151")) return .gfx1151;
     if (std.mem.eql(u8, name, "gfx1200")) return .gfx1200;
     if (std.mem.eql(u8, name, "gfx1201")) return .gfx1201;
+    if (std.mem.eql(u8, name, "gfx1036")) return .gfx1036;
     if (std.mem.startsWith(u8, name, "gfx101")) return .gfx1011;
     if (std.mem.startsWith(u8, name, "gfx103")) return .gfx1030;
     if (std.mem.startsWith(u8, name, "gfx110")) return .gfx1101;
@@ -113,8 +115,9 @@ pub fn archIdFromGfxTarget(gfx_target: u32) ArchId {
         100100 => .gfx1010,
         100101 => .gfx1011,
         100102 => .gfx1012,
-        100300, 100302...100306 => .gfx1030,
+        100300, 100302...100305 => .gfx1030,
         100301 => .gfx1031,
+        100306 => .gfx1036,
         110000 => .gfx1100,
         110001 => .gfx1101,
         110002 => .gfx1102,

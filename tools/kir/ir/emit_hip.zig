@@ -860,6 +860,7 @@ pub const TargetArch = struct {
     pub const gfx1012: TargetArch = .{ .name = "gfx1012", .l3_infinity_cache_mb = 0, .has_dot4_i8 = true, .has_dot2_f16 = true, .has_wmma_f16 = false };
     pub const gfx1030: TargetArch = .{ .name = "gfx1030", .l3_infinity_cache_mb = 128, .has_dot4_i8 = true, .has_dot2_f16 = true, .has_wmma_f16 = false };
     pub const gfx1031: TargetArch = .{ .name = "gfx1031", .l3_infinity_cache_mb = 96, .has_dot4_i8 = true, .has_dot2_f16 = true, .has_wmma_f16 = false };
+    pub const gfx1036: TargetArch = .{ .name = "gfx1036", .l3_infinity_cache_mb = 0, .has_dot4_i8 = true, .has_dot2_f16 = true, .has_wmma_f16 = false };
     pub const gfx1100: TargetArch = .{ .name = "gfx1100", .l3_infinity_cache_mb = 96, .has_dot4_i8 = true, .has_dot2_f16 = true, .has_wmma_f16 = true };
     pub const gfx1101: TargetArch = .{ .name = "gfx1101", .l3_infinity_cache_mb = 64, .has_dot4_i8 = true, .has_dot2_f16 = true, .has_wmma_f16 = true };
     pub const gfx1102: TargetArch = .{ .name = "gfx1102", .l3_infinity_cache_mb = 32, .has_dot4_i8 = true, .has_dot2_f16 = true, .has_wmma_f16 = true };

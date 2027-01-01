@@ -17,6 +17,7 @@ pub const ArchId = enum(usize) {
     gfx1151 = 10,
     gfx1200 = 11,
     gfx1201 = 12,
+    gfx1036 = 13,
 
     pub fn name(self: ArchId) []const u8 {
         return @tagName(self);
@@ -641,6 +642,44 @@ pub const ALL_TARGETS = [_]TargetSpec{
             .max_surface_dim = 16384,
         },
     },
+    .{
+        .id = .gfx1036,
+        .family = .rdna2,
+        .default_cus = 2,
+        .wave_size = 32,
+        .simds_per_cu = 2,
+        .vgprs_per_simd = 1024,
+        .vgpr_granule = 16,
+        .max_waves_per_simd = 16,
+        .lds_per_cu_bytes = 65536,
+        .lds_alloc_granule = 1024,
+        .lds_banks = 32,
+        .l0_kb = 16,
+        .l1_kb = 128,
+        .l2_mb = 1,
+        .l3_infinity_cache_mb = 0,
+        .cache_line_bytes = 128,
+        .has_dot4_i8 = true,
+        .has_dot8_i4 = true,
+        .has_dot2_f16 = true,
+        .has_wmma_f16 = false,
+        .has_wmma_bf16 = false,
+        .has_wmma_i8 = false,
+        .has_wmma_i4 = false,
+        .wmma_mnk = .{ .m = 0, .n = 0, .k = 0 },
+        .vcn = .{
+            .vcn_major = 3,
+            .vcn_minor = 1,
+            .vcn_instances = 1,
+            .jpeg_rings = 1,
+            .unified_queue = false,
+            .has_hw_jpeg = true,
+            .direct_packetj_0x4000 = true,
+            .y_pitch_align_bytes = 256,
+            .height_align_px = 16,
+            .max_surface_dim = 16384,
+        },
+    },
 };
 
 pub fn specFor(id: ArchId) TargetSpec {
@@ -662,6 +701,7 @@ pub fn peakSpecFor(id: ArchId) ArchPeakSpec {
         .gfx1151 => .{ .peak_hbm_gbs = 256.0, .peak_l3_gbs = 1000.0, .peak_fp16_tflops = 60.0 },
         .gfx1200 => .{ .peak_hbm_gbs = 640.0, .peak_l3_gbs = 2200.0, .peak_fp16_tflops = 72.0 },
         .gfx1201 => .{ .peak_hbm_gbs = 640.0, .peak_l3_gbs = 2400.0, .peak_fp16_tflops = 97.0 },
+        .gfx1036 => .{ .peak_hbm_gbs = 83.2, .peak_l3_gbs = 83.2, .peak_fp16_tflops = 1.1 },
     };
 }
 

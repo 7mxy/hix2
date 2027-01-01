@@ -165,7 +165,7 @@ pub fn emitArchSpecH(allocator: std.mem.Allocator) ![]u8 {
     for (targets.ALL_TARGETS, 0..) |t, idx| {
         const kw: []const u8 = if (idx == 0) "#if" else "#elif";
         const extra: []const u8 = if (t.id == .gfx1030)
-            " || defined(__gfx1032__) || defined(__gfx1033__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__)"
+            " || defined(__gfx1032__) || defined(__gfx1033__) || defined(__gfx1034__) || defined(__gfx1035__)"
         else
             "";
         try appendFmt(&buf, allocator, "{s} defined(__HIPCC__) && (defined(__{s}__){s})\n", .{ kw, t.name(), extra });
@@ -359,8 +359,9 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\        100100 => .gfx1010,
         \\        100101 => .gfx1011,
         \\        100102 => .gfx1012,
-        \\        100300, 100302...100306 => .gfx1030,
+        \\        100300, 100302...100305 => .gfx1030,
         \\        100301 => .gfx1031,
+        \\        100306 => .gfx1036,
         \\        110000 => .gfx1100,
         \\        110001 => .gfx1101,
         \\        110002 => .gfx1102,

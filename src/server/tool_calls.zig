@@ -493,9 +493,23 @@ pub fn appendToolsDeclaration(
     }
 }
 
-/// Appends Muse Glimmer `# Valid recipients: ...` footer matching `render_system_meta`.
+/// Appends Muse Glimmer `# Valid recipients: ...` footer matching `chat_template.jinja` (`render_valid_recipients`).
 pub fn appendMuseValidRecipients(allocator: std.mem.Allocator, out: *std.ArrayList(u8), tools: ?std.json.Value) !void {
-    try out.appendSlice(allocator, "# Valid recipients: \"self\"");
+    const has_tools = if (tools) |tv| (tv == .array and tv.array.items.len > 0) else false;
+    try out.appendSlice(
+        allocator,
+        "Use the appropriate recipient for each message:\n\n" ++
+            "- \"self\": private reasoning and tool planning.\n" ++
+            "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n",
+    );
+    if (has_tools) {
+        try out.appendSlice(allocator, "- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+    }
+    try out.appendSlice(
+        allocator,
+        "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n" ++
+            "# Valid recipients: \"self\", \"commentary\"",
+    );
     if (tools) |tv| {
         if (tv == .array and tv.array.items.len > 0) {
             var seen_ns = std.ArrayList([]const u8).empty;

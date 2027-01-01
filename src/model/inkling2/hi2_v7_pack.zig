@@ -104,6 +104,7 @@ pub fn dispatchExpertProjV7(
     k: hi2_v7_loader.Hi2V7Kernels,
     mat: hi2_v7_loader.Hi2V7Mat,
     x_raw_va: u64,
+    x_clean_va: u64,
     x_i8_va: u64,
     x_sc_va: u64,
     out_va: u64,
@@ -114,18 +115,19 @@ pub fn dispatchExpertProjV7(
     use_slc: bool,
     opts: hal.DispatchOpts,
 ) !void {
-    try hi2_v7_loader.launchFwhtQuantI8(
+    try hi2_v7_loader.launchStripAndFwhtQuantI8WithColOffAndStride(
         device,
         q,
         k,
+        mat,
         x_raw_va,
-        mat.inv_col_scale_va,
+        x_clean_va,
         x_i8_va,
         x_sc_va,
         m_tokens,
         mat.cols,
-        mat.rot_in,
-        mat.col_seed,
+        mat.cols,
+        false,
         opts,
     );
     try hi2_v7_loader.launchMatmulWithScratch(
@@ -166,6 +168,7 @@ pub fn dispatchMoeExpertsV7(
     exp_outs_va: u64,
     x_i8_va: u64,
     x_sc_va: u64,
+    x_clean_va: u64,
     f32_scratch_va: u64,
     f32_scratch_bytes: usize,
     top_k: u32,
@@ -191,6 +194,7 @@ pub fn dispatchMoeExpertsV7(
             k,
             w13_mats[eid],
             x_tok_va,
+            x_clean_va,
             x_i8_va,
             x_sc_va,
             gu_pair_va,
@@ -204,6 +208,7 @@ pub fn dispatchMoeExpertsV7(
 
         const m2 = w2_mats[eid];
         if ((inter_size % m2.rot_in) != 0) return error.InvalidHi2V7Shape;
+        if (m2.k_out > 0) return error.UnsupportedHi2V7OutlierStrip;
         const sw_args = abi.Hix2FwhtQuantI8Args{
             .x_va = gu_pair_va,
             .inv_col_scale_va = m2.inv_col_scale_va,

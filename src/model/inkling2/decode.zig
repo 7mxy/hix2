@@ -359,6 +359,7 @@ pub const MegaModel = struct {
     hi2_v7_w2_tbl_va: [cfg.num_hidden_layers]u64 = @splat(0),
     hi2_v7_x_i8_va: u64 = 0,
     hi2_v7_x_sc_va: u64 = 0,
+    hi2_v7_x_clean_va: u64 = 0,
     hi2_v7_f32_scratch_va: u64 = 0,
     hi2_v7_f32_scratch_bytes: usize = 0,
     moe_prefill_fp16: bool = false,
@@ -1313,6 +1314,7 @@ pub const MegaModel = struct {
             k,
             list[expert_idx],
             x_raw_va,
+            self.hi2_v7_x_clean_va,
             x_i8_va,
             x_sc_va,
             out_va,
@@ -1350,6 +1352,7 @@ pub const MegaModel = struct {
             exp_outs_va,
             self.hi2_v7_x_i8_va,
             self.hi2_v7_x_sc_va,
+            self.hi2_v7_x_clean_va,
             self.hi2_v7_f32_scratch_va,
             self.hi2_v7_f32_scratch_bytes,
             cfg.num_experts_per_tok,
@@ -1635,6 +1638,7 @@ pub const MegaModel = struct {
         const hi2_v7_scratch_bytes: usize = if (is_v7)
             std.mem.alignForward(usize, @max(@as(usize, cfg.hidden_size), inter_glob), 64) +
                 64 +
+                std.mem.alignForward(usize, @max(@as(usize, cfg.hidden_size), inter_glob) * @sizeOf(u16), 64) +
                 std.mem.alignForward(usize, @max(2 * inter_glob, @as(usize, cfg.hidden_size)) * @sizeOf(f32), 64) +
                 cfg.num_hidden_layers * 2 * (std.mem.alignForward(usize, n_exp * @sizeOf(abi.Hix2Hi2V7MoeExpertEntry), 64) + 64) +
                 256
@@ -2130,9 +2134,11 @@ pub const MegaModel = struct {
 
         if (is_v7) {
             const x_i8_bytes = std.mem.alignForward(usize, @max(H, inter), 64);
+            const x_clean_bytes = std.mem.alignForward(usize, @max(H, inter) * @sizeOf(u16), 64);
             const f32_bytes = std.mem.alignForward(usize, @max(2 * inter, H) * @sizeOf(f32), 64);
             self.hi2_v7_x_i8_va = (try self.arena.alloc(x_i8_bytes, 64)).va;
             self.hi2_v7_x_sc_va = (try self.arena.alloc(64, 64)).va;
+            self.hi2_v7_x_clean_va = (try self.arena.alloc(x_clean_bytes, 64)).va;
             self.hi2_v7_f32_scratch_va = (try self.arena.alloc(f32_bytes, 64)).va;
             self.hi2_v7_f32_scratch_bytes = f32_bytes;
         }

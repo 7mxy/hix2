@@ -93,6 +93,7 @@ pub const Scratch = struct {
     act_i8: arena_mod.VramSlice,
     act_sc: arena_mod.VramSlice,
     act_sum: arena_mod.VramSlice,
+    hi2v7_x_clean: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
     dense_partial: arena_mod.VramSlice,
     attn_partial: arena_mod.VramSlice,
     batch_bt: arena_mod.VramSlice,
@@ -106,6 +107,10 @@ pub const Scratch = struct {
     out_tok: arena_mod.VramSlice,
 
     pub fn alloc(arena: *Arena, mc: *const model_config.ModelConfig, max_m: u32) !Scratch {
+        return allocWithOpts(arena, mc, max_m, false);
+    }
+
+    pub fn allocWithOpts(arena: *Arena, mc: *const model_config.ModelConfig, max_m: u32, alloc_hi2v7_clean: bool) !Scratch {
         const m: usize = @max(@as(usize, 16), max_m);
         const H: usize = mc.hidden_size;
         const I: usize = mc.intermediate_size;
@@ -134,6 +139,7 @@ pub const Scratch = struct {
             .act_i8 = try arena.alloc(m * max_k, 256),
             .act_sc = try arena.alloc(m * sc_elems * 4, 256),
             .act_sum = try arena.alloc(m * sc_elems * 4, 256),
+            .hi2v7_x_clean = if (alloc_hi2v7_clean) try arena.alloc(m * max_k * 2, 256) else .{ .va = 0, .offset = 0, .size = 0 },
             .dense_partial = try arena.alloc(16 * 1024 * 1024, 256),
             .attn_partial = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * mc.num_attention_heads * MAX_ATTN_SPLITS * (mc.head_dim + 2) * 4, 256),
             .batch_bt = try arena.alloc(@as(usize, mc.num_hidden_layers) * types.max_batch_slots * 8, 256),
@@ -228,7 +234,8 @@ pub const Runner = struct {
 
         // Precompute scratch, KV, and KirKvO1 budgets and enforce the hard KFD safety
         // watermark via VramBudgetArbiter BEFORE allocating any GPU arenas.
-        const pre_scratch_bytes = types.estimateScratchVramBytes(&info.mc, ecfg.max_chunk);
+        const pre_hi2v7_clean = if (info.mc.quant_format.isHi2V7()) types.hi2v7CleanScratchBytes(&info.mc, ecfg.max_chunk) else 0;
+        const pre_scratch_bytes = types.estimateScratchVramBytes(&info.mc, ecfg.max_chunk) + pre_hi2v7_clean;
         var specs_buf: [128]kv_pager.KvLayerSpec = undefined;
         const specs = types.buildKvLayerSpecsForStage(&info.mc, ecfg.stage, &specs_buf);
         const is_kvo1_tier0 = types.isKvO1Tier0Active(ecfg.kv_o1);
@@ -305,11 +312,13 @@ pub const Runner = struct {
             return error.UnsupportedFormatOnMetal;
         }
 
-        const scratch_bytes = types.estimateScratchVramBytes(&w.mc, ecfg.max_chunk);
+        const need_hi2v7_clean = weightsHasHi2V7Outliers(&w);
+        const scratch_bytes = types.estimateScratchVramBytes(&w.mc, ecfg.max_chunk) +
+            (if (need_hi2v7_clean) types.hi2v7CleanScratchBytes(&w.mc, ecfg.max_chunk) else 0);
         var arena_scratch = try Arena.init(device, dev_idx, @intCast(scratch_bytes), mem_kind);
         errdefer if (!transferred_to_rn) arena_scratch.deinit(device);
 
-        const scratch = try Scratch.alloc(&arena_scratch, &w.mc, ecfg.max_chunk);
+        const scratch = try Scratch.allocWithOpts(&arena_scratch, &w.mc, ecfg.max_chunk, need_hi2v7_clean);
         var arena_kv = try Arena.init(device, dev_idx, @intCast(eff_kv_bytes), mem_kind);
         errdefer if (!transferred_to_rn) arena_kv.deinit(device);
 
@@ -678,18 +687,19 @@ pub const Runner = struct {
             },
             .hi2v7 => |v7| {
                 const kv7 = self.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
-                try hi2_v7_loader.launchFwhtQuantI8(
+                try hi2_v7_loader.launchStripAndFwhtQuantI8WithColOffAndStride(
                     self.device,
                     self.q,
                     kv7,
+                    v7,
                     x_va,
-                    v7.inv_col_scale_va,
+                    self.scratch.hi2v7_x_clean.va,
                     bufs.i8_va,
                     bufs.sc_va,
                     m_tokens,
                     v7.cols,
-                    v7.rot_in,
-                    v7.col_seed,
+                    v7.cols,
+                    false,
                     .{ .barrier = true },
                 );
             },
@@ -1575,12 +1585,23 @@ pub const Runner = struct {
         };
     }
 
+    fn weightsHasHi2V7Outliers(w: *const weights_mod.Weights) bool {
+        if (!w.has_hi2v7) return false;
+        if (w.lm_head == .hi2v7 and w.lm_head.hi2v7.k_out > 0) return true;
+        for (w.layers) |lw| {
+            inline for (.{ lw.q_proj, lw.k_proj, lw.v_proj, lw.gate_proj, lw.o_proj, lw.mlp_gate, lw.mlp_up, lw.mlp_down }) |m| {
+                if (m == .hi2v7 and m.hi2v7.k_out > 0) return true;
+            }
+        }
+        return false;
+    }
+
     pub fn canShareActivationQuant(a: types.Mat, b: types.Mat) bool {
         if (@as(std.meta.Tag(types.Mat), a) != @as(std.meta.Tag(types.Mat), b)) return false;
         return switch (a) {
             .fq4 => |da| da.k_cols == b.fq4.k_cols and da.group_size == b.fq4.group_size,
             .fitq => |fa| fa.isFitq2() == b.fitq.isFitq2() and fa.desc.k_cols == b.fitq.desc.k_cols and fa.desc.rot_in == b.fitq.desc.rot_in and fa.desc.sign_in_va == b.fitq.desc.sign_in_va,
-            .hi2v7 => |va| va.cols == b.hi2v7.cols and va.rot_in == b.hi2v7.rot_in and va.inv_col_scale_va == b.hi2v7.inv_col_scale_va and va.col_seed == b.hi2v7.col_seed,
+            .hi2v7 => |va| hi2_v7_loader.canShareActQuant(va, b.hi2v7),
             .ggml => |ga| ga.desc.k_cols == b.ggml.desc.k_cols,
             .f16 => true,
         };
@@ -3179,6 +3200,11 @@ test "FITQ2 and HI2BLOB7 dispatch routing, BPW calculation, and activation quant
     } };
     var m_v7_diff_ics = m_v7_a;
     m_v7_diff_ics.hi2v7.inv_col_scale_va = 99;
+    var m_v7_out_a = m_v7_a;
+    m_v7_out_a.hi2v7.k_out = 8;
+    m_v7_out_a.hi2v7.out_idx_va = 200;
+    var m_v7_out_b = m_v7_out_a;
+    m_v7_out_b.hi2v7.out_idx_va = 300;
     var m_v7_draft = m_v7_a;
     m_v7_draft.hi2v7.uniform_cid = hi2_v7.V7_DRAFT_U2_CODE_ID;
 
@@ -3186,6 +3212,9 @@ test "FITQ2 and HI2BLOB7 dispatch routing, BPW calculation, and activation quant
     try std.testing.expect(Runner.canShareActivationQuant(m_fitq2, m_fitq2));
     try std.testing.expect(Runner.canShareActivationQuant(m_v7_a, m_v7_a));
     try std.testing.expect(!Runner.canShareActivationQuant(m_v7_a, m_v7_diff_ics));
+    try std.testing.expect(!Runner.canShareActivationQuant(m_v7_a, m_v7_out_a));
+    try std.testing.expect(!Runner.canShareActivationQuant(m_v7_out_a, m_v7_out_b));
+    try std.testing.expect(Runner.canShareActivationQuant(m_v7_out_a, m_v7_out_a));
     try std.testing.expect(!Runner.canShareActivationQuant(m_v7_a, m_fitq2));
 
     try std.testing.expectEqual(Runner.MatDispatchRoute.fitq1_gemv_sk4, Runner.selectMatDispatchRoute(m_fitq1, 1));

@@ -63,7 +63,9 @@ fn v5InputQuantMatches(a: types.V5WeightHandle, b: types.V5WeightHandle) bool {
             a.v7_desc0.rot_in == b.v7_desc0.rot_in and
             a.desc0.col_off == b.desc0.col_off and
             a.desc0.inv_col_scale_va == b.desc0.inv_col_scale_va and
-            a.v7_desc0.col_seed == b.v7_desc0.col_seed;
+            a.v7_desc0.col_seed == b.v7_desc0.col_seed and
+            a.v7_desc0.k_out == b.v7_desc0.k_out and
+            (a.v7_desc0.k_out == 0 or a.v7_desc0.out_idx_va == b.v7_desc0.out_idx_va);
     }
     if (a.isGgml()) return a.kCols() == b.kCols();
     if (a.isFitq()) {
@@ -461,6 +463,7 @@ pub fn submitV5FwhtQuantPad(
     if (vh.isV7()) {
         const kv7 = rk.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
         const m7 = vh.v7_mat0 orelse return error.MissingHi2V7Mat;
+        if (m7.k_out > 0) return error.UnsupportedHi2V7OutlierStrip;
         const out_stride = if (allow_kcache_pad) hi2_v7_loader.paddedFwhtStrideIfEligible(kv7, m7, m_tokens) else m7.cols;
         try hi2_v7_loader.launchFwhtQuantI8WithColOffAndStride(
             self.device,
@@ -3972,19 +3975,19 @@ fn submitRoutedMoeHi2V7(
         const x_raw_va = blk_in_va + @as(u64, t) * @as(u64, H) * 2;
         const out_p_va = r_out_va + @as(u64, p) * @as(u64, H) * 2;
 
-        try hi2_v7_loader.launchFwhtQuantI8WithColOff(
+        try hi2_v7_loader.launchStripAndFwhtQuantI8WithColOffAndStride(
             self.device,
             rk.q,
             kv7,
+            e13,
             x_raw_va,
-            e13.inv_col_scale_va,
+            f32_sc.va,
             rk.scratch.x_i8.va,
             rk.scratch.x_sc.va,
             1,
             H,
-            e13.rot_in,
-            e13.col_off,
-            e13.col_seed,
+            H,
+            false,
             q_pipe,
         );
         try hi2_v7_loader.launchMatmulWithScratch(
@@ -4008,19 +4011,19 @@ fn submitRoutedMoeHi2V7(
             q_pipe,
         );
         try self.device.submitKernelEx(rk.q, rk.k.mtp_swiglu, .{ (sw_threads + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, q_pipe);
-        try hi2_v7_loader.launchFwhtQuantI8WithColOff(
+        try hi2_v7_loader.launchStripAndFwhtQuantI8WithColOffAndStride(
             self.device,
             rk.q,
             kv7,
+            e2,
             rk.scratch.gu.va,
-            e2.inv_col_scale_va,
+            f32_sc.va,
             rk.scratch.x_i8.va,
             rk.scratch.x_sc.va,
             1,
             inter,
-            e2.rot_in,
-            e2.col_off,
-            e2.col_seed,
+            inter,
+            false,
             q_pipe,
         );
         try hi2_v7_loader.launchMatmulWithScratch(

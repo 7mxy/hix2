@@ -225,7 +225,7 @@ pub const Hi2V7Kernels = struct {
         const cvt_mod = device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_engram_mtp.hsaco") catch null;
         const f32_to_f16 = if (cvt_mod) |m| device.getKernel(m, "hix2_ds41_safe_scale_f32_to_f16") catch null else null;
         const decode_to_i4_g32 = if (!is_metal) device.getKernel(v7_mod, "hix2_hi2_v7_decode_to_i4_g32") catch null else null;
-        const strip_outliers = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_strip_outliers") catch null else null;
+        const strip_outliers = device.getKernel(v7_mod, "hix2_v7_strip_outliers") catch null;
         const w4_mod = if (!is_metal) device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "w4a4_prefill.hsaco") catch null else null;
         const w4a4_pack_act = if (w4_mod) |m| device.getKernel(m, "hix2_w4a4_pack_act_i8_to_i4") catch null else null;
         const w4a4_gemm_64x128 = if (w4_mod) |m| device.getKernel(m, "hix2_w4a4_gemm_64x128") catch null else null;
@@ -907,6 +907,92 @@ pub fn loadHi2V7FromSafetensors(
     }, expect_rows, expect_cols);
 }
 
+/// Returns true when two HI2 v7 matrices can share one quantized activation buffer
+/// (matching input width, rotation, SmoothQuant scale, seed, column offset, and OutlierStrip mask).
+pub fn canShareActQuant(a: Hi2V7Mat, b: Hi2V7Mat) bool {
+    return a.cols == b.cols and
+        a.rot_in == b.rot_in and
+        a.inv_col_scale_va == b.inv_col_scale_va and
+        a.col_seed == b.col_seed and
+        a.col_off == b.col_off and
+        a.k_out == b.k_out and
+        (a.k_out == 0 or a.out_idx_va == b.out_idx_va);
+}
+
+/// Launches `hix2_v7_strip_outliers` out-of-place into `x_clean_va` (`x_clean_va != x_raw_va`)
+/// so OutlierStrip columns never smear through FWHT-128 / inflate `x_sc` while keeping
+/// `x_raw_va` intact for `v7_outlier_dot_f32`.
+pub fn launchStripOutliers(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: Hi2V7Kernels,
+    mat: Hi2V7Mat,
+    x_raw_va: u64,
+    x_clean_va: u64,
+    m_tokens: u32,
+    x_raw_stride: u32,
+    x_raw_f32: bool,
+    opts: hal.DispatchOpts,
+) !void {
+    if (m_tokens == 0 or mat.k_out == 0) return;
+    if (x_raw_va == 0 or x_clean_va == 0 or x_clean_va == x_raw_va) return error.MissingHi2V7CleanScratch;
+    const strip_k = k.strip_outliers orelse return error.MissingHi2V7Kernels;
+    const strip_args = abi.Hix2Hi2V7StripOutliersArgs{
+        .x_raw_va = x_raw_va,
+        .x_clean_va = x_clean_va,
+        .out_vals_va = 0,
+        .desc_va = mat.desc_va,
+        .m_tokens = m_tokens,
+        .x_raw_stride = x_raw_stride,
+        .flags = if (x_raw_f32) abi.HIX2_HI2V7_X_RAW_F32_BIT else 0,
+        ._pad0 = 0,
+    };
+    try device.submitKernelEx(q, strip_k, .{ (mat.cols + 255) / 256, m_tokens, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&strip_args), null, opts);
+}
+
+/// Strips OutlierStrip columns (`mat.k_out > 0`) out-of-place into `x_clean_va` before FWHT-128 + INT8 quant
+/// on the default A8 path, passing `x_raw_va` untouched directly when `mat.k_out == 0`.
+pub fn launchStripAndFwhtQuantI8WithColOffAndStride(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: Hi2V7Kernels,
+    mat: Hi2V7Mat,
+    x_raw_va: u64,
+    x_clean_va: u64,
+    out_i8_va: u64,
+    out_sc_va: u64,
+    m_tokens: u32,
+    out_stride: u32,
+    x_raw_stride: u32,
+    x_raw_f32: bool,
+    opts: hal.DispatchOpts,
+) !void {
+    if (m_tokens == 0) return;
+    if (x_raw_f32) return error.UnsupportedHi2V7XRawF32;
+    var fwht_src = x_raw_va;
+    if (mat.k_out > 0) {
+        if (x_raw_stride != 0 and x_raw_stride != mat.cols) return error.UnsupportedHi2V7Stride;
+        try launchStripOutliers(device, q, k, mat, x_raw_va, x_clean_va, m_tokens, mat.cols, x_raw_f32, .{ .barrier = true });
+        fwht_src = x_clean_va;
+    }
+    try launchFwhtQuantI8WithColOffAndStride(
+        device,
+        q,
+        k,
+        fwht_src,
+        mat.inv_col_scale_va,
+        out_i8_va,
+        out_sc_va,
+        m_tokens,
+        mat.cols,
+        out_stride,
+        mat.rot_in,
+        mat.col_off,
+        mat.col_seed,
+        opts,
+    );
+}
+
 /// Launches `hix2_v5_fwht_quant_i8` to produce `x_i8[m_tokens, k_cols]` and `x_sc[m_tokens]`.
 pub fn launchFwhtQuantI8(
     device: hal.DeviceHAL,
@@ -1487,15 +1573,15 @@ pub fn launchMatmulWithScratch(
 /// Scratch device buffers for opt-in two-pass `HI2 v7 -> decode_to_i4_g32 -> w4a4_prefill`
 /// (strictly gated on `HIX2_W4A4_PREFILL=1`, default OFF).
 pub const W4a4Scratch = struct {
-    wq_va: u64,              // uint32[rows, cols / 8] (16B-aligned)
-    ws_va: u64,              // uint16[rows, cols / 32]
-    sumq_va: u64,            // int16[rows, cols / 32]
-    aq_va: u64,              // uint32[m_tokens, cols / 8]
-    sa_va: u64,              // float[m_tokens, cols / 32]
-    zp_va: u64,              // float[m_tokens, cols / 32]
-    x_i8_va: u64,            // int8[m_tokens, cols]
-    x_sc_va: u64,            // float[m_tokens]
-    x_clean_va: u64 = 0,     // f16[m_tokens, cols] required when mat.k_out > 0 (must != x_raw_va)
+    wq_va: u64, // uint32[rows, cols / 8] (16B-aligned)
+    ws_va: u64, // uint16[rows, cols / 32]
+    sumq_va: u64, // int16[rows, cols / 32]
+    aq_va: u64, // uint32[m_tokens, cols / 8]
+    sa_va: u64, // float[m_tokens, cols / 32]
+    zp_va: u64, // float[m_tokens, cols / 32]
+    x_i8_va: u64, // int8[m_tokens, cols]
+    x_sc_va: u64, // float[m_tokens]
+    x_clean_va: u64 = 0, // f16[m_tokens, cols] required when mat.k_out > 0 (must != x_raw_va)
     f32_scratch_va: u64 = 0, // optional for OUTER_SVH + rot_out==128 + !out_f32
     f32_scratch_bytes: usize = 0,
 };
@@ -2671,4 +2757,113 @@ test "plain8 M=1 sk4 dispatch honors topology simd_per_cu" {
     fake.order_len = 0;
     try launchMatmul(fake.device(), undefined, k, small_mat, 0x3000_0000, 0x4000_0000, 0, 0, 1, small_mat.rows, small_mat.cols, small_mat.cols, false, false, true, .{});
     try std.testing.expectEqual(@as(u8, 25), fake.order_log[0]); // sk4_m1
+}
+
+test "canShareActQuant compares k_out, out_idx_va, and col_off" {
+    const a: Hi2V7Mat = .{
+        .desc_va = 0x1000,
+        .codes_va = 0x1100,
+        .row_scale_va = 0x1200,
+        .out_idx_va = 0x1300,
+        .rows = 6656,
+        .cols = 19968,
+        .n_words = 26,
+        .flags = abi.HIX2_HI2V7_FLAG_HAS_OUTLIER_STRIP,
+        .blk_k = 64,
+        .rot_in = 128,
+        .rot_out = 1,
+        .k_out = 8,
+        .uniform_cid = 17,
+        .col_seed = hi2_v7.SEED_COL,
+        .row_seed = hi2_v7.SEED_ROW_V6,
+    };
+    var b = a;
+    try std.testing.expect(canShareActQuant(a, b));
+    b.out_idx_va = 0x1400;
+    try std.testing.expect(!canShareActQuant(a, b));
+    b.k_out = 0;
+    try std.testing.expect(!canShareActQuant(a, b));
+    var c = a;
+    c.k_out = 0;
+    c.out_idx_va = 0;
+    var d = c;
+    d.out_idx_va = 0x9999; // ignored when k_out == 0
+    try std.testing.expect(canShareActQuant(c, d));
+    d.col_off = 128;
+    try std.testing.expect(!canShareActQuant(c, d));
+}
+
+test "launchStripAndFwhtQuantI8WithColOffAndStride strips out-of-place before FWHT on k_out > 0" {
+    var mem: [4096]u8 = @splat(0);
+    var fake = TestFakeHal{ .mem = &mem };
+    const mkKd = struct {
+        fn make(id: u64) hal.KernelDesc {
+            return .{ .module_idx = 0, .symbol_ptr = id, .kernarg_size = 0, .group_segment_size = 0, .private_segment_size = 0, .hidden_offset = null };
+        }
+    }.make;
+    const k: Hi2V7Kernels = .{
+        .dev_idx = 0,
+        .is_metal = false,
+        .is_rdna3 = false,
+        .decode_to_i8 = mkKd(1),
+        .gemv_w4nl_perm = mkKd(2),
+        .gemv_mxfp_e2m1_k2 = mkKd(3),
+        .gemv_mxfp_e2m1_k3 = mkKd(4),
+        .gemv_draft_u2 = mkKd(5),
+        .gemv_v6_tri = mkKd(6),
+        .gemv_v6_p3sum = mkKd(7),
+        .gemv_plain8 = mkKd(8),
+        .gemm_w4nl_perm = mkKd(9),
+        .gemm_mxfp_e2m1_k2 = mkKd(10),
+        .gemm_mxfp_e2m1_k3 = mkKd(10),
+        .gemm_v6_tri = mkKd(10),
+        .gemm_v6_p3sum = mkKd(10),
+        .gemm_plain8 = mkKd(10),
+        .apply_epilogue = mkKd(16),
+        .fwht_quant_i8 = mkKd(13),
+        .strip_outliers = mkKd(12),
+    };
+    const mat_out: Hi2V7Mat = .{
+        .desc_va = 0x2000_0000,
+        .codes_va = 0x2001_0000,
+        .row_scale_va = 0x2002_0000,
+        .out_idx_va = 0x2003_0000,
+        .rows = 6656,
+        .cols = 19968,
+        .n_words = 26,
+        .flags = abi.HIX2_HI2V7_FLAG_HAS_OUTLIER_STRIP | abi.HIX2_HI2V7_FLAG_HAS_MICRO_EXP_U4,
+        .blk_k = 64,
+        .rot_in = 128,
+        .rot_out = 1,
+        .k_out = 8,
+        .uniform_cid = 17,
+        .col_seed = hi2_v7.SEED_COL,
+        .row_seed = hi2_v7.SEED_ROW_V6,
+    };
+
+    // Must reject missing or aliasing x_clean_va when k_out > 0.
+    try std.testing.expectError(
+        error.MissingHi2V7CleanScratch,
+        launchStripAndFwhtQuantI8WithColOffAndStride(fake.device(), undefined, k, mat_out, 0x3000_0000, 0, 0x4000_0000, 0x5000_0000, 4, mat_out.cols, mat_out.cols, false, .{}),
+    );
+    try std.testing.expectError(
+        error.MissingHi2V7CleanScratch,
+        launchStripAndFwhtQuantI8WithColOffAndStride(fake.device(), undefined, k, mat_out, 0x3000_0000, 0x3000_0000, 0x4000_0000, 0x5000_0000, 4, mat_out.cols, mat_out.cols, false, .{}),
+    );
+
+    // Must run strip_outliers (12) -> fwht_quant_i8 (13) out-of-place.
+    try launchStripAndFwhtQuantI8WithColOffAndStride(fake.device(), undefined, k, mat_out, 0x3000_0000, 0x3800_0000, 0x4000_0000, 0x5000_0000, 4, mat_out.cols, mat_out.cols, false, .{ .barrier = true });
+    try std.testing.expectEqual(@as(usize, 2), fake.order_len);
+    try std.testing.expectEqual(@as(u8, 12), fake.order_log[0]);
+    try std.testing.expectEqual(@as(u8, 13), fake.order_log[1]);
+    try std.testing.expectEqual(@as(u64, 0x3000_0000), fake.last_strip_args.?.x_raw_va);
+    try std.testing.expectEqual(@as(u64, 0x3800_0000), fake.last_strip_args.?.x_clean_va);
+
+    // Must skip strip_outliers when k_out == 0 (even when x_clean_va == 0).
+    var mat_no_out = mat_out;
+    mat_no_out.k_out = 0;
+    fake.order_len = 0;
+    try launchStripAndFwhtQuantI8WithColOffAndStride(fake.device(), undefined, k, mat_no_out, 0x3000_0000, 0, 0x4000_0000, 0x5000_0000, 4, mat_no_out.cols, mat_no_out.cols, false, .{ .barrier = true });
+    try std.testing.expectEqual(@as(usize, 1), fake.order_len);
+    try std.testing.expectEqual(@as(u8, 13), fake.order_log[0]);
 }

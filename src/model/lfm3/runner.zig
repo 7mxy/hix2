@@ -153,8 +153,16 @@ pub fn fitq2ScratchBytes(max_m: u32) usize {
         256;
 }
 
+pub fn hi2v7ScratchBytes(max_m: u32) usize {
+    const m: usize = max_m;
+    return std.mem.alignForward(usize, m * hi4_max_k, 256) +
+        std.mem.alignForward(usize, m * @sizeOf(f32), 256) +
+        std.mem.alignForward(usize, m * hi4_max_k * @sizeOf(u16), 256) +
+        256;
+}
+
 pub fn quantScratchBytes(max_m: u32) usize {
-    return @max(hi4ScratchBytes(max_m), fitq2ScratchBytes(max_m));
+    return @max(@max(hi4ScratchBytes(max_m), fitq2ScratchBytes(max_m)), hi2v7ScratchBytes(max_m));
 }
 
 pub const Kernels = struct {
@@ -1162,6 +1170,7 @@ pub const Runner = struct {
     hi2v7_enabled: bool,
     hi2v7_x_i8: u64,
     hi2v7_x_sc: u64,
+    hi2v7_x_clean: u64,
     fitq2_enabled: bool,
     fitq2_x_i8: u64,
     fitq2_x_sc: u64,
@@ -1277,6 +1286,7 @@ pub const Runner = struct {
         r.hi2v7_enabled = w.has_hi2v7;
         r.hi2v7_x_i8 = q_base;
         r.hi2v7_x_sc = q_base + std.mem.alignForward(usize, M * hi4_max_k, 256);
+        r.hi2v7_x_clean = r.hi2v7_x_sc + std.mem.alignForward(usize, M * @sizeOf(f32), 256);
         const fitq2_k_blk: usize = (hi4_max_k + 127) / 128;
         const fitq2_i8_sz = std.mem.alignForward(usize, M * hi4_max_k, 256);
         const fitq2_sc_sz = std.mem.alignForward(usize, M * fitq2_k_blk * 4, 256);
@@ -2201,24 +2211,25 @@ pub const Runner = struct {
             if (done[i]) continue;
             const first = first_p.w.hi2v7.?;
             if (first.cols != k_cols or first.rows != first_p.n) return error.InvalidHi2V7Shape;
-            try hi2_v7_loader.launchFwhtQuantI8(
+            try hi2_v7_loader.launchStripAndFwhtQuantI8WithColOffAndStride(
                 self.device,
                 self.q,
                 kv7,
+                first,
                 x,
-                first.inv_col_scale_va,
+                self.hi2v7_x_clean,
                 self.hi2v7_x_i8,
                 self.hi2v7_x_sc,
                 m,
                 k_cols,
-                first.rot_in,
-                first.col_seed,
+                k_cols,
+                false,
                 lfm3_pipe,
             );
             for (ps[i..], i..) |p, j| {
                 if (done[j]) continue;
                 const v7 = p.w.hi2v7.?;
-                if (v7.rot_in != first.rot_in or v7.inv_col_scale_va != first.inv_col_scale_va or v7.col_seed != first.col_seed) continue;
+                if (!hi2_v7_loader.canShareActQuant(first, v7)) continue;
                 if (v7.cols != k_cols or v7.rows != p.n) return error.InvalidHi2V7Shape;
                 try hi2_v7_loader.launchMatmulWithScratch(
                     self.device,
@@ -4007,6 +4018,7 @@ test "Lfm3 FITQ 2.0 dispatch routing, sharing, dual-SwiGLU eligibility, and scra
     try std.testing.expect(!Runner.canFuseFitq2SwigluDual(.{ .f16 = 1 }, .{ .fitq2 = w3 }, .{ .fitq2 = w2 }, C.inter));
     try std.testing.expect(quantScratchBytes(64) >= fitq2ScratchBytes(64));
     try std.testing.expect(quantScratchBytes(64) >= hi4ScratchBytes(64));
+    try std.testing.expect(quantScratchBytes(64) >= hi2v7ScratchBytes(64));
 }
 
 test "Lfm3 SoloSpec conv_all hook indexing, stage sizing, and update_state=2 commit args" {

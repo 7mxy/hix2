@@ -901,6 +901,15 @@ pub fn estimateWeightsVramBytes(mc: *const model_config.ModelConfig, host_embed:
     return estimateWeightsVramBytesForStage(mc, null, host_embed);
 }
 
+pub fn hi2v7CleanScratchBytes(mc: *const model_config.ModelConfig, max_chunk: u32) u64 {
+    const m: u64 = @max(@as(u64, 16), max_chunk);
+    const H: u64 = mc.hidden_size;
+    const I: u64 = mc.intermediate_size;
+    const Q: u64 = @as(u64, mc.num_attention_heads) * mc.head_dim;
+    const max_k: u64 = @max(H, @max(I, Q));
+    return std.mem.alignForward(u64, m * max_k * 2, 256) + 256;
+}
+
 pub fn estimateScratchVramBytes(mc: *const model_config.ModelConfig, max_chunk: u32) u64 {
     const m: u64 = @max(@as(u64, 16), max_chunk);
     const H: u64 = mc.hidden_size;

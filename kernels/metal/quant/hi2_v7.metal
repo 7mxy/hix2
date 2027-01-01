@@ -5568,3 +5568,77 @@ HIX2_V7_DEF_AOS_MAGIC_CID(hix2_v7_gemv_dense_sk16_aos_c6, 6u, 2u)
 HIX2_V7_DEF_AOS_MAGIC_CID(hix2_v7_gemv_dense_sk16_aos_c17, 17u, 4u)
 HIX2_V7_DEF_AOS_MAGIC_CID(hix2_v7_gemv_dense_sk16_aos_c18, 18u, 2u)
 #undef HIX2_V7_DEF_AOS_MAGIC_CID
+
+// ---------------------------------------------------------------------------
+// OutlierStrip Activation Column Stripper (`hix2_v7_strip_outliers`)
+// Mirrors kernels/hip/quant/hi2_v7.hip line-for-line: zeroes `out_idx[0..k_out)`
+// before FWHT + INT8 quant without mutating `x_raw_va` when out-of-place.
+// ---------------------------------------------------------------------------
+kernel void hix2_v7_strip_outliers(
+    constant Hix2Hi2V7StripOutliersArgs& args [[buffer(0)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgd3 [[threads_per_threadgroup]]) {
+    const uint32_t m = tg.y;
+    if (m >= args.m_tokens || args.x_raw_va == 0ull || args.x_clean_va == 0ull) return;
+    device const Hix2Hi2V7Desc* desc = reinterpret_cast<device const Hix2Hi2V7Desc*>(args.desc_va);
+    const uint32_t k_cols = desc->k_cols;
+    const uint32_t k_out = static_cast<uint32_t>(desc->k_out);
+    const uint32_t stride = (args.x_raw_stride != 0u) ? args.x_raw_stride : k_cols;
+    const bool x_f32 = ((args.flags & HIX2_HI2V7_X_RAW_F32_BIT) != 0u);
+    device const uint16_t* out_idx = reinterpret_cast<device const uint16_t*>(desc->out_idx_va);
+
+    const bool has_strip = (k_out > 0u && desc->out_idx_va != 0ull);
+    const uint64_t row_off = uint64_t(m) * stride;
+
+    if (tg.x == 0u && has_strip && args.out_vals_va != 0ull) {
+        for (uint32_t j = tid3.x; j < k_out; j += tgd3.x) {
+            const uint32_t col = static_cast<uint32_t>(out_idx[j]);
+            if (col < k_cols) {
+                const uint64_t s_idx = row_off + col;
+                const uint64_t d_idx = uint64_t(m) * k_out + j;
+                if (x_f32) {
+                    reinterpret_cast<device uint32_t*>(args.out_vals_va)[d_idx] =
+                        reinterpret_cast<device const uint32_t*>(args.x_raw_va)[s_idx];
+                } else {
+                    reinterpret_cast<device uint16_t*>(args.out_vals_va)[d_idx] =
+                        reinterpret_cast<device const uint16_t*>(args.x_raw_va)[s_idx];
+                }
+            }
+        }
+    }
+
+    if (args.x_clean_va == args.x_raw_va) {
+        if (tg.x == 0u && has_strip) {
+            for (uint32_t j = tid3.x; j < k_out; j += tgd3.x) {
+                const uint32_t col = static_cast<uint32_t>(out_idx[j]);
+                if (col < k_cols) {
+                    const uint64_t d_idx = row_off + col;
+                    if (x_f32) {
+                        reinterpret_cast<device uint32_t*>(args.x_clean_va)[d_idx] = 0u;
+                    } else {
+                        reinterpret_cast<device uint16_t*>(args.x_clean_va)[d_idx] = 0u;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    const uint32_t col = tg.x * tgd3.x + tid3.x;
+    if (col >= k_cols) return;
+    bool is_outlier = false;
+    if (has_strip) {
+        for (uint32_t j = 0u; j < k_out; ++j) {
+            if (col == static_cast<uint32_t>(out_idx[j])) is_outlier = true;
+        }
+    }
+    const uint64_t idx = row_off + col;
+    if (x_f32) {
+        reinterpret_cast<device uint32_t*>(args.x_clean_va)[idx] =
+            is_outlier ? 0u : reinterpret_cast<device const uint32_t*>(args.x_raw_va)[idx];
+    } else {
+        reinterpret_cast<device uint16_t*>(args.x_clean_va)[idx] =
+            is_outlier ? 0u : reinterpret_cast<device const uint16_t*>(args.x_raw_va)[idx];
+    }
+}

@@ -16,6 +16,7 @@ const ppl = @import("../model/lfm3/ppl.zig");
 const cli_quality = @import("quality.zig");
 const cli_init_config = @import("init_config.zig");
 const pd_transport = @import("../pd/transport.zig");
+const pd_transport_common = @import("../pd/transport_common.zig");
 
 pub const MAX_ROUTER_WORKERS: usize = 64;
 
@@ -752,10 +753,19 @@ fn parseCommonOption(c: *CliConfig, arg: []const u8, arg_it: anytype, cli_model_
             return error.InvalidArgs;
         };
         if (c.pd_transport.isNetwork()) {
-            try out.print(
-                "Error: --pd-transport {s} is experimental / test-later (multi-node hardware pending) and is not yet implemented\n",
-                .{c.pd_transport.cliName()},
-            );
+            try pd_transport_common.warnExperimental(out, c.pd_transport);
+            const caps = pd_transport.probeCapabilities();
+            if (!c.pd_transport.isAvailableOnHost(caps)) {
+                try out.print(
+                    "Error: --pd-transport {s} is unsupported on this host (no silent fallback)\n",
+                    .{c.pd_transport.cliName()},
+                );
+            } else {
+                try out.print(
+                    "Error: --pd-transport {s} requires multi-node peer handshake (not yet wired into serve; no silent fallback)\n",
+                    .{c.pd_transport.cliName()},
+                );
+            }
             return error.InvalidArgs;
         }
     } else if (std.mem.eql(u8, sp.flag, "--pd-threshold-tokens")) {

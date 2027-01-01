@@ -14,9 +14,15 @@ __device__ __forceinline__ uint32_t p2p_push_peer_idx(uint32_t rank, uint32_t wo
         : ((rank + step < world) ? (rank + step) : (rank + step - world));
 }
 
+__device__ __forceinline__ uint32_t p2p_active_blocks(uint32_t sg, uint32_t g_align, uint32_t n_blocks) {
+    const uint32_t needed = (sg + g_align - 1u) / g_align;
+    const uint32_t active = (needed == 0u) ? 1u : needed;
+    return (active < n_blocks) ? active : n_blocks;
+}
+
 __device__ __forceinline__ void p2p_barrier_cache_inv() {
 #if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
-    asm volatile("buffer_gl1_inv\n\tbuffer_gl0_inv\n\ts_dcache_inv\n\ts_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+    asm volatile("buffer_gl1_inv\n\tbuffer_gl0_inv\n\ts_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
 #else
     asm volatile("buffer_gl0_inv\n\ts_waitcnt vmcnt(0)" ::: "memory");
 #endif
@@ -1214,11 +1220,21 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_ti8_impl(Hix2P2pAllReduceArg
     const uint32_t n_blocks = args.n_blocks;
     const uint32_t t = static_cast<uint32_t>(threadIdx.x);
     const uint32_t b = static_cast<uint32_t>(blockIdx.x);
-    const uint32_t gid = b * kP2pThreads + t;
-    const uint32_t gstride = n_blocks * kP2pThreads;
     const uint32_t rank = ps->rank;
     const uint32_t world = ps->world;
     const uint64_t max_bytes = ps->max_bytes;
+
+    const uint32_t n_groups = n / kTi8Group;
+    const uint32_t tail_elems = n - n_groups * kTi8Group;
+    const uint32_t gbase = n_groups / world;
+    const uint32_t grem = n_groups % world;
+    const uint32_t sg = gbase + ((grem != 0u) ? 1u : 0u);
+    const uint32_t g_align = kTi8PktGroups;
+    const uint32_t active_blocks = p2p_active_blocks(sg, g_align, n_blocks);
+    if (b >= active_blocks) return;
+
+    const uint32_t gid = b * kP2pThreads + t;
+    const uint32_t gstride = active_blocks * kP2pThreads;
 
     G_PTR(uint32_t) seq_p = reinterpret_cast<G_PTR(uint32_t)>(ps->seq_va);
     G_PTR(uint32_t) timeout_p = reinterpret_cast<G_PTR(uint32_t)>(ps->timeout_va);
@@ -1240,11 +1256,6 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_ti8_impl(Hix2P2pAllReduceArg
         return;
     }
 
-    const uint32_t n_groups = n / kTi8Group;
-    const uint32_t tail_elems = n - n_groups * kTi8Group;
-    const uint32_t gbase = n_groups / world;
-    const uint32_t grem = n_groups % world;
-    const uint32_t sg = gbase + ((grem != 0u) ? 1u : 0u);
     auto g_off = [gbase, grem](uint32_t s) -> uint32_t {
         return s * gbase + ((s < grem) ? s : grem);
     };
@@ -1254,8 +1265,7 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_ti8_impl(Hix2P2pAllReduceArg
 
     const uint32_t n_pkts_max = (sg + kTi8PktGroups - 1u) / kTi8PktGroups;
     const uint32_t tail_off = n_pkts_max * kTi8PktBytes;
-    const uint32_t g_align = kTi8PktGroups;
-    const uint32_t gpb = (((sg + n_blocks - 1u) / n_blocks) + (g_align - 1u)) & ~(g_align - 1u);
+    const uint32_t gpb = (((sg + active_blocks - 1u) / active_blocks) + (g_align - 1u)) & ~(g_align - 1u);
     const uint32_t gA = (b * gpb < sg) ? (b * gpb) : sg;
     const uint32_t gB = (gA + gpb < sg) ? (gA + gpb) : sg;
 
@@ -1321,7 +1331,7 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_ti8_impl(Hix2P2pAllReduceArg
     asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
     __syncthreads();
 
-    if (p2p_barrier_sync(ps, seq1, p1, n_blocks, true)) {
+    if (p2p_barrier_sync(ps, seq1, p1, active_blocks, true)) {
         for (uint32_t i = gid; i < n; i += gstride) out_p[i] = in_p[i];
         return;
     }
@@ -1536,7 +1546,7 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_ti8_impl(Hix2P2pAllReduceArg
     asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
     __syncthreads();
 
-    if (p2p_barrier_sync(ps, seq2, p2, n_blocks, false)) {
+    if (p2p_barrier_sync(ps, seq2, p2, active_blocks, false)) {
         for (uint32_t i = gid; i < n; i += gstride) out_p[i] = in_p[i];
         return;
     }
@@ -1642,11 +1652,21 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_i8_impl(Hix2P2pAllReduceArgs
     const uint32_t pair = t >> 1; // 0..127 (each pair owns 32 elems)
     const uint32_t sub = t & 1u;  // 0: elems 0..15, 1: elems 16..31
     const uint32_t b = static_cast<uint32_t>(blockIdx.x);
-    const uint32_t gid = b * kP2pThreads + t;
-    const uint32_t gstride = n_blocks * kP2pThreads;
     const uint32_t rank = ps->rank;
     const uint32_t world = ps->world;
     const uint64_t max_bytes = ps->max_bytes;
+
+    const uint32_t n_groups = n >> 5;
+    const uint32_t tail_elems = n - (n_groups << 5);
+    const uint32_t gbase = n_groups / world;
+    const uint32_t grem = n_groups % world;
+    const uint32_t sg = gbase + ((grem != 0u) ? 1u : 0u);
+    const uint32_t g_align = 8u;
+    const uint32_t active_blocks = p2p_active_blocks(sg, g_align, n_blocks);
+    if (b >= active_blocks) return;
+
+    const uint32_t gid = b * kP2pThreads + t;
+    const uint32_t gstride = active_blocks * kP2pThreads;
 
     G_PTR(uint32_t) seq_p = reinterpret_cast<G_PTR(uint32_t)>(ps->seq_va);
     G_PTR(uint32_t) timeout_p = reinterpret_cast<G_PTR(uint32_t)>(ps->timeout_va);
@@ -1668,11 +1688,6 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_i8_impl(Hix2P2pAllReduceArgs
         return;
     }
 
-    const uint32_t n_groups = n >> 5;
-    const uint32_t tail_elems = n - (n_groups << 5);
-    const uint32_t gbase = n_groups / world;
-    const uint32_t grem = n_groups % world;
-    const uint32_t sg = gbase + ((grem != 0u) ? 1u : 0u);
     const uint32_t sg_pad = (sg + 7u) & ~7u;
     const uint64_t sc_off_b = (static_cast<uint64_t>(sg) * 32ull + 15ull) & ~15ull;
     const uint64_t tail_off_b = sc_off_b + static_cast<uint64_t>(sg_pad) * 2ull;
@@ -1683,8 +1698,7 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_i8_impl(Hix2P2pAllReduceArgs
         return gbase + ((s < grem) ? 1u : 0u);
     };
 
-    const uint32_t g_align = 8u;
-    const uint32_t gpb = (((sg + n_blocks - 1u) / n_blocks) + (g_align - 1u)) & ~(g_align - 1u);
+    const uint32_t gpb = (((sg + active_blocks - 1u) / active_blocks) + (g_align - 1u)) & ~(g_align - 1u);
     const uint32_t gA = (b * gpb < sg) ? (b * gpb) : sg;
     const uint32_t gB = (gA + gpb < sg) ? (gA + gpb) : sg;
 
@@ -1769,7 +1783,7 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_i8_impl(Hix2P2pAllReduceArgs
 
     asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
     __syncthreads();
-    if (p2p_barrier_sync(ps, seq1, p1, n_blocks, true)) {
+    if (p2p_barrier_sync(ps, seq1, p1, active_blocks, true)) {
         for (uint32_t i = gid; i < n; i += gstride) out_p[i] = in_p[i];
         return;
     }
@@ -1861,7 +1875,7 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_i8_impl(Hix2P2pAllReduceArgs
 
     asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
     __syncthreads();
-    if (p2p_barrier_sync(ps, seq2, p2, n_blocks, false)) {
+    if (p2p_barrier_sync(ps, seq2, p2, active_blocks, false)) {
         for (uint32_t i = gid; i < n; i += gstride) out_p[i] = in_p[i];
         return;
     }

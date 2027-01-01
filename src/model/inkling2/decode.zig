@@ -353,6 +353,7 @@ pub const MegaModel = struct {
     fitq2_sign_cache: ?fitq2_loader.SignCache = null,
     expert_format: hi2_v7_pack.Inkling2ExpertFormat = .hi2blob1_legacy,
     hi2_v7_k: ?hi2_v7_loader.Hi2V7Kernels = null,
+    hi2_v7_zero_u32_k: ?hal.KernelDesc = null,
     hi2_v7_w13: [cfg.num_hidden_layers][]hi2_v7_loader.Hi2V7Mat = @splat(&.{}),
     hi2_v7_w2: [cfg.num_hidden_layers][]hi2_v7_loader.Hi2V7Mat = @splat(&.{}),
     hi2_v7_w13_tbl_va: [cfg.num_hidden_layers]u64 = @splat(0),
@@ -362,6 +363,7 @@ pub const MegaModel = struct {
     hi2_v7_x_clean_va: u64 = 0,
     hi2_v7_f32_scratch_va: u64 = 0,
     hi2_v7_f32_scratch_bytes: usize = 0,
+    v7_moe_ep: bool = false,
     moe_prefill_fp16: bool = false,
     vocab_size: u32 = VOCAB_SIZE,
     padded_vocab_size: u32 = VOCAB_SIZE,
@@ -373,6 +375,7 @@ pub const MegaModel = struct {
     num_heads: u32 = cfg.num_attention_heads,
     num_kv_heads: u32 = cfg.num_key_value_heads,
     inter_local: u32 = cfg.intermediate_size,
+    inter_moe: u32 = cfg.intermediate_size,
     tp_col_off: u32 = 0,
     tp_act_off: u32 = 0,
     tp_k_pad: u32 = cfg.intermediate_size,
@@ -671,6 +674,7 @@ pub const MegaModel = struct {
             .num_heads = nh,
             .num_kv_heads = nkv,
             .inter_local = inter,
+            .inter_moe = inter,
             .tp_col_off = tp_p.col_off,
             .tp_act_off = tp_p.act_offset,
             .tp_k_pad = tp_p.k_pad,
@@ -1286,6 +1290,10 @@ pub const MegaModel = struct {
         self.hi2_v7_k = k;
     }
 
+    pub fn attachHi2V7ZeroKernel(self: *MegaModel, k: hal.KernelDesc) void {
+        self.hi2_v7_zero_u32_k = k;
+    }
+
     pub fn dispatchExpertProj(
         self: *const MegaModel,
         q: hal.QueueHandle,
@@ -1307,7 +1315,7 @@ pub const MegaModel = struct {
         const k = self.hi2_v7_k orelse return error.MissingHi2V7Kernels;
         if (layer_idx >= cfg.num_hidden_layers) return error.InvalidLayerIndex;
         const list = if (is_w2) self.hi2_v7_w2[layer_idx] else self.hi2_v7_w13[layer_idx];
-        if (expert_idx >= list.len) return error.InvalidExpertIndex;
+        if (expert_idx >= list.len or list[expert_idx].desc_va == 0) return error.InvalidExpertIndex;
         return hi2_v7_pack.dispatchExpertProjV7(
             self.device,
             q,
@@ -1357,9 +1365,12 @@ pub const MegaModel = struct {
             self.hi2_v7_f32_scratch_bytes,
             cfg.num_experts_per_tok,
             cfg.hidden_size,
-            self.inter_local,
+            self.inter_moe,
             cfg.mlp_gate_softcap,
             cfg.mlp_up_softcap,
+            self.tp_world,
+            self.tp_rank,
+            self.hi2_v7_zero_u32_k,
             first_opts,
         );
     }
@@ -1379,12 +1390,15 @@ pub const MegaModel = struct {
 
     fn uploadDenseSymI8F16Bytes(
         self: *MegaModel,
+        name: []const u8,
         bytes: []align(64) const u8,
         rows: usize,
         cols: usize,
     ) !UploadedF16SymI8 {
         const sl = std.mem.bytesAsSlice(u16, bytes);
-        if (sl.len != rows * cols) return error.ShapeMismatch;
+        if (sl.len != rows * cols) {
+            return hi2_v7_pack.failShapeMismatchDetail(name, "expected {d}x{d} ({d} f16 elems), got {d}", .{ rows, cols, rows * cols, sl.len });
+        }
         const fp16_va = (try self.arena.allocUpload(self.device, bytes, 64)).va;
         const i8s = try uploadDenseSymI8(self.allocator, &self.arena, self.device, sl, rows, cols);
         return .{ .fp16_va = fp16_va, .i8s = i8s };
@@ -1392,12 +1406,15 @@ pub const MegaModel = struct {
 
     fn uploadDenseSymI8F32Bytes(
         self: *MegaModel,
+        name: []const u8,
         bytes: []align(64) const u8,
         rows: usize,
         cols: usize,
     ) !UploadedF32SymI8 {
         const sl = std.mem.bytesAsSlice(f32, bytes);
-        if (sl.len != rows * cols) return error.ShapeMismatch;
+        if (sl.len != rows * cols) {
+            return hi2_v7_pack.failShapeMismatchDetail(name, "expected {d}x{d} ({d} f32 elems), got {d}", .{ rows, cols, rows * cols, sl.len });
+        }
         const f32_va = (try self.arena.allocUpload(self.device, bytes, 64)).va;
         const i8s = try uploadDenseF32SymI8(self.allocator, &self.arena, self.device, sl, rows, cols);
         return .{ .f32_va = f32_va, .i8s = i8s };
@@ -1405,6 +1422,7 @@ pub const MegaModel = struct {
 
     fn uploadRowSliceU16SymI8Bytes(
         self: *MegaModel,
+        name: []const u8,
         bytes: []align(64) const u8,
         total_rows: usize,
         row_lo: usize,
@@ -1413,7 +1431,9 @@ pub const MegaModel = struct {
         cols: usize,
     ) !UploadedF16SymI8 {
         const sl = std.mem.bytesAsSlice(u16, bytes);
-        if (sl.len != total_rows * cols) return error.ShapeMismatch;
+        if (sl.len != total_rows * cols) {
+            return hi2_v7_pack.failShapeMismatchDetail(name, "expected {d}x{d} ({d} f16 elems), got {d}", .{ total_rows, cols, total_rows * cols, sl.len });
+        }
         const raw_slice = sl[row_lo * cols ..][0 .. row_cnt * cols];
         const up = if (pad_rows == row_cnt) raw_slice else try padF16RowsAlloc(self.allocator, raw_slice, row_cnt, pad_rows, cols);
         defer if (pad_rows != row_cnt) self.allocator.free(up);
@@ -1424,6 +1444,7 @@ pub const MegaModel = struct {
 
     fn uploadColSliceU16SymI8Bytes(
         self: *MegaModel,
+        name: []const u8,
         bytes: []align(64) const u8,
         rows: usize,
         total_cols: usize,
@@ -1431,7 +1452,9 @@ pub const MegaModel = struct {
         col_cnt: usize,
     ) !UploadedF16SymI8 {
         const sl = std.mem.bytesAsSlice(u16, bytes);
-        if (sl.len != rows * total_cols) return error.ShapeMismatch;
+        if (sl.len != rows * total_cols) {
+            return hi2_v7_pack.failShapeMismatchDetail(name, "expected {d}x{d} ({d} f16 elems), got {d}", .{ rows, total_cols, rows * total_cols, sl.len });
+        }
         const up = if (col_cnt == total_cols and col_lo == 0) sl else try sliceColMajorRowsF16(self.allocator, sl, rows, total_cols, col_lo, col_cnt);
         defer if (col_cnt != total_cols or col_lo != 0) self.allocator.free(up);
         const fp16_va = (try self.arena.allocUpload(self.device, std.mem.sliceAsBytes(up), 64)).va;
@@ -1441,6 +1464,7 @@ pub const MegaModel = struct {
 
     fn uploadHeadConvF32Bytes(
         self: *MegaModel,
+        name: []const u8,
         bytes: []align(64) const u8,
         kv_ch: usize,
         kv_ch_lo: usize,
@@ -1448,7 +1472,9 @@ pub const MegaModel = struct {
         is_sliding: bool,
     ) !u64 {
         const sl = std.mem.bytesAsSlice(f32, bytes);
-        if (sl.len != 4 * kv_ch) return error.ShapeMismatch;
+        if (sl.len != 4 * kv_ch) {
+            return hi2_v7_pack.failShapeMismatchDetail(name, "expected 4x{d} ({d} f32 elems), got {d}", .{ kv_ch, 4 * kv_ch, sl.len });
+        }
         if (kv_ch_loc == kv_ch and kv_ch_lo == 0) {
             return (try self.arena.allocUpload(self.device, bytes, 64)).va;
         }
@@ -1466,7 +1492,7 @@ pub const MegaModel = struct {
     ) !UploadedF16SymI8 {
         const bytes = try stream.readEntryAlloc(self.allocator, name);
         defer self.allocator.free(bytes);
-        return self.uploadDenseSymI8F16Bytes(bytes, rows, cols);
+        return self.uploadDenseSymI8F16Bytes(name, bytes, rows, cols);
     }
 
     fn uploadStreamDenseSymI8F32(
@@ -1478,7 +1504,7 @@ pub const MegaModel = struct {
     ) !UploadedF32SymI8 {
         const bytes = try stream.readEntryAlloc(self.allocator, name);
         defer self.allocator.free(bytes);
-        return self.uploadDenseSymI8F32Bytes(bytes, rows, cols);
+        return self.uploadDenseSymI8F32Bytes(name, bytes, rows, cols);
     }
 
     fn uploadStreamRowSliceU16SymI8(
@@ -1493,7 +1519,7 @@ pub const MegaModel = struct {
     ) !UploadedF16SymI8 {
         const bytes = try stream.readEntryAlloc(self.allocator, name);
         defer self.allocator.free(bytes);
-        return self.uploadRowSliceU16SymI8Bytes(bytes, total_rows, row_lo, row_cnt, pad_rows, cols);
+        return self.uploadRowSliceU16SymI8Bytes(name, bytes, total_rows, row_lo, row_cnt, pad_rows, cols);
     }
 
     fn uploadStreamColSliceU16SymI8(
@@ -1507,7 +1533,7 @@ pub const MegaModel = struct {
     ) !UploadedF16SymI8 {
         const bytes = try stream.readEntryAlloc(self.allocator, name);
         defer self.allocator.free(bytes);
-        return self.uploadColSliceU16SymI8Bytes(bytes, rows, total_cols, col_lo, col_cnt);
+        return self.uploadColSliceU16SymI8Bytes(name, bytes, rows, total_cols, col_lo, col_cnt);
     }
 
     fn uploadStreamSliceBytes(
@@ -1520,7 +1546,9 @@ pub const MegaModel = struct {
     ) !u64 {
         const bytes = try stream.readEntryAlloc(self.allocator, name);
         defer self.allocator.free(bytes);
-        if (bytes.len != expected_total_bytes or byte_off + byte_len > bytes.len) return error.ShapeMismatch;
+        if (bytes.len != expected_total_bytes or byte_off + byte_len > bytes.len) {
+            return hi2_v7_pack.failShapeMismatchDetail(name, "expected {d} bytes (slice {d}+{d}), got {d}", .{ expected_total_bytes, byte_off, byte_len, bytes.len });
+        }
         return (try self.arena.allocUpload(self.device, bytes[byte_off..][0..byte_len], 64)).va;
     }
 
@@ -1535,7 +1563,7 @@ pub const MegaModel = struct {
     ) !u64 {
         const bytes = try stream.readEntryAlloc(self.allocator, name);
         defer self.allocator.free(bytes);
-        return self.uploadHeadConvF32Bytes(bytes, kv_ch, kv_ch_lo, kv_ch_loc, is_sliding);
+        return self.uploadHeadConvF32Bytes(name, bytes, kv_ch, kv_ch_lo, kv_ch_loc, is_sliding);
     }
 
     fn computePackLlmArenaBytes(
@@ -1546,6 +1574,7 @@ pub const MegaModel = struct {
         max_seq_len: usize,
         vocab_size: u32,
         tp_world: u32,
+        tp_rank: u32,
         tp_k_pad: u32,
         vocab_local: u32,
         nkv_loc: usize,
@@ -1595,8 +1624,8 @@ pub const MegaModel = struct {
                     static_bytes += std.mem.alignForward(usize, scaled, 64);
                 }
             } else if (std.mem.endsWith(u8, e.name, ".hi2v7blob")) {
-                if (std.mem.startsWith(u8, e.name, "L") and std.mem.indexOf(u8, e.name, ".moe.e") != null) {
-                    if (!offload_moe) {
+                if (hi2_v7_pack.parseV7MoeExpertIdx(e.name)) |eid| {
+                    if (!offload_moe and hi2_v7_pack.isV7ExpertOwned(eid, tp_world, tp_rank)) {
                         static_bytes += std.mem.alignForward(usize, raw_len + 1024, 256);
                     }
                 } else {
@@ -1608,6 +1637,11 @@ pub const MegaModel = struct {
                     if (!is_embed_blob) {
                         dense_i8_bytes += dec.i8_bytes;
                     }
+                }
+            } else if (is_v7 and hi2_v7_pack.isV7MoeEntry(e.name)) {
+                const eid = hi2_v7_pack.parseV7MoeExpertIdx(e.name).?;
+                if (!offload_moe and hi2_v7_pack.isV7ExpertOwned(eid, tp_world, tp_rank)) {
+                    static_bytes += std.mem.alignForward(usize, raw_len, 64) + 128;
                 }
             } else if (is_sharded_dense or std.mem.endsWith(u8, e.name, ".q_scale") or std.mem.endsWith(u8, e.name, ".rel_scale") or std.mem.endsWith(u8, e.name, ".k_conv_w") or std.mem.endsWith(u8, e.name, ".v_conv_w")) {
                 static_bytes += std.mem.alignForward(usize, (raw_len + tp_world - 1) / tp_world + 8192, 64);
@@ -1877,10 +1911,9 @@ pub const MegaModel = struct {
         const max_splits: u32 = 256;
         const expert_format = hi2_v7_pack.detectExpertFormat(&stream);
         const is_v7 = (expert_format == .hi2blob7_v7);
-        if (is_v7) {
-            if (tp_world > 1) return error.UnsupportedHi2V7TpSharding;
-            if (moe_offload != null) return error.UnsupportedHi2V7Offload;
-        }
+        if (is_v7 and moe_offload != null) return error.UnsupportedHi2V7Offload;
+        const v7_moe_ep: bool = is_v7 and (tp_world > 1);
+        const inter_moe: usize = hi2_v7_pack.interMoe(expert_format, @intCast(inter_glob), @intCast(inter), tp_world);
         const padded_vocab: u32 = if (!is_v7)
             @intCast((stream.getEntry("embed_tokens.weight") orelse return error.MissingEntry).shape[0])
         else
@@ -1893,6 +1926,7 @@ pub const MegaModel = struct {
                 &.{ "model.llm.embed.hi2v7blob", "embed_tokens.hi2v7blob" },
             );
         const n_exp: usize = if (meta.n_experts > 0) meta.n_experts else cfg.n_routed_experts;
+        if (v7_moe_ep and n_exp < tp_world) return error.InvalidTpGeometry;
         const has_split_w13: bool = (meta.flags & 4) != 0;
         const pack_single_copy: bool = (meta.flags & hix2pack.PACK_FLAG_SINGLE_COPY_MOE) != 0;
 
@@ -1900,7 +1934,7 @@ pub const MegaModel = struct {
         const vocab_start: u32 = sh_plan.vocabStart();
         const vocab_local: u32 = sh_plan.vocabLocal();
 
-        const arena_bytes = try computePackLlmArenaBytes(&stream, kv_mode, num_seqs, blocks_per_visit, max_seq_len, vocab_size, tp_world, tp_p.k_pad, vocab_local, nkv, !pack_single_copy, moe_offload != null, host_embed);
+        const arena_bytes = try computePackLlmArenaBytes(&stream, kv_mode, num_seqs, blocks_per_visit, max_seq_len, vocab_size, tp_world, tp_rank, tp_p.k_pad, vocab_local, nkv, !pack_single_copy, moe_offload != null, host_embed);
         var arena = try ArenaMod.VramArena.init(device, dev_idx, arena_bytes, kind);
         errdefer arena.deinit(device);
 
@@ -1946,6 +1980,7 @@ pub const MegaModel = struct {
             .has_host_weights = false,
             .has_split_w13 = has_split_w13,
             .expert_format = expert_format,
+            .v7_moe_ep = v7_moe_ep,
             .moe_prefill_fp16 = moe_prefill_fp16,
             .vocab_size = vocab_size,
             .padded_vocab_size = padded_vocab,
@@ -1957,6 +1992,7 @@ pub const MegaModel = struct {
             .num_heads = nh,
             .num_kv_heads = nkv,
             .inter_local = @intCast(inter),
+            .inter_moe = @intCast(inter_moe),
             .tp_col_off = tp_p.col_off,
             .tp_act_off = tp_p.act_offset,
             .tp_k_pad = tp_p.k_pad,
@@ -2094,7 +2130,9 @@ pub const MegaModel = struct {
             defer allocator.free(lm_b);
             const lm_off = @as(usize, vocab_start) * H * @sizeOf(u16);
             const lm_len = @as(usize, vocab_local) * H * @sizeOf(u16);
-            if (lm_b.len != @as(usize, vocab_size) * H * @sizeOf(u16) or lm_off + lm_len > lm_b.len) return error.ShapeMismatch;
+            if (lm_b.len != @as(usize, vocab_size) * H * @sizeOf(u16) or lm_off + lm_len > lm_b.len) {
+                return hi2_v7_pack.failShapeMismatchDetail("lm_head.weight/model.llm.unembed", "expected {d} bytes (slice {d}+{d}), got {d}", .{ @as(usize, vocab_size) * H * @sizeOf(u16), lm_off, lm_len, lm_b.len });
+            }
             self.lm_head_w_va = (try self.arena.allocUpload(device, lm_b[lm_off..][0..lm_len], 64)).va;
         }
 
@@ -2111,7 +2149,12 @@ pub const MegaModel = struct {
                     defer allocator.free(cp_q);
                     const cp_kv = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, "middle_cycle_cross_pass_kv_queries", &.{"model.llm.middle_cycle_cross_pass_kv_queries"});
                     defer allocator.free(cp_kv);
-                    if (cp_q.len != n_loop * 2 * row_bytes or cp_kv.len != n_loop * 2 * row_bytes) return error.ShapeMismatch;
+                    if (cp_q.len != n_loop * 2 * row_bytes) {
+                        return hi2_v7_pack.failShapeMismatch("model.llm.middle_cycle_cross_pass_queries", n_loop * 2 * row_bytes, cp_q.len);
+                    }
+                    if (cp_kv.len != n_loop * 2 * row_bytes) {
+                        return hi2_v7_pack.failShapeMismatch("model.llm.middle_cycle_cross_pass_kv_queries", n_loop * 2 * row_bytes, cp_kv.len);
+                    }
                     const out_mq = try allocator.alloc(u8, n_loop * 4 * row_bytes);
                     for (0..n_loop) |jo| {
                         const dst = out_mq[jo * 4 * row_bytes ..];
@@ -2126,16 +2169,18 @@ pub const MegaModel = struct {
             };
             defer allocator.free(mq_bytes);
             const per_mq = 4 * H * @sizeOf(f32);
-            if (mq_bytes.len != (cfg.loop_end - cfg.loop_start) * per_mq) return error.ShapeMismatch;
+            if (mq_bytes.len != (cfg.loop_end - cfg.loop_start) * per_mq) {
+                return hi2_v7_pack.failShapeMismatch("msg_queries", (cfg.loop_end - cfg.loop_start) * per_mq, mq_bytes.len);
+            }
             for (0..(cfg.loop_end - cfg.loop_start)) |i| {
                 self.msg_query_vas[i] = (try self.arena.allocUpload(device, mq_bytes[i * per_mq ..][0..per_mq], 64)).va;
             }
         }
 
         if (is_v7) {
-            const x_i8_bytes = std.mem.alignForward(usize, @max(H, inter), 64);
-            const x_clean_bytes = std.mem.alignForward(usize, @max(H, inter) * @sizeOf(u16), 64);
-            const f32_bytes = std.mem.alignForward(usize, @max(2 * inter, H) * @sizeOf(f32), 64);
+            const x_i8_bytes = std.mem.alignForward(usize, @max(H, inter_moe), 64);
+            const x_clean_bytes = std.mem.alignForward(usize, @max(H, inter_moe) * @sizeOf(u16), 64);
+            const f32_bytes = std.mem.alignForward(usize, @max(2 * inter_moe, H) * @sizeOf(f32), 64);
             self.hi2_v7_x_i8_va = (try self.arena.alloc(x_i8_bytes, 64)).va;
             self.hi2_v7_x_sc_va = (try self.arena.alloc(64, 64)).va;
             self.hi2_v7_x_clean_va = (try self.arena.alloc(x_clean_bytes, 64)).va;
@@ -2303,7 +2348,7 @@ pub const MegaModel = struct {
                     };
                     const b1 = try hi2_v7_pack.readStaticStackedAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wd", .{l}), &.{ &g_wd_llm, &g_wd_hf }, cfg.loop_gate_rank, 2 * H);
                     defer allocator.free(b1);
-                    const r1 = try self.uploadDenseSymI8F16Bytes(b1, 3 * cfg.loop_gate_rank, 2 * H);
+                    const r1 = try self.uploadDenseSymI8F16Bytes(try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wd", .{l}), b1, 3 * cfg.loop_gate_rank, 2 * H);
                     qkv_wd_va = r1.fp16_va;
                     qkv_wd_i8 = r1.i8s;
                     const g_wf_llm = [_][]const u8{
@@ -2318,7 +2363,7 @@ pub const MegaModel = struct {
                     };
                     const b2 = try hi2_v7_pack.readStaticStackedAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wf", .{l}), &.{ &g_wf_llm, &g_wf_hf });
                     defer allocator.free(b2);
-                    const r2 = try self.uploadDenseSymI8F32Bytes(b2, 3 * H, cfg.loop_gate_rank);
+                    const r2 = try self.uploadDenseSymI8F32Bytes(try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wf", .{l}), b2, 3 * H, cfg.loop_gate_rank);
                     qkv_wf_va = r2.f32_va;
                     qkv_wf_i8 = r2.i8s;
                     const g_wg_llm = [_][]const u8{
@@ -2333,22 +2378,22 @@ pub const MegaModel = struct {
                     };
                     const b3 = try hi2_v7_pack.readStaticStackedAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wg", .{l}), &.{ &g_wg_llm, &g_wg_hf });
                     defer allocator.free(b3);
-                    const r3 = try self.uploadDenseSymI8F32Bytes(b3, 3 * H, cfg.loop_gate_rank);
+                    const r3 = try self.uploadDenseSymI8F32Bytes(try std.fmt.bufPrint(&kbuf, "L{d}.qkv_msg_wg", .{l}), b3, 3 * H, cfg.loop_gate_rank);
                     qkv_wg_va = r3.f32_va;
                     qkv_wg_i8 = r3.i8s;
                     const b4 = try hi2_v7_pack.readStaticAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wd", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.controllers.mlp.down_weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.mlp_message_gate.down_proj.weight", .{l}) }, &.{}, cfg.loop_gate_rank, 2 * H);
                     defer allocator.free(b4);
-                    const r4 = try self.uploadDenseSymI8F16Bytes(b4, cfg.loop_gate_rank, 2 * H);
+                    const r4 = try self.uploadDenseSymI8F16Bytes(try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wd", .{l}), b4, cfg.loop_gate_rank, 2 * H);
                     mlp_wd_va = r4.fp16_va;
                     mlp_wd_i8 = r4.i8s;
                     const b5 = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wf", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.controllers.mlp.forget_weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.mlp_message_gate.forget_gate_proj.weight", .{l}) });
                     defer allocator.free(b5);
-                    const r5 = try self.uploadDenseSymI8F32Bytes(b5, H, cfg.loop_gate_rank);
+                    const r5 = try self.uploadDenseSymI8F32Bytes(try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wf", .{l}), b5, H, cfg.loop_gate_rank);
                     mlp_wf_va = r5.f32_va;
                     mlp_wf_i8 = r5.i8s;
                     const b6 = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wg", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.controllers.mlp.gain_weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.mlp_message_gate.message_gate_proj.weight", .{l}) });
                     defer allocator.free(b6);
-                    const r6 = try self.uploadDenseSymI8F32Bytes(b6, H, cfg.loop_gate_rank);
+                    const r6 = try self.uploadDenseSymI8F32Bytes(try std.fmt.bufPrint(&kbuf, "L{d}.mlp_msg_wg", .{l}), b6, H, cfg.loop_gate_rank);
                     mlp_wg_va = r6.f32_va;
                     mlp_wg_i8 = r6.i8s;
                 }
@@ -2363,7 +2408,7 @@ pub const MegaModel = struct {
                 var ba1: [128]u8 = undefined;
                 const b = try hi2_v7_pack.readStaticAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.w_q", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.wq_du.weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.q_proj.linear.weight", .{l}) }, &.{ try std.fmt.bufPrint(&ba0, "model.llm.layers.{d}.attn.wq_du.hi2v7blob", .{l}), try std.fmt.bufPrint(&ba1, "L{d}.w_q.hi2v7blob", .{l}) }, q_ch_glob, H);
                 defer allocator.free(b);
-                break :blk_q try self.uploadRowSliceU16SymI8Bytes(b, q_ch_glob, tp_rank * q_ch, q_ch, q_ch, H);
+                break :blk_q try self.uploadRowSliceU16SymI8Bytes(try std.fmt.bufPrint(&kbuf, "L{d}.w_q", .{l}), b, q_ch_glob, tp_rank * q_ch, q_ch, q_ch, H);
             };
             const k_up = if (!is_v7)
                 try self.uploadStreamRowSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_k", .{l}), kv_ch_glob, tp_rank * kv_ch, kv_ch, kv_ch, H)
@@ -2374,7 +2419,7 @@ pub const MegaModel = struct {
                 var ba1: [128]u8 = undefined;
                 const b = try hi2_v7_pack.readStaticAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.w_k", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.wk_dv.weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.k_proj.linear.weight", .{l}) }, &.{ try std.fmt.bufPrint(&ba0, "model.llm.layers.{d}.attn.wk_dv.hi2v7blob", .{l}), try std.fmt.bufPrint(&ba1, "L{d}.w_k.hi2v7blob", .{l}) }, kv_ch_glob, H);
                 defer allocator.free(b);
-                break :blk_k try self.uploadRowSliceU16SymI8Bytes(b, kv_ch_glob, tp_rank * kv_ch, kv_ch, kv_ch, H);
+                break :blk_k try self.uploadRowSliceU16SymI8Bytes(try std.fmt.bufPrint(&kbuf, "L{d}.w_k", .{l}), b, kv_ch_glob, tp_rank * kv_ch, kv_ch, kv_ch, H);
             };
             const v_up = if (!is_v7)
                 try self.uploadStreamRowSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_v", .{l}), kv_ch_glob, tp_rank * kv_ch, kv_ch, kv_ch, H)
@@ -2385,7 +2430,7 @@ pub const MegaModel = struct {
                 var ba1: [128]u8 = undefined;
                 const b = try hi2_v7_pack.readStaticAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.w_v", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.wv_dv.weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.v_proj.linear.weight", .{l}) }, &.{ try std.fmt.bufPrint(&ba0, "model.llm.layers.{d}.attn.wv_dv.hi2v7blob", .{l}), try std.fmt.bufPrint(&ba1, "L{d}.w_v.hi2v7blob", .{l}) }, kv_ch_glob, H);
                 defer allocator.free(b);
-                break :blk_v try self.uploadRowSliceU16SymI8Bytes(b, kv_ch_glob, tp_rank * kv_ch, kv_ch, kv_ch, H);
+                break :blk_v try self.uploadRowSliceU16SymI8Bytes(try std.fmt.bufPrint(&kbuf, "L{d}.w_v", .{l}), b, kv_ch_glob, tp_rank * kv_ch, kv_ch, kv_ch, H);
             };
             const gate_up = if (!is_v7)
                 try self.uploadStreamRowSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_gate", .{l}), q_ch_glob, tp_rank * q_ch, q_ch, q_ch, H)
@@ -2396,7 +2441,7 @@ pub const MegaModel = struct {
                 var ba1: [128]u8 = undefined;
                 const b = try hi2_v7_pack.readStaticAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.w_gate", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.gate_attn.weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.o_proj.gate_proj.weight", .{l}) }, &.{ try std.fmt.bufPrint(&ba0, "model.llm.layers.{d}.attn.gate_attn.hi2v7blob", .{l}), try std.fmt.bufPrint(&ba1, "L{d}.w_gate.hi2v7blob", .{l}) }, q_ch_glob, H);
                 defer allocator.free(b);
-                break :blk_g try self.uploadRowSliceU16SymI8Bytes(b, q_ch_glob, tp_rank * q_ch, q_ch, q_ch, H);
+                break :blk_g try self.uploadRowSliceU16SymI8Bytes(try std.fmt.bufPrint(&kbuf, "L{d}.w_gate", .{l}), b, q_ch_glob, tp_rank * q_ch, q_ch, q_ch, H);
             };
             const rel_up = if (!is_v7)
                 try self.uploadStreamRowSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_rel", .{l}), nh_glob * cfg.d_rel, tp_rank * nh * cfg.d_rel, nh * cfg.d_rel, nh * cfg.d_rel, H)
@@ -2407,7 +2452,7 @@ pub const MegaModel = struct {
                 var ba1: [128]u8 = undefined;
                 const b = try hi2_v7_pack.readStaticAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.w_rel", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.wr_du.weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.relative_position_bias.linear.weight", .{l}) }, &.{ try std.fmt.bufPrint(&ba0, "model.llm.layers.{d}.attn.wr_du.hi2v7blob", .{l}), try std.fmt.bufPrint(&ba1, "L{d}.w_rel.hi2v7blob", .{l}) }, nh_glob * cfg.d_rel, H);
                 defer allocator.free(b);
-                break :blk_r try self.uploadRowSliceU16SymI8Bytes(b, nh_glob * cfg.d_rel, tp_rank * nh * cfg.d_rel, nh * cfg.d_rel, nh * cfg.d_rel, H);
+                break :blk_r try self.uploadRowSliceU16SymI8Bytes(try std.fmt.bufPrint(&kbuf, "L{d}.w_rel", .{l}), b, nh_glob * cfg.d_rel, tp_rank * nh * cfg.d_rel, nh * cfg.d_rel, nh * cfg.d_rel, H);
             };
             const sink_up = if (!is_v7)
                 try self.uploadStreamRowSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_sink", .{l}), nh_glob, tp_rank * nh, nh, nh_sink_pad, H)
@@ -2418,7 +2463,7 @@ pub const MegaModel = struct {
                 var ba1: [128]u8 = undefined;
                 const b = try hi2_v7_pack.readStaticAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.w_sink", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.attn_sink_proj.weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.sink_proj.weight", .{l}) }, &.{ try std.fmt.bufPrint(&ba0, "model.llm.layers.{d}.attn.attn_sink_proj.hi2v7blob", .{l}), try std.fmt.bufPrint(&ba1, "L{d}.w_sink.hi2v7blob", .{l}) }, nh_glob, H);
                 defer allocator.free(b);
-                break :blk_s try self.uploadRowSliceU16SymI8Bytes(b, nh_glob, tp_rank * nh, nh, nh_sink_pad, H);
+                break :blk_s try self.uploadRowSliceU16SymI8Bytes(try std.fmt.bufPrint(&kbuf, "L{d}.w_sink", .{l}), b, nh_glob, tp_rank * nh, nh, nh_sink_pad, H);
             };
             const o_up = if (!is_v7)
                 try self.uploadStreamColSliceU16SymI8(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.w_o", .{l}), H, q_ch_glob, tp_rank * q_ch, q_ch)
@@ -2429,7 +2474,7 @@ pub const MegaModel = struct {
                 var ba1: [128]u8 = undefined;
                 const b = try hi2_v7_pack.readStaticAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.w_o", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.wo_ud.weight", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.o_proj.linear.weight", .{l}) }, &.{ try std.fmt.bufPrint(&ba0, "model.llm.layers.{d}.attn.wo_ud.hi2v7blob", .{l}), try std.fmt.bufPrint(&ba1, "L{d}.w_o.hi2v7blob", .{l}) }, H, q_ch_glob);
                 defer allocator.free(b);
-                break :blk_o try self.uploadColSliceU16SymI8Bytes(b, H, q_ch_glob, tp_rank * q_ch, q_ch);
+                break :blk_o try self.uploadColSliceU16SymI8Bytes(try std.fmt.bufPrint(&kbuf, "L{d}.w_o", .{l}), b, H, q_ch_glob, tp_rank * q_ch, q_ch);
             };
 
             var dk_va: u64 = 0;
@@ -2445,7 +2490,7 @@ pub const MegaModel = struct {
                     var ba0: [128]u8 = undefined;
                     const b = try hi2_v7_pack.readStaticAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.w_dyn_k", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.k_sconv.weight_proj", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.k_proj.sconv.weight_proj.weight", .{l}) }, &.{try std.fmt.bufPrint(&ba0, "model.llm.layers.{d}.attn.k_sconv.hi2v7blob", .{l})}, nkv_glob * 4, H);
                     defer allocator.free(b);
-                    break :blk_dk try self.uploadRowSliceU16SymI8Bytes(b, nkv_glob * 4, tp_rank * nkv * 4, nkv * 4, nkv * 4, H);
+                    break :blk_dk try self.uploadRowSliceU16SymI8Bytes(try std.fmt.bufPrint(&kbuf, "L{d}.w_dyn_k", .{l}), b, nkv_glob * 4, tp_rank * nkv * 4, nkv * 4, nkv * 4, H);
                 };
                 dk_va = dk_up.fp16_va;
                 dk_i8 = dk_up.i8s;
@@ -2457,7 +2502,7 @@ pub const MegaModel = struct {
                     var ba0: [128]u8 = undefined;
                     const b = try hi2_v7_pack.readStaticAsF16(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.w_dyn_v", .{l}), &.{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.v_sconv.weight_proj", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.v_proj.sconv.weight_proj.weight", .{l}) }, &.{try std.fmt.bufPrint(&ba0, "model.llm.layers.{d}.attn.v_sconv.hi2v7blob", .{l})}, nkv_glob * 4, H);
                     defer allocator.free(b);
-                    break :blk_dv try self.uploadRowSliceU16SymI8Bytes(b, nkv_glob * 4, tp_rank * nkv * 4, nkv * 4, nkv * 4, H);
+                    break :blk_dv try self.uploadRowSliceU16SymI8Bytes(try std.fmt.bufPrint(&kbuf, "L{d}.w_dyn_v", .{l}), b, nkv_glob * 4, tp_rank * nkv * 4, nkv * 4, nkv * 4, H);
                 };
                 dv_va = dv_up.fp16_va;
                 dv_i8 = dv_up.i8s;
@@ -2472,7 +2517,9 @@ pub const MegaModel = struct {
                 defer allocator.free(b);
                 const off = tp_rank * q_ch * @sizeOf(f32);
                 const len = q_ch * @sizeOf(f32);
-                if (b.len != q_ch_glob * @sizeOf(f32) or off + len > b.len) return error.ShapeMismatch;
+                if (b.len != q_ch_glob * @sizeOf(f32) or off + len > b.len) {
+                    return hi2_v7_pack.failShapeMismatchDetail(try std.fmt.bufPrint(&kbuf, "L{d}.q_scale", .{l}), "expected {d} bytes (slice {d}+{d}), got {d}", .{ q_ch_glob * @sizeOf(f32), off, len, b.len });
+                }
                 break :blk_qs (try self.arena.allocUpload(device, b[off..][0..len], 64)).va;
             };
             const rel_scale_va = if (!is_v7)
@@ -2484,7 +2531,9 @@ pub const MegaModel = struct {
                 defer allocator.free(b);
                 const off = tp_rank * nh * cfg.d_rel * @sizeOf(f32);
                 const len = nh * cfg.d_rel * @sizeOf(f32);
-                if (b.len != nh_glob * cfg.d_rel * @sizeOf(f32) or off + len > b.len) return error.ShapeMismatch;
+                if (b.len != nh_glob * cfg.d_rel * @sizeOf(f32) or off + len > b.len) {
+                    return hi2_v7_pack.failShapeMismatchDetail(try std.fmt.bufPrint(&kbuf, "L{d}.rel_scale", .{l}), "expected {d} bytes (slice {d}+{d}), got {d}", .{ nh_glob * cfg.d_rel * @sizeOf(f32), off, len, b.len });
+                }
                 break :blk_rs (try self.arena.allocUpload(device, b[off..][0..len], 64)).va;
             };
             const rel_proj_t_va = if (!is_v7)
@@ -2507,7 +2556,7 @@ pub const MegaModel = struct {
                     [_][]const u8{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.k_sconv.static_w", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.k_proj.sconv.static_weight", .{l}) };
                 const b = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.k_conv_w", .{l}), &alts);
                 defer allocator.free(b);
-                break :blk_kc try self.uploadHeadConvF32Bytes(b, kv_ch_glob, tp_rank * kv_ch, kv_ch, is_sliding);
+                break :blk_kc try self.uploadHeadConvF32Bytes(try std.fmt.bufPrint(&kbuf, "L{d}.k_conv_w", .{l}), b, kv_ch_glob, tp_rank * kv_ch, kv_ch, is_sliding);
             };
             const v_conv_w_va = if (!is_v7)
                 try self.uploadStreamHeadConvF32(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.v_conv_w", .{l}), kv_ch_glob, tp_rank * kv_ch, kv_ch, is_sliding)
@@ -2520,7 +2569,7 @@ pub const MegaModel = struct {
                     [_][]const u8{ try std.fmt.bufPrint(&a0, "model.llm.layers.{d}.attn.v_sconv.static_w", .{l}), try std.fmt.bufPrint(&a1, "model.language_model.layers.{d}.self_attn.v_proj.sconv.static_weight", .{l}) };
                 const b = try hi2_v7_pack.readStaticAsF32(allocator, &stream, true, try std.fmt.bufPrint(&kbuf, "L{d}.v_conv_w", .{l}), &alts);
                 defer allocator.free(b);
-                break :blk_vc try self.uploadHeadConvF32Bytes(b, kv_ch_glob, tp_rank * kv_ch, kv_ch, is_sliding);
+                break :blk_vc try self.uploadHeadConvF32Bytes(try std.fmt.bufPrint(&kbuf, "L{d}.v_conv_w", .{l}), b, kv_ch_glob, tp_rank * kv_ch, kv_ch, is_sliding);
             };
             const post_attn_conv_w_va = if (!is_v7)
                 try self.uploadStreamEntry(&stream, try std.fmt.bufPrint(&kbuf, "L{d}.post_attn_conv_w", .{l}))
@@ -2550,7 +2599,9 @@ pub const MegaModel = struct {
             };
             defer allocator.free(w_router_bytes);
             const w_router_f32 = std.mem.bytesAsSlice(f32, w_router_bytes);
-            if (w_router_f32.len != n_exp * H) return error.ShapeMismatch;
+            if (w_router_f32.len != n_exp * H) {
+                return hi2_v7_pack.failShapeMismatchDetail(try std.fmt.bufPrint(&kbuf, "L{d}.w_router", .{l}), "expected {d}x{d} ({d} f32 elems), got {d}", .{ n_exp, H, n_exp * H, w_router_f32.len });
+            }
             const w_router_va = (try self.arena.allocUpload(device, w_router_bytes, 64)).va;
             const w_router_f16 = try allocator.alloc(u16, n_exp * H);
             defer allocator.free(w_router_f16);
@@ -2576,7 +2627,11 @@ pub const MegaModel = struct {
                 errdefer allocator.free(list13);
                 const list2 = try allocator.alloc(hi2_v7_loader.Hi2V7Mat, n_exp);
                 errdefer allocator.free(list2);
+                @memset(list13, std.mem.zeroes(hi2_v7_loader.Hi2V7Mat));
+                @memset(list2, std.mem.zeroes(hi2_v7_loader.Hi2V7Mat));
+                var first_owned: ?usize = null;
                 for (0..n_exp) |e| {
+                    if (!hi2_v7_pack.isV7ExpertOwned(e, tp_world, tp_rank)) continue;
                     const p13 = try std.fmt.bufPrint(&kbuf, "L{d}.moe.e{d}.w13", .{ l, e });
                     list13[e] = (try hi2_v7_loader.loadHi2V7FromPack(
                         allocator,
@@ -2584,7 +2639,7 @@ pub const MegaModel = struct {
                         &self.arena,
                         &stream,
                         p13,
-                        2 * inter,
+                        2 * inter_moe,
                         H,
                     )) orelse return error.MissingEntry;
                     const p2 = try std.fmt.bufPrint(&kbuf, "L{d}.moe.e{d}.w2", .{ l, e });
@@ -2595,14 +2650,19 @@ pub const MegaModel = struct {
                         &stream,
                         p2,
                         H,
-                        inter,
+                        inter_moe,
                     )) orelse return error.MissingEntry;
+                    if (first_owned == null) first_owned = e;
                 }
+                const e0 = first_owned orelse return error.InvalidTpGeometry;
                 const tbl13 = try allocator.alloc(abi.Hix2Hi2V7MoeExpertEntry, n_exp);
                 defer allocator.free(tbl13);
                 const tbl2 = try allocator.alloc(abi.Hix2Hi2V7MoeExpertEntry, n_exp);
                 defer allocator.free(tbl2);
+                @memset(tbl13, std.mem.zeroes(abi.Hix2Hi2V7MoeExpertEntry));
+                @memset(tbl2, std.mem.zeroes(abi.Hix2Hi2V7MoeExpertEntry));
                 for (0..n_exp) |e| {
+                    if (!hi2_v7_pack.isV7ExpertOwned(e, tp_world, tp_rank)) continue;
                     tbl13[e] = .{
                         .desc_va = list13[e].desc_va,
                         .inv_col_scale_va = list13[e].inv_col_scale_va,
@@ -2622,8 +2682,8 @@ pub const MegaModel = struct {
                 self.hi2_v7_w2[l] = list2;
                 self.hi2_v7_w13_tbl_va[l] = tbl13_va;
                 self.hi2_v7_w2_tbl_va[l] = tbl2_va;
-                w1_descs_va = list13[0].desc_va;
-                w2_descs_va = list2[0].desc_va;
+                w1_descs_va = list13[e0].desc_va;
+                w2_descs_va = list2[e0].desc_va;
                 w3_descs_va = 0;
             } else {
                 {
@@ -3051,6 +3111,7 @@ pub const MegaModel = struct {
             .num_heads = nh,
             .num_kv_heads = nkv,
             .inter_local = sh_plan.interLocal(),
+            .inter_moe = sh_plan.interLocal(),
             .tp_col_off = tp_p.col_off,
             .tp_act_off = tp_p.act_offset,
             .tp_k_pad = tp_p.k_pad,
@@ -3673,6 +3734,64 @@ test "computeFitq2ArenaBytes divides sharded weights by tp_world and honors host
     try std.testing.expectEqual(@as(usize, @intCast(emb_f16)), tp4 - tp4_he);
     const tp4_off = MegaModel.computeFitq2ArenaBytes(sz, 4, true, true, 16 * 1024 * 1024, 64, 200_000, 200_000);
     try std.testing.expectEqual(@as(usize, @intCast((sz.hi2_bytes + 3) / 4 + 16 * 1024 * 1024)), tp4_he - tp4_off);
+}
+
+test "computePackLlmArenaBytes scales HI2-v7 EP MoE entries by tp_world" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pack_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/v7_ep_arena.hix2pack", .{tmp.sub_path});
+    defer alloc.free(pack_path);
+    const pz = try alloc.allocSentinel(u8, pack_path.len, 0);
+    defer alloc.free(pz);
+    @memcpy(pz, pack_path);
+
+    const e0_bytes = 64 * 1024;
+    const e1_bytes = 512 * 1024;
+    const e2_bytes = 128 * 1024;
+    const sc_bytes = 4 * 1024;
+    const items = [_]hix2pack.PackPlanItem{
+        .{ .name = "L0.moe.e0.w13.hi2v7blob", .dtype = .u8, .shape = &.{e0_bytes}, .byte_len = e0_bytes },
+        .{ .name = "L0.moe.e0.w13.hi2v7_scale_mult", .dtype = .u8, .shape = &.{sc_bytes}, .byte_len = sc_bytes },
+        .{ .name = "L0.moe.e1.w13.hi2v7blob", .dtype = .u8, .shape = &.{e1_bytes}, .byte_len = e1_bytes },
+        .{ .name = "L0.moe.e1.w13.hi2v7_scale_mult", .dtype = .u8, .shape = &.{sc_bytes}, .byte_len = sc_bytes },
+        .{ .name = "L0.moe.e2.w13.hi2v7blob", .dtype = .u8, .shape = &.{e2_bytes}, .byte_len = e2_bytes },
+        .{ .name = "L0.moe.e2.w13.hi2v7_scale_mult", .dtype = .u8, .shape = &.{sc_bytes}, .byte_len = sc_bytes },
+    };
+    const meta = hix2pack.ModelMeta{
+        .tp_world = 1,
+        .tp_rank = 0,
+        .hidden_size = cfg.hidden_size,
+        .num_layers = 1,
+        .vocab_size = cfg.vocab_size,
+        .n_experts = 3,
+        .intermediate_size = 1152,
+        .flags = hix2pack.PACK_FLAG_SINGLE_COPY_MOE | hix2pack.PACK_FLAG_HI2_V7,
+    };
+    var sw = try hix2pack.PackStreamWriter.begin(alloc, pz, meta, &items);
+    const payload = try alloc.alloc(u8, e1_bytes);
+    defer alloc.free(payload);
+    @memset(payload, 0);
+    try sw.writeNextEntry("L0.moe.e0.w13.hi2v7blob", payload[0..e0_bytes]);
+    try sw.writeNextEntry("L0.moe.e0.w13.hi2v7_scale_mult", payload[0..sc_bytes]);
+    try sw.writeNextEntry("L0.moe.e1.w13.hi2v7blob", payload[0..e1_bytes]);
+    try sw.writeNextEntry("L0.moe.e1.w13.hi2v7_scale_mult", payload[0..sc_bytes]);
+    try sw.writeNextEntry("L0.moe.e2.w13.hi2v7blob", payload[0..e2_bytes]);
+    try sw.writeNextEntry("L0.moe.e2.w13.hi2v7_scale_mult", payload[0..sc_bytes]);
+    _ = try sw.finish();
+    sw.deinit();
+
+    var stream = try hix2pack.Hix2PackStream.open(alloc, pack_path, false, false);
+    defer stream.deinit();
+    const tp1 = try MegaModel.computePackLlmArenaBytes(&stream, .fp16, 1, 16, 1024, cfg.vocab_size, 1, 0, 1152, cfg.vocab_size, cfg.num_key_value_heads, false, false, false);
+    const tp2_r0 = try MegaModel.computePackLlmArenaBytes(&stream, .fp16, 1, 16, 1024, cfg.vocab_size, 2, 0, 576, cfg.vocab_size, cfg.num_key_value_heads, false, false, false);
+    const tp2_r1 = try MegaModel.computePackLlmArenaBytes(&stream, .fp16, 1, 16, 1024, cfg.vocab_size, 2, 1, 576, cfg.vocab_size, cfg.num_key_value_heads, false, false, false);
+    // Heterogeneous codecs: rank 0 owns e0+e2 (saves e1); rank 1 owns e1 (saves e0+e2).
+    const r0_saved = (e1_bytes + 1024) + (sc_bytes + 128);
+    const r1_saved = (e0_bytes + 1024) + (e2_bytes + 1024) + 2 * (sc_bytes + 128);
+    try std.testing.expectEqual(r0_saved, tp1 - tp2_r0);
+    try std.testing.expectEqual(r1_saved, tp1 - tp2_r1);
+    try std.testing.expect(tp2_r1 > tp2_r0);
 }
 
 test {

@@ -16,6 +16,7 @@ const expert_pager = @import("../mem/expert_pager.zig");
 const nvme_pager = @import("../mem/nvme_pager.zig");
 const inkling2_expert_pager = @import("../model/inkling2/expert_pager.zig");
 const inkling2_fitq2_loader = @import("../model/inkling2/fitq2_loader.zig");
+const inkling2_hi2_v7_pack = @import("../model/inkling2/hi2_v7_pack.zig");
 const cfg = @import("../model/inkling2/config.zig").Inkling2Config;
 const prefill = @import("../model/inkling2/prefill.zig");
 const batched_decode = @import("../model/inkling2/batched_decode.zig");
@@ -6459,12 +6460,63 @@ fn inkling2PackSizingFromFitq2(sz: inkling2_fitq2_loader.Fitq2PackSizing) Inklin
     };
 }
 
+fn accountInkling2V7NonMoeEntry(
+    pack: *Inkling2PackSizing,
+    name: []const u8,
+    byte_len: u64,
+    dtype: anytype,
+    decoded: ?inkling2_hi2_v7_pack.DenseDecodedBytes,
+) void {
+    const is_embed_blob = std.mem.eql(u8, name, "model.llm.embed.hi2v7blob") or
+        std.mem.eql(u8, name, "embed_tokens.hi2v7blob");
+    const is_embed_raw = std.mem.eql(u8, name, "model.llm.embed.weight") or
+        std.mem.eql(u8, name, "model.language_model.embed_tokens.weight");
+    const is_lm_head_v7 = std.mem.eql(u8, name, "model.llm.unembed.weight") or
+        std.mem.eql(u8, name, "model.llm.unembed.hi2v7blob") or
+        std.mem.eql(u8, name, "lm_head.hi2v7blob");
+    if (decoded) |dec| {
+        const fp16_b: u64 = @intCast(dec.fp16_bytes);
+        const i8_b: u64 = @intCast(dec.i8_bytes);
+        if (is_embed_blob) {
+            pack.embed_bytes += fp16_b;
+        } else if (is_lm_head_v7) {
+            pack.lm_head_bytes += fp16_b;
+            pack.dense_i8_bytes += i8_b;
+        } else {
+            pack.replicated_other_bytes += fp16_b;
+            pack.dense_i8_bytes += i8_b;
+        }
+        return;
+    }
+    if (is_embed_raw) {
+        pack.embed_bytes += std.mem.alignForward(u64, byte_len * 2 + 128, 64);
+    } else if (is_lm_head_v7) {
+        pack.lm_head_bytes += std.mem.alignForward(u64, byte_len * 2 + 128, 64);
+    } else if (dtype == .bf16 or dtype == .f16) {
+        pack.replicated_other_bytes += std.mem.alignForward(u64, byte_len * 2 + 128, 64);
+        if (std.mem.startsWith(u8, name, "model.llm.layers.") or std.mem.startsWith(u8, name, "model.language_model.layers.")) {
+            pack.dense_i8_bytes += std.mem.alignForward(u64, byte_len, 64) + 4096;
+        }
+    } else {
+        pack.replicated_other_bytes += std.mem.alignForward(u64, byte_len, 64) + 128;
+    }
+}
+
+fn maxV7MoeBytesAcrossRanks(by_rank: []const u64) u64 {
+    var mx: u64 = 0;
+    for (by_rank) |rb| {
+        if (rb > mx) mx = rb;
+    }
+    return mx;
+}
+
 pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectMistral5OnlyServeOpts(false, c.mtp_steps_explicit, out);
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
     var pack = Inkling2PackSizing{};
+    var is_v7_pack: bool = false;
     const is_fitq2_dir: bool = if (c.pack_file_path) |pfp| inkling2_fitq2_loader.isFitq2Path(c.io, pfp) else false;
     if (is_fitq2_dir) {
         const sz = try inkling2_fitq2_loader.readPackSizing(c.allocator, c.io, c.pack_file_path.?, c.tp_world);
@@ -6472,10 +6524,13 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     } else if (c.pack_file_path) |pfp| {
         var stream = try hix2pack.Hix2PackStream.open(c.allocator, pfp, true, false);
         defer stream.deinit();
+        is_v7_pack = inkling2_hi2_v7_pack.hasHi2V7Experts(&stream);
         pack.has_pack = true;
         pack.payload_bytes = stream.header.payload_bytes;
         pack.has_dspark = (stream.header.meta.flags & 2) != 0;
         pack.is_single_copy = (stream.header.meta.flags & hix2pack.PACK_FLAG_SINGLE_COPY_MOE) != 0;
+        var v7_moe_by_rank: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+        const w_v7_u64: u64 = @max(@as(u64, 1), @min(@as(u64, c.tp_world), abi.HIX2_TP_MAX_WORLD));
         for (stream.entries) |ent| {
             if (std.mem.startsWith(u8, ent.name, "vis.")) {
                 pack.vis_bytes += ent.byte_len;
@@ -6487,6 +6542,18 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
                 pack.lm_head_bytes += ent.byte_len;
             } else if (std.mem.endsWith(u8, ent.name, ".hi2blob")) {
                 pack.hi2_bytes += ent.byte_len;
+            } else if (is_v7_pack) {
+                if (inkling2_hi2_v7_pack.parseV7MoeExpertIdx(ent.name)) |eid| {
+                    // Keep V7 experts out of pack.hi2_bytes so legacy auto MoE offload never
+                    // picks a plan rejected by UnsupportedHi2V7Offload; reserve the heaviest
+                    // rank's owned bytes directly in replicated_other_bytes (resident-only).
+                    v7_moe_by_rank[eid % w_v7_u64] += std.mem.alignForward(u64, ent.byte_len + 1024, 256);
+                } else if (std.mem.endsWith(u8, ent.name, ".hi2v7blob")) {
+                    const dec_opt = inkling2_hi2_v7_pack.denseHi2V7DecodedBytes(&stream, &ent) catch null;
+                    accountInkling2V7NonMoeEntry(&pack, ent.name, ent.byte_len, ent.dtype, dec_opt);
+                } else {
+                    accountInkling2V7NonMoeEntry(&pack, ent.name, ent.byte_len, ent.dtype, null);
+                }
             } else {
                 const is_sharded_dense =
                     std.mem.endsWith(u8, ent.name, ".w_q") or
@@ -6524,6 +6591,9 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
                     pack.dense_i8_bytes += std.mem.alignForward(u64, ent.byte_len / 2, 64) + 64;
                 }
             }
+        }
+        if (is_v7_pack) {
+            pack.replicated_other_bytes += maxV7MoeBytesAcrossRanks(v7_moe_by_rank[0..@intCast(w_v7_u64)]);
         }
     }
     if (c.no_vision) {
@@ -6742,9 +6812,9 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .moe_prefill_act = opts.moe_prefill_act,
         .speculator_mode = effective_spec_mode,
         .vcn_mode = .auto,
-        .enable_megakernel = (c.steer_file == null and c.topo.backend != .metal),
-        .enable_graphs = (c.topo.backend != .metal),
-        .enforce_zero_eager_decode = (c.topo.backend != .metal),
+        .enable_megakernel = (c.steer_file == null and c.topo.backend != .metal and !is_v7_pack),
+        .enable_graphs = (c.topo.backend != .metal and !is_v7_pack),
+        .enforce_zero_eager_decode = (c.topo.backend != .metal and !is_v7_pack),
         .max_active_seqs = c.max_active_seqs,
         .max_snapshots = if (avail_budget <= 12 * @as(u64, 1024 * 1024 * 1024)) 4 else continuous_batch.DEFAULT_MAX_SNAPSHOTS,
         .prefill_chunk = ink_prefill_chunk,
@@ -8717,6 +8787,29 @@ test "inkling2PackSizingFromFitq2 preserves vision, DSpark MTP, and MoE sizing" 
     try std.testing.expectEqual(@as(u64, 4284), ps.hi2_bytes);
     try std.testing.expectEqual(@as(u64, 1000), ps.embed_bytes);
     try std.testing.expectEqual(@as(u64, 1000), ps.lm_head_bytes);
+}
+
+test "accountInkling2V7NonMoeEntry and maxV7MoeBytesAcrossRanks match resident V7 budgeting" {
+    var ps = Inkling2PackSizing{ .has_pack = true, .is_single_copy = true };
+    const FakeDt = enum { bf16, f16, f32, u8 };
+    // Dense plain8 blob: full decoded FP16 -> replicated_other_bytes (no raw subtraction), i8 -> dense_i8_bytes.
+    accountInkling2V7NonMoeEntry(&ps, "model.llm.layers.0.attn.wq_du.hi2v7blob", 1024, FakeDt.u8, .{ .rows = 16, .cols = 128, .fp16_bytes = 4224, .i8_bytes = 2240 });
+    // Embed plain8 blob: decoded FP16 -> embed_bytes, zero i8 shadow.
+    accountInkling2V7NonMoeEntry(&ps, "model.llm.embed.hi2v7blob", 2048, FakeDt.u8, .{ .rows = 32, .cols = 128, .fp16_bytes = 8320, .i8_bytes = 4352 });
+    // Unembed plain8 blob: decoded FP16 -> lm_head_bytes, i8 -> dense_i8_bytes.
+    accountInkling2V7NonMoeEntry(&ps, "model.llm.unembed.hi2v7blob", 2048, FakeDt.u8, .{ .rows = 32, .cols = 128, .fp16_bytes = 8320, .i8_bytes = 4352 });
+    // Native BF16 layer weight (wk_dv.weight): reserves 2x+128 promotion + I8 shadow in dense_i8_bytes.
+    accountInkling2V7NonMoeEntry(&ps, "model.llm.layers.0.attn.wk_dv.weight", 4096, FakeDt.bf16, null);
+
+    try std.testing.expectEqual(@as(u64, 0), ps.hi2_bytes);
+    try std.testing.expectEqual(@as(u64, 8320), ps.embed_bytes);
+    try std.testing.expectEqual(@as(u64, 8320), ps.lm_head_bytes);
+    try std.testing.expectEqual(@as(u64, 4224 + 4096 * 2 + 128), ps.replicated_other_bytes);
+    try std.testing.expectEqual(@as(u64, 2240 + 4352 + 4096 + 4096), ps.dense_i8_bytes);
+
+    // Heterogeneous TP=2 ownership: rank 1 holds larger expert bytes than rank 0.
+    const by_rank = [_]u64{ 192 * 1024, 512 * 1024 };
+    try std.testing.expectEqual(@as(u64, 512 * 1024), maxV7MoeBytesAcrossRanks(&by_rank));
 }
 
 test "requiresTokenizerForServe rejects missing tokenizer for real weights and .fitq files" {

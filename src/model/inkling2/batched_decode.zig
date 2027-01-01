@@ -326,13 +326,13 @@ pub const BatchedDecodeWorkspace = struct {
         const D = cfg.head_dim;
         const q_ch = nh * D;
         const kv_ch = nkv * D;
-        const inter: usize = m.inter_local;
+        const inter: usize = m.inter_moe;
         const top_k = cfg.num_experts_per_tok;
         const max_pairs = B * top_k;
         const emod: usize = m.expert_mod;
         const v_size: usize = m.vocab_local;
         const nh_sink_pad: usize = (nh + 3) & ~@as(usize, 3);
-        const max_rot_cols: usize = @max(H, @as(usize, m.tp_k_pad));
+        const max_rot_cols: usize = hi2_v7_pack.moeMaxRotCols(@as(usize, H), m.tp_k_pad, m.inter_moe);
         const fitq2_k_blk: usize = (max_rot_cols + 127) / 128;
         const fitq2_max_groups: usize = @max(max_pairs, 1);
         const fitq2_scratch_bytes: usize = if (m.source_format == .fitq2_dir)
@@ -1545,7 +1545,7 @@ fn submitVisitD2ToMoE(
                         const w2_list = m.hi2_v7_w2[ve.layer_idx];
                         const tbl13_va = m.hi2_v7_w13_tbl_va[ve.layer_idx];
                         const tbl2_va = m.hi2_v7_w2_tbl_va[ve.layer_idx];
-                        if (hi2_v7_pack.canUseGroupedMoeV7Metal(v7k, w13_list, w2_list, tbl13_va, tbl2_va, cfg.hidden_size, m.inter_local)) {
+                        if (hi2_v7_pack.canUseGroupedMoeV7Metal(v7k, w13_list, w2_list, tbl13_va, tbl2_va, cfg.hidden_size, m.inter_moe)) {
                             try hi2_v7_pack.dispatchMoeExpertsV7GroupedMetal(
                                 m.device,
                                 q,
@@ -1559,7 +1559,7 @@ fn submitVisitD2ToMoE(
                                 B,
                                 top_k,
                                 cfg.hidden_size,
-                                m.inter_local,
+                                m.inter_moe,
                                 cfg.mlp_gate_softcap,
                                 cfg.mlp_up_softcap,
                                 ws.ln2_s.va,

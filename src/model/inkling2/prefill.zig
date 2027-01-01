@@ -282,7 +282,7 @@ pub fn loadPhase3KernelsForDev(
         .softcap_swiglu = softcap_swiglu_k,
         .build_moe_groups = build_moe_groups_k,
         .moe_sort_tiles_1cta = moe_sort_tiles_1cta_k,
-        .hi2_v7 = if (dev_idx == 0) hi2_v7_loader.loadOptionalKernels(allocator, io, device, hsaco_dir) else null,
+        .hi2_v7 = hi2_v7_loader.loadOptionalKernelsOnDevice(allocator, io, device, dev_idx, hsaco_dir),
         .rkv_prefill_kv_prep = rkv_prefill_kv_prep_k,
         .rkv_prefill_attn = rkv_prefill_attn_k,
         .rkv_prefill_attn_tiled = rkv_prefill_attn_tiled_k,
@@ -394,7 +394,7 @@ pub const PrefillWorkspace = struct {
         const D = cfg.head_dim;
         const q_ch = nh * D;
         const kv_ch = nkv * D;
-        const inter = m.inter_local;
+        const inter = m.inter_moe;
         const nh_sink_pad = (nh + 3) & ~@as(usize, 3);
         const top_k = cfg.num_experts_per_tok;
         const pairs = max_chunk * top_k;
@@ -402,7 +402,7 @@ pub const PrefillWorkspace = struct {
         const max_ctas = (pairs + 15) / 16 + emod;
         const v_size: usize = m.vocab_local;
 
-        const max_rot_cols: usize = @max(@as(usize, H), @as(usize, m.tp_k_pad));
+        const max_rot_cols: usize = hi2_v7_pack.moeMaxRotCols(@as(usize, H), m.tp_k_pad, m.inter_moe);
         const fitq2_k_blk: usize = (max_rot_cols + 127) / 128;
         const fitq2_scratch_bytes: usize = if (m.source_format == .fitq2_dir)
             (pairs * max_rot_cols + pairs * fitq2_k_blk * @sizeOf(f32) * 2 + pairs * inter * @sizeOf(u16) + 4096)
@@ -1594,7 +1594,7 @@ fn submitVisitMoEA8PrefillEx(
                 const w2_list = m.hi2_v7_w2[ve.layer_idx];
                 const tbl13_va = m.hi2_v7_w13_tbl_va[ve.layer_idx];
                 const tbl2_va = m.hi2_v7_w2_tbl_va[ve.layer_idx];
-                if (hi2_v7_pack.canUseGroupedMoeV7Metal(v7k, w13_list, w2_list, tbl13_va, tbl2_va, H, m.inter_local)) {
+                if (hi2_v7_pack.canUseGroupedMoeV7Metal(v7k, w13_list, w2_list, tbl13_va, tbl2_va, H, m.inter_moe)) {
                     const rids_off_va = ws.router_ids_s.va + @as(u64, row_offset) * top_k * @sizeOf(u32);
                     try hi2_v7_pack.dispatchMoeExpertsV7GroupedMetal(
                         m.device,
@@ -1609,7 +1609,7 @@ fn submitVisitMoEA8PrefillEx(
                         @intCast(count),
                         top_k,
                         H,
-                        m.inter_local,
+                        m.inter_moe,
                         cfg.mlp_gate_softcap,
                         cfg.mlp_up_softcap,
                         ln2_off_va,
@@ -4467,12 +4467,15 @@ pub fn runRaggedStep48VisitTp(
             if (models[0].hasExpertPager()) {
                 try m.device.submitBarrier(queues[r], &.{}, &sigs[r]);
             } else {
-                if (m.source_format == .fitq2_dir) {
+                if (m.expert_format == .hi2blob7_v7) {
+                    try submitVisitMoEA8Prefill(m, ws, queues[r], &sigs[r], k, v, 0, M_tot);
+                } else if (m.source_format == .fitq2_dir) {
                     if (D_len > 0) try submitFitq2MoePrefill(m, ws, queues[r], k, ve.layer_idx, 0, D_len, ws.router_ids_s.va, q_pipe);
+                    try submitVisitMoEA8PrefillCore(m, ws, queues[r], k, v, D_len, P_len, q_par);
                 } else {
                     try submitRaggedDecodeMoeBody(m, ws, rs, queues[r], r_kernels[r], lay, 0, D_len, q_pipe);
+                    try submitVisitMoEA8PrefillCore(m, ws, queues[r], k, v, D_len, P_len, q_par);
                 }
-                try submitVisitMoEA8PrefillCore(m, ws, queues[r], k, v, D_len, P_len, q_par);
                 try submitPrefillMoeWeightedSum(m, ws, queues[r], k, M_tot);
             }
         }

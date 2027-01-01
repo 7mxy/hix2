@@ -33,6 +33,59 @@ pub const Inkling2ExpertFormat = enum {
     hi2blob7_v7,
 };
 
+pub fn formatShapeMismatch(buf: []u8, name: []const u8, expected: usize, got: usize) []const u8 {
+    return std.fmt.bufPrint(buf, "inkling2 shape mismatch for '{s}': expected {d}, got {d}", .{ name, expected, got }) catch "inkling2 shape mismatch";
+}
+
+pub fn failShapeMismatch(name: []const u8, expected: usize, got: usize) error{ShapeMismatch} {
+    if (!@import("builtin").is_test) {
+        var buf: [384]u8 = undefined;
+        std.log.err("{s}", .{formatShapeMismatch(&buf, name, expected, got)});
+    }
+    return error.ShapeMismatch;
+}
+
+pub fn failShapeMismatchDetail(name: []const u8, comptime fmt: []const u8, args: anytype) error{ShapeMismatch} {
+    if (!@import("builtin").is_test) {
+        std.log.err("inkling2 shape mismatch for '{s}': " ++ fmt, .{name} ++ args);
+    }
+    return error.ShapeMismatch;
+}
+
+/// Returns true iff `eid` is owned by `tp_rank` under expert-parallel sharding.
+pub fn isV7ExpertOwned(eid: usize, tp_world: u32, tp_rank: u32) bool {
+    if (tp_world <= 1) return true;
+    return (eid % @as(usize, tp_world)) == @as(usize, tp_rank);
+}
+
+/// Parses the routed expert index `e` from `L{l}.moe.e{e}.*` HI2-v7 entries.
+pub fn parseV7MoeExpertIdx(name: []const u8) ?usize {
+    if (!std.mem.startsWith(u8, name, "L")) return null;
+    const marker = ".moe.e";
+    const pos = std.mem.indexOf(u8, name, marker) orelse return null;
+    const rest = name[pos + marker.len ..];
+    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse rest.len;
+    if (dot == 0) return null;
+    return std.fmt.parseInt(usize, rest[0..dot], 10) catch null;
+}
+
+/// Returns true iff `name` refers to a routed-expert HI2-v7 pack entry or sidecar.
+pub fn isV7MoeEntry(name: []const u8) bool {
+    return parseV7MoeExpertIdx(name) != null;
+}
+
+/// Returns the MoE intermediate width allocated and dispatched per rank.
+/// HI2-v7 uses expert-parallel sharding under TP>1, keeping full `inter_glob`.
+pub fn interMoe(expert_format: Inkling2ExpertFormat, inter_glob: u32, inter_local: u32, tp_world: u32) u32 {
+    if (expert_format == .hi2blob7_v7 and tp_world > 1) return inter_glob;
+    return inter_local;
+}
+
+/// Computes the maximum rotated activation width needed across dense/MoE scratch buffers.
+pub fn moeMaxRotCols(hidden_size: usize, tp_k_pad: u32, inter_moe: u32) usize {
+    return @max(hidden_size, @max(@as(usize, tp_k_pad), @as(usize, inter_moe)));
+}
+
 /// Returns true when the packed `.hix2pack` contains native `HI2BLOB7` routed experts.
 pub fn hasHi2V7Experts(stream: *const hix2pack.Hix2PackStream) bool {
     return (stream.header.meta.flags & hix2pack.PACK_FLAG_HI2_V7) != 0 or
@@ -155,7 +208,9 @@ pub fn dispatchExpertProjV7(
 /// Dispatches a full routed-expert MoE layer for native `HI2BLOB7` packs using
 /// `dispatchExpertProjV7` (`w13`), fused softcapped SwiGLU + FWHT quant (`k.fwht_quant_i8`
 /// with `HIX2_ACT_SWIGLU_SOFTCAPPED`), and `launchMatmulWithScratch` (`w2`, handling
-/// `rot_out = 128` unrotation via `f32_scratch_va`).
+/// `rot_out = 128` unrotation via `f32_scratch_va`). Under `tp_world > 1`, executes
+/// expert-parallel ownership (`eid % tp_world == tp_rank`) after asynchronously zeroing
+/// `exp_outs_va` via `zero_u32_k` so the caller's weighted-sum + all-reduce sums cleanly.
 pub fn dispatchMoeExpertsV7(
     device: hal.DeviceHAL,
     q: hal.QueueHandle,
@@ -176,13 +231,38 @@ pub fn dispatchMoeExpertsV7(
     inter_size: u32,
     gate_cap: f32,
     up_cap: f32,
+    tp_world: u32,
+    tp_rank: u32,
+    zero_u32_k: ?hal.KernelDesc,
     first_opts: hal.DispatchOpts,
 ) !void {
     if (w13_mats.len == 0 or w13_mats.len != w2_mats.len) return error.InvalidExpertIndex;
     if (top_k == 0 or hidden_size == 0 or inter_size == 0) return error.InvalidHi2V7Shape;
     const pipe_opts = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
+    var did_first: bool = false;
+    if (tp_world > 1) {
+        if (tp_rank >= tp_world) return error.InvalidTpGeometry;
+        const out_bytes = try std.math.mul(usize, rids_host.len, @as(usize, hidden_size) * @sizeOf(u16));
+        if (out_bytes > 0) {
+            if ((out_bytes & 3) != 0) return error.InvalidHi2V7Shape;
+            const z_k = zero_u32_k orelse return error.MissingZeroKernel;
+            const n_words: u32 = @intCast(out_bytes / 4);
+            const z_args = abi.Hix2ZeroU32Args{
+                .va = exp_outs_va,
+                .n_words = n_words,
+                .pad = 0,
+            };
+            const grid_x: u32 = @max(@as(u32, 1), @min(@as(u32, 64), (n_words + 255) / 256));
+            try device.submitKernelEx(q, z_k, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&z_args), null, first_opts);
+        } else {
+            try device.submitBarrierEx(q, &.{}, null, first_opts);
+        }
+        did_first = true;
+    }
     for (rids_host, 0..) |rid, p| {
         const eid: usize = @intCast(rid % @as(u32, @intCast(w13_mats.len)));
+        if (!isV7ExpertOwned(eid, tp_world, tp_rank)) continue;
+        if (w13_mats[eid].desc_va == 0 or w2_mats[eid].desc_va == 0) return error.InvalidExpertIndex;
         const tok: usize = p / @as(usize, top_k);
         const x_tok_va = ln2_va + @as(u64, tok) * hidden_size * @sizeOf(u16);
         const gu_pair_va = gu_va + @as(u64, p) * (2 * @as(u64, inter_size)) * @sizeOf(u16);
@@ -203,8 +283,9 @@ pub fn dispatchMoeExpertsV7(
             1,
             false,
             true,
-            if (p == 0) first_opts else pipe_opts,
+            if (!did_first) first_opts else pipe_opts,
         );
+        did_first = true;
 
         const m2 = w2_mats[eid];
         if ((inter_size % m2.rot_in) != 0) return error.InvalidHi2V7Shape;
@@ -250,6 +331,9 @@ pub fn dispatchMoeExpertsV7(
             pipe_opts,
         );
     }
+    if (!did_first) {
+        try device.submitBarrierEx(q, &.{}, null, first_opts);
+    }
 }
 
 pub const GroupedV7Scratch = struct {
@@ -284,12 +368,12 @@ pub fn canUseGroupedMoeV7Metal(
     if (w13_mats.len == 0 or w13_mats.len != w2_mats.len or w13_mats.len > 512) return false;
     if ((hidden_size & 127) != 0 or (inter_size & 127) != 0) return false;
     for (w13_mats) |m| {
-        if (!hi2_v7_loader.isGpuDirectCodec(m.uniform_cid)) return false;
+        if (m.desc_va == 0 or !hi2_v7_loader.isGpuDirectCodec(m.uniform_cid)) return false;
         if ((m.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0 or m.col_off != 0) return false;
         if (m.rot_in > 128 or m.rot_out != 1 or m.blk_k != 0) return false;
     }
     for (w2_mats) |m| {
-        if (!hi2_v7_loader.isGpuDirectCodec(m.uniform_cid)) return false;
+        if (m.desc_va == 0 or !hi2_v7_loader.isGpuDirectCodec(m.uniform_cid)) return false;
         if ((m.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0 or m.col_off != 0) return false;
         if (m.rot_in > 128 or m.rot_out != 128 or m.blk_k != 0 or m.k_out != 0) return false;
         if ((m.flags & abi.HIX2_HI2V7_FLAG_OUTER_SVH) != 0 and m.post_unrot_scale_va == 0) return false;
@@ -712,13 +796,25 @@ pub fn dequantPlain8BlobToF16(
     expect_rows: usize,
     expect_cols: usize,
 ) ![]align(64) u8 {
+    return dequantPlain8BlobToF16Named(allocator, blob_bytes, expect_rows, expect_cols, "<plain8_blob>");
+}
+
+fn dequantPlain8BlobToF16Named(
+    allocator: std.mem.Allocator,
+    blob_bytes: []const u8,
+    expect_rows: usize,
+    expect_cols: usize,
+    name: []const u8,
+) ![]align(64) u8 {
     const view = try hi2_v7.parseBlob(blob_bytes);
     if (view.hdr.num_slices != 1) return error.UnsupportedHi2V7Slices;
     if (view.hdr.uniform_cid != 23) return error.InvalidPlain8CodecId;
     if (view.hdr.rot_out != 1) return error.UnsupportedHi2V7Rotation;
     const rows: usize = view.hdr.r_slice;
     const cols: usize = view.hdr.k_pad;
-    if (cols != expect_cols or rows < expect_rows) return error.ShapeMismatch;
+    if (cols != expect_cols or rows < expect_rows) {
+        return failShapeMismatchDetail(name, "expected rows>={d} cols={d}, got rows={d} cols={d}", .{ expect_rows, expect_cols, rows, cols });
+    }
 
     const i8_buf = try allocator.alloc(i8, rows * cols);
     defer allocator.free(i8_buf);
@@ -808,7 +904,7 @@ pub fn readStaticAsF16(
     if (resolveEntry(stream, blob_alts)) |be| {
         const blob = try stream.readEntryAlloc(allocator, be.name);
         defer allocator.free(blob);
-        return dequantPlain8BlobToF16(allocator, blob, expect_rows, expect_cols);
+        return dequantPlain8BlobToF16Named(allocator, blob, expect_rows, expect_cols, be.name);
     }
     const entry = resolveEntry(stream, alts) orelse return error.MissingEntry;
     const raw = try stream.readEntryAlloc(allocator, entry.name);
@@ -903,7 +999,7 @@ pub fn readStaticStackedAsF16(
             const raw = try stream.readEntryAlloc(allocator, name);
             defer allocator.free(raw);
             chunks[i] = if (std.mem.endsWith(u8, name, ".hi2v7blob"))
-                try dequantPlain8BlobToF16(allocator, raw, per_rows, cols)
+                try dequantPlain8BlobToF16Named(allocator, raw, per_rows, cols, name)
             else
                 try convertBytesToF16Alloc(allocator, entry.dtype, raw);
             inited = i + 1;
@@ -942,7 +1038,9 @@ pub fn readStaticRelProjTransposedF16(
     const f16_bytes = try convertBytesToF16Alloc(allocator, entry.dtype, raw);
     defer allocator.free(f16_bytes);
     const src = std.mem.bytesAsSlice(u16, f16_bytes);
-    if (src.len != d_rel * rel_extent) return error.ShapeMismatch;
+    if (src.len != d_rel * rel_extent) {
+        return failShapeMismatchDetail(entry.name, "expected {d}x{d} ({d} elems), got {d}", .{ d_rel, rel_extent, d_rel * rel_extent, src.len });
+    }
     const out = try allocator.alignedAlloc(u8, .fromByteUnits(64), rel_extent * d_rel * @sizeOf(u16));
     const dst = std.mem.bytesAsSlice(u16, out);
     for (0..d_rel) |r_i| {
@@ -994,7 +1092,7 @@ pub fn staticRowCount(
     blob_alts: []const []const u8,
 ) !u32 {
     if (resolveStaticEntry(stream, is_v7, primary, alts)) |e| {
-        if (e.ndim == 0) return error.ShapeMismatch;
+        if (e.ndim == 0) return failShapeMismatchDetail(e.name, "expected ndim>=1, got 0", .{});
         return @intCast(e.shape[0]);
     }
     if (is_v7) {
@@ -1117,7 +1215,7 @@ fn writeInkling2Vision(
     const writeConv = struct {
         fn go(al: std.mem.Allocator, writer: *hix2pack.PackStreamWriter, vsf: *const st.SafetensorsFile, src_k: []const u8, dst_k: []const u8, dt: st.DType, expect_elems: usize) !void {
             const tm = vsf.getTensor(src_k) orelse return error.MissingVisionTensor;
-            if (tm.numel() != expect_elems) return error.ShapeMismatch;
+            if (tm.numel() != expect_elems) return failShapeMismatch(src_k, expect_elems, tm.numel());
             const b = if (dt == .f16) try convertTensorToF16BytesLocal(al, vsf, tm) else try convertTensorToF32BytesLocal(al, vsf, tm);
             defer al.free(b);
             try writer.writeNextEntry(dst_k, b);
@@ -1135,7 +1233,7 @@ fn writeInkling2Vision(
             var tot: usize = 0;
             for (src_keys, 0..) |sk, i| {
                 const tm = vsf.getTensor(sk) orelse return error.MissingVisionTensor;
-                if (tm.numel() != expect_each) return error.ShapeMismatch;
+                if (tm.numel() != expect_each) return failShapeMismatch(sk, expect_each, tm.numel());
                 chunks[i] = if (dt == .f16) try convertTensorToF16BytesLocal(al, vsf, tm) else try convertTensorToF32BytesLocal(al, vsf, tm);
                 inited = i + 1;
                 tot += chunks[i].len;
@@ -1153,7 +1251,7 @@ fn writeInkling2Vision(
 
     {
         const pw_tm = sf.getTensor("model.visual.backbone.embeddings.patch_embedding.weight") orelse return error.MissingVisionTensor;
-        if (pw_tm.numel() != vd * vis_patch_raw) return error.ShapeMismatch;
+        if (pw_tm.numel() != vd * vis_patch_raw) return failShapeMismatch("model.visual.backbone.embeddings.patch_embedding.weight", vd * vis_patch_raw, pw_tm.numel());
         const pw_raw = try convertTensorToF16BytesLocal(allocator, sf, pw_tm);
         defer allocator.free(pw_raw);
         const pw_src = std.mem.bytesAsSlice(u16, pw_raw);
@@ -1169,7 +1267,8 @@ fn writeInkling2Vision(
     {
         const ce_tm = sf.getTensor("model.visual.backbone.embeddings.class_embedding") orelse return error.MissingVisionTensor;
         const cp_tm = sf.getTensor("model.visual.backbone.embeddings.cls_position_embedding") orelse return error.MissingVisionTensor;
-        if (ce_tm.numel() != vd or cp_tm.numel() != vd) return error.ShapeMismatch;
+        if (ce_tm.numel() != vd) return failShapeMismatch("model.visual.backbone.embeddings.class_embedding", vd, ce_tm.numel());
+        if (cp_tm.numel() != vd) return failShapeMismatch("model.visual.backbone.embeddings.cls_position_embedding", vd, cp_tm.numel());
         const ce = try convertTensorToF32Local(allocator, sf, ce_tm);
         defer allocator.free(ce);
         const cp = try convertTensorToF32Local(allocator, sf, cp_tm);
@@ -1271,7 +1370,7 @@ fn planInkling2Mtp(
         return planCompanionShard(allocator, specs, sf, "mtp.");
     }
     const w1_tm = sf.getTensor("markov_head.markov_w1.weight") orelse return error.IncompleteMtpShard;
-    if (w1_tm.shapeSlice().len < 2) return error.ShapeMismatch;
+    if (w1_tm.shapeSlice().len < 2) return failShapeMismatchDetail("markov_head.markov_w1.weight", "expected ndim>=2, got {d}", .{w1_tm.shapeSlice().len});
 
     const mr: usize = @intCast(mc.mtp_markov_rank);
     const mi: usize = @intCast(mc.mtp_intermediate_size);
@@ -1282,7 +1381,7 @@ fn planInkling2Mtp(
     const mtp_h: usize = @intCast(mc.mtp_hidden_size);
     const w1_rows: usize = @intCast(w1_tm.shapeSlice()[0]);
     const w1_cols: usize = @intCast(w1_tm.shapeSlice()[1]);
-    if (w1_cols != mr) return error.ShapeMismatch;
+    if (w1_cols != mr) return failShapeMismatch("markov_head.markov_w1.weight[1]", mr, w1_cols);
     const draft_k: usize = @min(@min(@as(usize, mc.vocab_size), w1_rows), DEFAULT_DRAFT_VOCAB_SIZE);
 
     var sbuf: [256]u8 = undefined;
@@ -1356,7 +1455,7 @@ fn writeInkling2Mtp(
         return writeCompanionShard(sw, sf, "mtp.");
     }
     const w1_tm = sf.getTensor("markov_head.markov_w1.weight") orelse return error.IncompleteMtpShard;
-    if (w1_tm.shapeSlice().len < 2) return error.ShapeMismatch;
+    if (w1_tm.shapeSlice().len < 2) return failShapeMismatchDetail("markov_head.markov_w1.weight", "expected ndim>=2, got {d}", .{w1_tm.shapeSlice().len});
 
     const mr: usize = @intCast(mc.mtp_markov_rank);
     const mi: usize = @intCast(mc.mtp_intermediate_size);
@@ -1367,12 +1466,12 @@ fn writeInkling2Mtp(
     const mtp_h: usize = @intCast(mc.mtp_hidden_size);
     const w1_rows: usize = @intCast(w1_tm.shapeSlice()[0]);
     const w1_cols: usize = @intCast(w1_tm.shapeSlice()[1]);
-    if (w1_cols != mr) return error.ShapeMismatch;
+    if (w1_cols != mr) return failShapeMismatch("markov_head.markov_w1.weight[1]", mr, w1_cols);
 
     const writeConv = struct {
         fn go(al: std.mem.Allocator, writer: *hix2pack.PackStreamWriter, msf: *const st.SafetensorsFile, src_k: []const u8, dst_k: []const u8, dt: st.DType, expect_elems: usize) !void {
             const tm = msf.getTensor(src_k) orelse return error.MissingMtpTensor;
-            if (tm.numel() != expect_elems) return error.ShapeMismatch;
+            if (tm.numel() != expect_elems) return failShapeMismatch(src_k, expect_elems, tm.numel());
             const b = if (dt == .f16) try convertTensorToF16BytesLocal(al, msf, tm) else try convertTensorToF32BytesLocal(al, msf, tm);
             defer al.free(b);
             try writer.writeNextEntry(dst_k, b);
@@ -1390,7 +1489,7 @@ fn writeInkling2Mtp(
             var tot: usize = 0;
             for (src_keys, 0..) |sk, i| {
                 const tm = msf.getTensor(sk) orelse return error.MissingMtpTensor;
-                if (tm.numel() != expect_each[i]) return error.ShapeMismatch;
+                if (tm.numel() != expect_each[i]) return failShapeMismatch(sk, expect_each[i], tm.numel());
                 chunks[i] = if (dt == .f16) try convertTensorToF16BytesLocal(al, msf, tm) else try convertTensorToF32BytesLocal(al, msf, tm);
                 inited = i + 1;
                 tot += chunks[i].len;
@@ -1445,7 +1544,7 @@ fn writeInkling2Mtp(
     {
         const rp_tm = sf.getTensor("markov_head.rnn_proj.weight") orelse return error.MissingMtpTensor;
         const cols_tot = 2 * mr + 2 * mtp_h;
-        if (rp_tm.numel() != (3 * mr) * cols_tot) return error.ShapeMismatch;
+        if (rp_tm.numel() != (3 * mr) * cols_tot) return failShapeMismatch("markov_head.rnn_proj.weight", (3 * mr) * cols_tot, rp_tm.numel());
         const rp_raw = try convertTensorToF16BytesLocal(allocator, sf, rp_tm);
         defer allocator.free(rp_raw);
         const rp = std.mem.bytesAsSlice(u16, rp_raw);
@@ -1505,7 +1604,8 @@ fn writeInkling2Mtp(
         {
             const g_tm = sf.getTensor(try std.fmt.bufPrint(&sbuf0, "layers.{d}.mlp.gate_proj.weight", .{dl})) orelse return error.MissingMtpTensor;
             const u_tm = sf.getTensor(try std.fmt.bufPrint(&sbuf1, "layers.{d}.mlp.up_proj.weight", .{dl})) orelse return error.MissingMtpTensor;
-            if (g_tm.numel() != mi * mtp_h or u_tm.numel() != mi * mtp_h) return error.ShapeMismatch;
+            if (g_tm.numel() != mi * mtp_h) return failShapeMismatch(g_tm.name, mi * mtp_h, g_tm.numel());
+            if (u_tm.numel() != mi * mtp_h) return failShapeMismatch(u_tm.name, mi * mtp_h, u_tm.numel());
             const g_raw = try convertTensorToF16BytesLocal(allocator, sf, g_tm);
             defer allocator.free(g_raw);
             const u_raw = try convertTensorToF16BytesLocal(allocator, sf, u_tm);
@@ -1556,7 +1656,7 @@ fn validatePreQuantizedPlain8Header(
         .f32, .f16, .bf16 => {},
         else => return error.InvalidHi2V7DType,
     }
-    if (rs_tm.numel() != rows) return error.ShapeMismatch;
+    if (rs_tm.numel() != rows) return failShapeMismatch(rs_tm.name, rows, rs_tm.numel());
 
     const cid_tm = sf.getTensor(try std.fmt.bufPrint(&nbuf, "{s}.hi2v7_uniform_cid", .{prefix})) orelse return error.MissingHi2V7UniformCid;
     if (cid_tm.dtype != .u8 or cid_tm.numel() != 1) return error.InvalidHi2V7DType;
@@ -2494,4 +2594,135 @@ test "inkling2 hi2_v7_pack repacks pre-quantized plain8 dense + padded lm_head l
     var bad_sf = try st.SafetensorsFile.open(alloc, bad_p);
     defer bad_sf.deinit();
     try std.testing.expectError(error.InvalidPlain8CodecId, repackHi2V7Plain8FieldsToBlob(alloc, &bad_sf, "d", q_rows, H));
+}
+
+test "inkling2 hi2_v7_pack diagnostics, EP ownership partitioning, and zero-guard dispatch" {
+    var msg_buf: [256]u8 = undefined;
+    const msg = formatShapeMismatch(&msg_buf, "model.llm.unembed.weight", 4096, 2048);
+    try std.testing.expectEqualStrings("inkling2 shape mismatch for 'model.llm.unembed.weight': expected 4096, got 2048", msg);
+    try std.testing.expectEqual(error.ShapeMismatch, failShapeMismatch("L0.w_q", 128, 64));
+
+    try std.testing.expect(isV7MoeEntry("L0.moe.e0.w13.hi2v7blob"));
+    try std.testing.expect(isV7MoeEntry("L15.moe.e127.w2.hi2v7_scale_mult"));
+    try std.testing.expectEqual(@as(?usize, 0), parseV7MoeExpertIdx("L0.moe.e0.w13.hi2v7blob"));
+    try std.testing.expectEqual(@as(?usize, 127), parseV7MoeExpertIdx("L15.moe.e127.w2.hi2v7_scale_mult"));
+    try std.testing.expectEqual(@as(?usize, null), parseV7MoeExpertIdx("L0.moe.e.w13.hi2v7blob"));
+    try std.testing.expect(!isV7MoeEntry("model.llm.unembed.hi2v7blob"));
+    try std.testing.expect(!isV7MoeEntry("L0.w1.hi2blob"));
+
+    // interMoe preserves full inter_glob (1152 = 9 * 128) for HI2-v7 EP under TP>1.
+    try std.testing.expectEqual(@as(u32, 1152), interMoe(.hi2blob7_v7, 1152, 576, 2));
+    try std.testing.expectEqual(@as(u32, 1152), interMoe(.hi2blob7_v7, 1152, 288, 4));
+    try std.testing.expectEqual(@as(u32, 1152), interMoe(.hi2blob7_v7, 1152, 1152, 1));
+    try std.testing.expectEqual(@as(u32, 576), interMoe(.hi2blob1_legacy, 1152, 576, 2));
+    try std.testing.expectEqual(@as(usize, 2560), moeMaxRotCols(2560, 576, 1152));
+    try std.testing.expectEqual(@as(usize, 1152), moeMaxRotCols(512, 576, 1152));
+
+    // Disjoint complete ownership across TP=1, 2, 4, 8 for n_exp=128.
+    const n_exp: usize = 128;
+    for ([_]u32{ 1, 2, 4, 8 }) |tp_w| {
+        var counts: [8]usize = @splat(0);
+        for (0..n_exp) |eid| {
+            var owners: usize = 0;
+            for (0..tp_w) |rk| {
+                if (isV7ExpertOwned(eid, tp_w, @intCast(rk))) {
+                    owners += 1;
+                    counts[rk] += 1;
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 1), owners);
+        }
+        for (0..tp_w) |rk| {
+            try std.testing.expectEqual(n_exp / @as(usize, tp_w), counts[rk]);
+        }
+    }
+
+    // canUseGroupedMoeV7Metal rejects zeroed (unowned EP) descriptor entries.
+    var fake_k = std.mem.zeroes(hi2_v7_loader.Hi2V7Kernels);
+    fake_k.is_metal = true;
+    fake_k.moe_fwht_i8 = std.mem.zeroes(hal.KernelDesc);
+    fake_k.moe_gemv_pair = std.mem.zeroes(hal.KernelDesc);
+    fake_k.moe_gemv_pair_unrot128 = std.mem.zeroes(hal.KernelDesc);
+    const valid_mat = hi2_v7_loader.Hi2V7Mat{
+        .desc_va = 0x1000,
+        .codes_va = 0x2000,
+        .row_scale_va = 0x3000,
+        .rows = 128,
+        .cols = 128,
+        .n_words = 64,
+        .flags = 0,
+        .blk_k = 0,
+        .rot_in = 128,
+        .rot_out = 1,
+        .k_out = 0,
+        .col_seed = 0,
+        .row_seed = 0,
+        .uniform_cid = 23,
+    };
+    var valid_w2 = valid_mat;
+    valid_w2.rot_out = 128;
+    var unowned = valid_mat;
+    unowned.desc_va = 0;
+    try std.testing.expect(canUseGroupedMoeV7Metal(fake_k, &.{valid_mat}, &.{valid_w2}, 0x4000, 0x5000, 128, 128));
+    try std.testing.expect(!canUseGroupedMoeV7Metal(fake_k, &.{unowned}, &.{valid_w2}, 0x4000, 0x5000, 128, 128));
+
+    // dispatchMoeExpertsV7 under TP=2 zeros exp_outs_va once with first_opts even when rank owns 0 pairs.
+    const MockHal = struct {
+        zero_calls: usize = 0,
+        other_calls: usize = 0,
+        first_barrier: bool = false,
+        last_zero_words: u32 = 0,
+        fn submitKernelEx(ctx: *anyopaque, _: hal.QueueHandle, kd: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, args: []const u8, _: ?*hal.Signal, opts: hal.DispatchOpts) hal.Error!void {
+            const st_p: *@This() = @ptrCast(@alignCast(ctx));
+            if (kd.symbol_ptr == 0xBEEF) {
+                st_p.zero_calls += 1;
+                st_p.first_barrier = opts.barrier;
+                const za = std.mem.bytesAsValue(abi.Hix2ZeroU32Args, args[0..@sizeOf(abi.Hix2ZeroU32Args)]);
+                st_p.last_zero_words = za.n_words;
+            } else {
+                st_p.other_calls += 1;
+            }
+        }
+    };
+    var mock = MockHal{};
+    const vt = hal.DeviceHAL.VTable{
+        .initDevices = undefined,
+        .deinit = undefined,
+        .allocMem = undefined,
+        .importDmabuf = undefined,
+        .freeMem = undefined,
+        .enablePeerAccess = undefined,
+        .loadHsaco = undefined,
+        .getKernel = undefined,
+        .createQueue = undefined,
+        .destroyQueue = undefined,
+        .submitKernel = undefined,
+        .submitKernelEx = MockHal.submitKernelEx,
+        .flushQueue = undefined,
+        .submitBarrier = undefined,
+        .waitSignal = undefined,
+        .pollSignal = undefined,
+        .submitCopyAsync = undefined,
+        .submitCopyBatchAsync = undefined,
+        .copyH2D = undefined,
+        .copyD2H = undefined,
+        .allocSignal = undefined,
+        .freeSignal = undefined,
+        .simdCount = undefined,
+        .gfxTarget = undefined,
+        .beginGraphCapture = undefined,
+        .endGraphCapture = undefined,
+        .replayGraph = undefined,
+    };
+    const dev = hal.DeviceHAL{ .ctx = &mock, .vtable = &vt };
+    var zero_k = std.mem.zeroes(hal.KernelDesc);
+    zero_k.symbol_ptr = 0xBEEF;
+    const mats_w13 = [_]hi2_v7_loader.Hi2V7Mat{ unowned, valid_mat };
+    const mats_w2 = [_]hi2_v7_loader.Hi2V7Mat{ unowned, valid_w2 };
+    // rids = {0, 0} -> all owned by rank 0; rank 1 owns 0 pairs but MUST zero exp_outs_va with first_opts.barrier=true.
+    try dispatchMoeExpertsV7(dev, .{ .dev_idx = 0, .idx = 0 }, fake_k, &mats_w13, &mats_w2, &.{ 0, 0 }, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 4096, 2, 128, 128, 4.0, 25.0, 2, 1, zero_k, .{ .barrier = true });
+    try std.testing.expectEqual(@as(usize, 1), mock.zero_calls);
+    try std.testing.expectEqual(@as(usize, 0), mock.other_calls);
+    try std.testing.expect(mock.first_barrier);
+    try std.testing.expectEqual(@as(u32, (2 * 128 * 2) / 4), mock.last_zero_words);
 }

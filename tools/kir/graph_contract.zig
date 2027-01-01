@@ -96,7 +96,7 @@ pub const KirGraphContract = struct {
             .section_start = "pub fn runInkling2ServeOrLoopback(",
             .section_end = null,
             .required_tokens = &.{
-                ".enforce_zero_eager_decode = (c.topo.backend != .metal)",
+                ".enforce_zero_eager_decode = (c.topo.backend != .metal and !is_v7_pack)",
             },
             .forbidden_tokens = &.{
                 "enable_graphs = false",

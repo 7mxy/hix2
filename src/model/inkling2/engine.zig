@@ -19,6 +19,7 @@ const spotlight_head_mod = @import("../spotlight_head.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
 const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const fitq2_loader = @import("fitq2_loader.zig");
+const hi2_v7_pack = @import("hi2_v7_pack.zig");
 const PagerMod = @import("kv_conv_pager.zig");
 const ArenaMod = @import("../../mem/arena.zig");
 const RadixMod = @import("../../mem/radix_tree.zig");
@@ -431,6 +432,27 @@ pub const PendingQueueItem = struct {
     swapped: ?SwappedSeqState = null,
 };
 
+fn attachHi2V7Runtime(m: *decode.MegaModel, p3_k: prefill.Phase3Kernels, zero_k: ?hal.KernelDesc) !void {
+    if (m.expert_format == .hi2blob7_v7) {
+        const v7k = p3_k.hi2_v7 orelse return error.MissingHi2V7Kernels;
+        m.attachHi2V7Kernels(v7k);
+        if (zero_k) |zk| m.attachHi2V7ZeroKernel(zk);
+    }
+}
+
+fn canUseSoloMegakernel(
+    steer_active: bool,
+    n_dec: usize,
+    enable_megakernel: bool,
+    has_mega_kernel: bool,
+    source_format: fitq2_loader.Inkling2SourceFormat,
+    expert_format: hi2_v7_pack.Inkling2ExpertFormat,
+    logits_ok: bool,
+) bool {
+    return !steer_active and n_dec == 1 and enable_megakernel and has_mega_kernel and
+        source_format != .fitq2_dir and expert_format != .hi2blob7_v7 and logits_ok;
+}
+
 pub const ContinuousBatchEngine = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -606,10 +628,7 @@ pub const ContinuousBatchEngine = struct {
         );
         errdefer m.deinit();
 
-        if (m.expert_format == .hi2blob7_v7) {
-            const v7k = p3_k.hi2_v7 orelse return error.MissingHi2V7Kernels;
-            m.attachHi2V7Kernels(v7k);
-        }
+        try attachHi2V7Runtime(&m, p3_k, null);
         if (PagerMod.isHi2Kv(ec.kv_mode)) {
             if (p3_k.rkv_prefill_kv_prep == null or bk.rkv_batched_kv_prep == null or
                 p3_k.rkv_prefill_attn[prefill.rkvModeIdx(ec.kv_mode)] == null or
@@ -1202,10 +1221,7 @@ pub const ContinuousBatchEngine = struct {
         );
         errdefer m.deinit();
 
-        if (m.expert_format == .hi2blob7_v7) {
-            const v7k = p3_k.hi2_v7 orelse return error.MissingHi2V7Kernels;
-            m.attachHi2V7Kernels(v7k);
-        }
+        try attachHi2V7Runtime(&m, p3_k, null);
         if (PagerMod.isHi2Kv(ec.kv_mode)) {
             if (p3_k.rkv_prefill_kv_prep == null or bk.rkv_batched_kv_prep == null or
                 p3_k.rkv_prefill_attn[prefill.rkvModeIdx(ec.kv_mode)] == null or
@@ -1303,6 +1319,7 @@ pub const ContinuousBatchEngine = struct {
             try decode.MegaModel.initShardedWithOffload(allocator, device, 0, mem_kind, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, @intCast(w), 0, tp_grp.state_vas[0], prefill_fp16, moe_cfg0, ec.moe_lookahead);
         errdefer m0.deinit();
         try m0.resetAllSeqsForKvMode(ec.kv_mode);
+        try attachHi2V7Runtime(&m0, p3_k, tp_grp.zero_u32[0]);
 
         var shared_embed_va: u64 = 0;
         if (ec.host_embed and device.gfxTarget(0) != hal.METAL_GFX_TARGET) {
@@ -1383,6 +1400,7 @@ pub const ContinuousBatchEngine = struct {
                 try decode.MegaModel.initShardedWithOffload(allocator, device, @intCast(r), mem_kind, ec.kv_mode, ec.max_active_seqs, ec.blocks_per_visit, ec.max_seq_len, @intCast(w), @intCast(r), tp_grp.state_vas[r], prefill_fp16, moe_cfg_r, ec.moe_lookahead);
             m_init = r + 1;
             try tp.models[r].resetAllSeqsForKvMode(ec.kv_mode);
+            try attachHi2V7Runtime(&tp.models[r], tp.kernels[r], tp.group.zero_u32[r]);
 
             tp.workspaces[r] = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &tp.models[r]);
             ws_init = r + 1;
@@ -4150,7 +4168,15 @@ pub const ContinuousBatchEngine = struct {
                 for (0..n_dec) |di| {
                     try self.runDsparkForSlot(&h, dec_slots[di], k_spec_cfg);
                 }
-            } else if (self.steer == null and self.tp != null and n_dec == 1 and self.enable_megakernel and h.kernels[0].decode_megakernel != null and self.m.source_format != .fitq2_dir and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
+            } else if (self.tp != null and canUseSoloMegakernel(
+                self.steer != null,
+                n_dec,
+                self.enable_megakernel,
+                h.kernels[0].decode_megakernel != null,
+                self.m.source_format,
+                self.m.expert_format,
+                self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0,
+            )) {
                 if (self.b_ws.enforce_zero_eager_decode) {
                     const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
                     _ = try mega_sink.resolveServeDecodePath(0, 1);
@@ -4192,7 +4218,15 @@ pub const ContinuousBatchEngine = struct {
                     solo_sl.last_tok = final_tok;
                     try self.recordCompletedRequest(solo_si, final_tok);
                 }
-            } else if (self.steer == null and self.tp == null and n_dec == 1 and self.enable_megakernel and self.bk.decode_megakernel != null and self.m.source_format != .fitq2_dir and self.m.expert_format != .hi2blob7_v7 and (self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0)) {
+            } else if (self.tp == null and canUseSoloMegakernel(
+                self.steer != null,
+                n_dec,
+                self.enable_megakernel,
+                self.bk.decode_megakernel != null,
+                self.m.source_format,
+                self.m.expert_format,
+                self.m.is_real_weights or !need_logits or self.slots[dec_slots[0]].sampling.temperature > 0.0,
+            )) {
                 if (self.b_ws.enforce_zero_eager_decode) {
                     const mega_sink = aql_graph.GraphCaptureSink.forMegakernel(.strict_zero_eager);
                     _ = try mega_sink.resolveServeDecodePath(0, 1);
@@ -5323,4 +5357,12 @@ test "engine FITQ 2.0 runtime tail initializes DSpark MTP + hot vocab + compacte
     try dm.arena.copyOut(dev, std.mem.sliceAsBytes(&fb_out), dm.hot_fold_b_s.?);
     try std.testing.expectApproxEqAbs(@as(f32, 16.0), @as(f32, @floatCast(@as(f16, @bitCast(fw_out[0])))), 0.01);
     try std.testing.expectApproxEqAbs(@as(f32, 8.0), fb_out[0], 0.01);
+}
+
+test "canUseSoloMegakernel bypasses HI2-v7 on both solo and TP paths" {
+    try std.testing.expect(canUseSoloMegakernel(false, 1, true, true, .hi2blob1_legacy, .hi2blob1_legacy, true));
+    try std.testing.expect(!canUseSoloMegakernel(false, 1, true, true, .hi2blob1_legacy, .hi2blob7_v7, true));
+    try std.testing.expect(!canUseSoloMegakernel(false, 1, true, true, .fitq2_dir, .hi2blob1_legacy, true));
+    try std.testing.expect(!canUseSoloMegakernel(false, 2, true, true, .hi2blob1_legacy, .hi2blob1_legacy, true));
+    try std.testing.expect(!canUseSoloMegakernel(true, 1, true, true, .hi2blob1_legacy, .hi2blob1_legacy, true));
 }

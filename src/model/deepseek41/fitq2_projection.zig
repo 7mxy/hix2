@@ -695,13 +695,23 @@ test "FITQ2 batch grid covers every output row once and excludes TP8" {
     }
 }
 
+pub const TilePatchHook = struct {
+    ctx: *anyopaque,
+    on_tile: *const fn (ctx: *anyopaque, row_off: u32) anyerror!void,
+};
+
 pub fn submitTiles(device: hal.DeviceHAL, queue: hal.QueueHandle, kernel: hal.KernelDesc, args: abi.Hix2FitqGemvA8Args, n: u32, k: u32, wide: bool, reuse: ?hal.KernelDesc, plain8: bool, grid24: ?hal.KernelDesc, opts: hal.DispatchOpts) !void {
+    return submitTilesWithHook(device, queue, kernel, args, n, k, wide, reuse, plain8, grid24, opts, null);
+}
+
+pub fn submitTilesWithHook(device: hal.DeviceHAL, queue: hal.QueueHandle, kernel: hal.KernelDesc, args: abi.Hix2FitqGemvA8Args, n: u32, k: u32, wide: bool, reuse: ?hal.KernelDesc, plain8: bool, grid24: ?hal.KernelDesc, opts: hal.DispatchOpts, hook: ?TilePatchHook) !void {
     const total = args.m_tokens;
     if (total < 2 or (wide and total < 4) or total > 24 or k % 128 != 0 or n % 32 != 0 or args.out_stride < n or args.out_f32 != 0)
         return error.InvalidFitq2ProjectionShape;
     if (grid24) |grid| {
         if (!wide and reuse == null) {
             try device.submitKernelEx(queue, grid, .{ n / 32, (total + 3) / 4, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
+            if (hook) |h| try h.on_tile(h.ctx, 0);
             return;
         }
     }
@@ -715,6 +725,7 @@ pub fn submitTiles(device: hal.DeviceHAL, queue: hal.QueueHandle, kernel: hal.Ke
         sub.x_sum_va += @as(u64, off) * (k / 128) * 4;
         const launch = tileLaunch(sub.m_tokens, wide, reuse != null, plain8);
         try device.submitKernelEx(queue, if (launch.single) reuse.? else kernel, .{ n / 32, launch.groups, 1 }, .{ launch.threads, 1, 1 }, 0, std.mem.asBytes(&sub), null, opts);
+        if (hook) |h| try h.on_tile(h.ctx, off);
         off += sub.m_tokens;
     }
 }

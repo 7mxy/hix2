@@ -6,6 +6,7 @@ const abi = @import("abi");
 const model_config = @import("../../loader/model_config.zig");
 const fitq = @import("../../loader/fitq_loader_common.zig");
 const hal = @import("../../hal/hal.zig");
+const aql_graph = @import("../../hal/aql_graph.zig");
 const numa_pool = @import("../../hal/numa_pool.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const fitq2_projection = @import("fitq2_projection.zig");
@@ -1371,15 +1372,25 @@ pub const DecodeStage = struct {
                 };
                 const slots = args.stage_slots + n_hot + KvLoan.max_slots;
                 try device.submitKernelEx(q, if (wide) kv.prepare24 else kv.prepare, .{ 1, 1, 1 }, .{ if (wide) 160 else max_pairs, 1, 1 }, 0, std.mem.asBytes(&kv_args), null, opts);
+                if (options.capture) |cap| try cap.record(bank.loan_cache_layer, true, options.preserve_hot);
                 if (profile) |p| try device.submitBarrierEx(q, &.{}, p.copy_start, .{ .flush_doorbell = false });
                 split = options.gate_first and fences != null;
                 if (split) {
                     const gate_blocks: u32 = if (!options.verify_pipe) blocks else if (options.limit_gate) 4 else 16;
                     try device.submitKernelEx(q, kv.gate_copy, .{ slots, gate_blocks, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&kv_args), null, opts);
-                    try device.submitBarrier(q, &.{}, &fences.?.gate_ready);
+                    if (options.capture) |cap| try cap.record(bank.loan_cache_layer, true, options.preserve_hot);
+                    try device.submitBarrierEx(q, &.{}, &fences.?.gate_ready, .{
+                        .barrier = true,
+                        .acquire = .system,
+                        .release = .system,
+                        .flush_doorbell = options.capture == null,
+                        .preserve_signal_on_capture = options.capture != null,
+                    });
                     try device.submitKernelEx(q, kv.down_copy, .{ slots, blocks, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&kv_args), null, opts);
+                    if (options.capture) |cap| try cap.record(bank.loan_cache_layer, true, options.preserve_hot);
                 } else {
                     try device.submitKernelEx(q, kv.copy, .{ slots, blocks, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&kv_args), null, opts);
+                    if (options.capture) |cap| try cap.record(bank.loan_cache_layer, true, options.preserve_hot);
                 }
                 return self.stagedBank(bank, split, options.verify_pipe, fences);
             }
@@ -1390,6 +1401,7 @@ pub const DecodeStage = struct {
             else
                 cache.prepare_kernel;
             try device.submitKernelEx(q, prepare_kernel, .{ 1, 1, 1 }, .{ if (wide) 160 else max_pairs, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);
+            if (options.capture) |cap| try cap.record(bank.loan_cache_layer, false, options.preserve_hot);
             if (profile) |p| try device.submitBarrierEx(q, &.{}, p.copy_start, .{ .flush_doorbell = false });
             split = options.gate_first and !options.pipelined_copy and fences != null;
             if (split) {
@@ -1399,10 +1411,19 @@ pub const DecodeStage = struct {
                 // the slot map, data, down transfer width and both queue fences.
                 const gate_blocks: u32 = if (!options.verify_pipe) blocks else if (options.limit_gate) 4 else 16;
                 try device.submitKernelEx(q, gate, .{ args.stage_slots + n_hot, gate_blocks, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);
-                try device.submitBarrier(q, &.{}, &fences.?.gate_ready);
+                if (options.capture) |cap| try cap.record(bank.loan_cache_layer, false, options.preserve_hot);
+                try device.submitBarrierEx(q, &.{}, &fences.?.gate_ready, .{
+                    .barrier = true,
+                    .acquire = .system,
+                    .release = .system,
+                    .flush_doorbell = options.capture == null,
+                    .preserve_signal_on_capture = options.capture != null,
+                });
                 try device.submitKernelEx(q, down, .{ args.stage_slots + n_hot, blocks, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);
+                if (options.capture) |cap| try cap.record(bank.loan_cache_layer, false, options.preserve_hot);
             } else {
                 try device.submitKernelEx(q, copy_kernel, .{ args.stage_slots + n_hot, blocks, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);
+                if (options.capture) |cap| try cap.record(bank.loan_cache_layer, false, options.preserve_hot);
             }
         } else {
             try device.submitKernelEx(q, self.prepare_kernel, .{ 1, 1, 1 }, .{ max_pairs, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
@@ -1499,6 +1520,61 @@ test "deepseek41 FITQ2 single decode transfer queue is explicit and keeps TP8 un
     }
 }
 
+pub const StageGraphPatch = struct {
+    ka_off: u32,
+    layer: u8,
+    has_kv_loan: bool,
+    preserve_hot: bool,
+};
+
+pub const StageGraphCapture = struct {
+    transfer_graph: *const aql_graph.AqlGraph,
+    patches: *std.ArrayList(StageGraphPatch),
+
+    pub fn record(self: StageGraphCapture, layer: u32, has_kv_loan: bool, preserve_hot: bool) !void {
+        try self.patches.append(self.transfer_graph.allocator, .{
+            .ka_off = self.transfer_graph.last_ka_off,
+            .layer = @intCast(layer),
+            .has_kv_loan = has_kv_loan,
+            .preserve_hot = preserve_hot,
+        });
+    }
+};
+
+/// Patches dynamic loan-generation and optional idle-KV-loan page descriptors
+/// inside a captured `fitq2_decode_stage` transfer-queue AQL graph kernarg slot.
+pub fn patchStageGraphArgs(
+    hp: [*]u8,
+    p: StageGraphPatch,
+    loan_generation: u64,
+    kv_pages: ?DecodeStage.KvPages,
+) void {
+    const eff_gen: u64 = if (p.preserve_hot) (@as(u64, 1) << 45) else loan_generation;
+    const rel_gen_off: u32 = if (p.has_kv_loan)
+        @offsetOf(abi.Hix2Ds41Fitq2KvLoanArgs, "loan") + @offsetOf(abi.Hix2Ds41Fitq2DecodeLoanArgs, "generation")
+    else
+        @offsetOf(abi.Hix2Ds41Fitq2DecodeLoanArgs, "generation");
+    const gen_off = p.ka_off + rel_gen_off;
+    @memcpy(hp[gen_off..][0..@sizeOf(u64)], std.mem.asBytes(&eff_gen));
+    if (p.has_kv_loan) {
+        const va_off = p.ka_off + @offsetOf(abi.Hix2Ds41Fitq2KvLoanArgs, "kv_va");
+        const kg_off = p.ka_off + @offsetOf(abi.Hix2Ds41Fitq2KvLoanArgs, "kv_generation");
+        const pg_off = p.ka_off + @offsetOf(abi.Hix2Ds41Fitq2KvLoanArgs, "kv_pages");
+        if (kv_pages) |kp| {
+            @memcpy(hp[va_off..][0..@sizeOf(@TypeOf(kp.va))], std.mem.asBytes(&kp.va));
+            @memcpy(hp[kg_off..][0..@sizeOf(@TypeOf(kp.generation))], std.mem.asBytes(&kp.generation));
+            @memcpy(hp[pg_off..][0..@sizeOf(@TypeOf(kp.pages))], std.mem.asBytes(&kp.pages));
+        } else {
+            const zero_va: [KvLoan.max_contexts]u64 = @splat(0);
+            const zero_gen: [KvLoan.max_contexts]u64 = @splat(0);
+            const zero_pages: u32 = 0;
+            @memcpy(hp[va_off..][0..@sizeOf(@TypeOf(zero_va))], std.mem.asBytes(&zero_va));
+            @memcpy(hp[kg_off..][0..@sizeOf(@TypeOf(zero_gen))], std.mem.asBytes(&zero_gen));
+            @memcpy(hp[pg_off..][0..@sizeOf(@TypeOf(zero_pages))], std.mem.asBytes(&zero_pages));
+        }
+    }
+}
+
 pub const DecodeStageOverlap = struct {
     pub const Options = struct {
         min_uses: u8 = 1,
@@ -1513,6 +1589,7 @@ pub const DecodeStageOverlap = struct {
         preserve_hot: bool = false,
         frequency: bool = false,
         kv_pages: ?DecodeStage.KvPages = null,
+        capture: ?StageGraphCapture = null,
     };
     const Fences = struct { routes_ready: hal.Signal, gate_ready: hal.Signal, weights_ready: hal.Signal };
     const LayerProfile = struct {
@@ -1659,7 +1736,14 @@ pub const DecodeStageOverlap = struct {
         // still owns its packets. The forward finishes before entering the next turn.
         const transfer = if (options.mask_copy) self.masked_queue orelse self.queue else self.queue;
         const fences = &self.fences[layer];
-        try device.submitBarrier(compute_q, &.{}, &fences.routes_ready);
+        const capturing = options.capture != null;
+        try device.submitBarrierEx(compute_q, &.{}, &fences.routes_ready, .{
+            .barrier = true,
+            .acquire = .system,
+            .release = .system,
+            .flush_doorbell = !capturing,
+            .preserve_signal_on_capture = capturing,
+        });
         try device.submitBarrierEx(transfer, &.{fences.routes_ready}, null, .{ .acquire = .system, .flush_doorbell = false });
         const dispatch_profile: ?DecodeStage.ProfileDispatch = if (self.profile) |profile| blk: {
             const record = &profile.layers[layer];
@@ -1675,7 +1759,13 @@ pub const DecodeStageOverlap = struct {
                 null;
         } else null;
         const staged = try stage.submitWithOptions(device, transfer, bank, loan, routes_va, pairs, options, dispatch_profile, fences);
-        try device.submitBarrier(transfer, &.{}, &fences.weights_ready);
+        try device.submitBarrierEx(transfer, &.{}, &fences.weights_ready, .{
+            .barrier = true,
+            .acquire = .system,
+            .release = .system,
+            .flush_doorbell = !capturing,
+            .preserve_signal_on_capture = capturing,
+        });
         return staged;
     }
 

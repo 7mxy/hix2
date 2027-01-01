@@ -671,11 +671,14 @@ pub const Native = struct {
         return self.captureSlot(0, q, name, layer, first, src, n, stride);
     }
 
-    pub fn captureSlot(self: *Native, slot: usize, q: hal.QueueHandle, name: []const u8, layer: usize, first: usize, src: u64, n: usize, stride: usize) !void {
+    pub const TapInfo = struct {
+        base_va: u64,
+        index: u4,
+    };
+
+    pub fn slotTapInfo(self: *const Native, slot: usize, name: []const u8, layer: usize, stride: usize) !TapInfo {
         if (slot >= MAX_SLOTS) return error.InvalidD7;
         const ss = &self.slots[slot];
-        const start = ss.window_base;
-        if (first < start or n == 0 or stride == 0 or n % stride != 0 or first + n / stride > start + captured) return error.InvalidD7;
         const index: usize = if (std.mem.eql(u8, name, "pre")) switch (layer) {
             21 => 0,
             37...39 => layer - 36,
@@ -696,12 +699,30 @@ pub const Native = struct {
             9 => ss.l36_va,
             else => ss.l32_va,
         };
+        return .{ .base_va = dst, .index = @intCast(index) };
+    }
+
+    pub fn markSlotFilled(self: *Native, slot: usize, first: usize, rows: usize, index: u4) !void {
+        if (slot >= MAX_SLOTS) return error.InvalidD7;
+        const ss = &self.slots[slot];
+        const start = ss.window_base;
+        if (first < start or first + rows > start + captured) return error.InvalidD7;
         const off = first - start;
-        try self.network.copyTap(q, dst + off * stride, src, n);
-        for (ss.filled[off..][0 .. n / stride]) |*m| {
+        for (ss.filled[off..][0..rows]) |*m| {
             if (index == 0) m.* = 0;
-            m.* |= @as(u16, 1) << @intCast(index);
+            m.* |= @as(u16, 1) << index;
         }
+    }
+
+    pub fn captureSlot(self: *Native, slot: usize, q: hal.QueueHandle, name: []const u8, layer: usize, first: usize, src: u64, n: usize, stride: usize) !void {
+        if (slot >= MAX_SLOTS) return error.InvalidD7;
+        const ss = &self.slots[slot];
+        const start = ss.window_base;
+        if (first < start or n == 0 or stride == 0 or n % stride != 0 or first + n / stride > start + captured) return error.InvalidD7;
+        const info = try self.slotTapInfo(slot, name, layer, stride);
+        const off = first - start;
+        try self.network.copyTap(q, info.base_va + off * stride, src, n);
+        try self.markSlotFilled(slot, first, n / stride, info.index);
     }
 
     pub fn draft(self: *Native, pos: usize, token: u32, global: [4]u64) ![7]u32 {

@@ -1698,10 +1698,6 @@ fn runQwen4PdLocalServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !vo
         try out.print("Error: --pd-local requires {d} initialized GPUs (got {d})\n", .{ tp_w * 2, c.topo.num_gpus });
         return error.InvalidArgs;
     }
-    if (c.kv_resident_tokens > 0 or c.kv_host_tokens > 0) {
-        try out.print("Error: --kv-resident / --kv-host-tokens are not yet supported with --pd-local\n", .{});
-        return error.InvalidArgs;
-    }
     if (c.speculator_mode == .mtp or c.speculator_mode == .dflash2 or c.speculator_mode == .solospec or c.speculator_mode == .dspark or c.speculator_mode == .dspine or c.speculator_mode == .dspine2) {
         try out.print("Error: --speculator {s} is not yet supported with --pd-local Milestone 1; pass --speculator none or auto\n", .{@tagName(c.speculator_mode)});
         return error.InvalidArgs;
@@ -1762,7 +1758,68 @@ fn runQwen4PdLocalServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !vo
     const dec_avail = computeMinAvailVram(c.io, c.allocator, dec_topo, tp_w, c.gpu_mem_util, 0);
 
     const pf_fixed_need = (pack_info.offloaded_weights_bytes -| emb_free) +| pf_est.scratch_bytes +| pf_est.per_slot_bytes;
-    const dec_fixed_need = (pack_info.offloaded_weights_bytes -| emb_free) +| dec_est.scratch_bytes +| (@as(u64, dec_max_seqs) * dec_est.per_slot_bytes);
+    const dec_num_blks_est: usize = (q4_max_seq + 15) / 16 + 2;
+    const dec_kv_blk_bytes_est: u64 = qwen4_runner.weights.computeKvBytesPerBlockTp(&pack_info.mc, eff_kv_mode, tp_w, false);
+    const dec_full_kv_est: u64 = @as(u64, dec_num_blks_est) * dec_kv_blk_bytes_est;
+    const dec_non_kv_est: u64 = dec_est.per_slot_bytes -| dec_full_kv_est;
+    const dec_resident_state_total: u64 = @as(u64, dec_max_seqs) * dec_est.per_slot_bytes;
+
+    var dec_kv_res_tokens: u32 = if (c.kv_resident_tokens > 0)
+        c.kv_resident_tokens
+    else if (c.kv_host_tokens > 0 and qwen4_runner.weights.countLayerKinds(&pack_info.mc).qsa > 0)
+        16_384
+    else
+        0;
+    var dec_state_bytes: u64 = dec_resident_state_total;
+    if (dec_kv_res_tokens > 0) {
+        if (computeQwen4StreamSizingEx(&pack_info.mc, q4_max_seq, eff_kv_mode, tp_w, false, false, dec_kv_res_tokens, c.kv_host_tokens, dec_max_seqs)) |ss| {
+            dec_state_bytes = ss.vram_bytes +| (@as(u64, dec_max_seqs) * dec_non_kv_est);
+        } else {
+            dec_kv_res_tokens = 0;
+        }
+    } else if (qwen4_runner.weights.countLayerKinds(&pack_info.mc).qsa > 0 and
+        q4_max_seq >= 65_536 and
+        (pack_info.full_weights_bytes -| emb_free) +| dec_est.scratch_bytes +| dec_resident_state_total > dec_avail)
+    {
+        const auto_res: u32 = 16_384;
+        if (computeQwen4StreamSizingEx(&pack_info.mc, q4_max_seq, eff_kv_mode, tp_w, false, false, auto_res, c.kv_host_tokens, dec_max_seqs)) |ss| {
+            const stream_state_bytes = ss.vram_bytes +| (@as(u64, dec_max_seqs) * dec_non_kv_est);
+            const mem_avail = qwen4_runner.qsa_kvstream.readLinuxMemAvailableBytes();
+            const stream_headroom: u64 = (qwen4_runner.qsa_kvstream.Config{
+                .num_qsa_layers = 1,
+                .n_host_blocks = 1,
+                .n_ring_slots = 64,
+                .stage_cap_blocks = 1,
+                .block_bytes = 64,
+                .max_items = 64,
+            }).host_headroom_bytes;
+            const moe_host_est: u64 = full_moe_bytes * 2;
+            const ple_ram_est: u64 = qwen4_runner.weights.estimateAutoPleRamBytes(pack_info.ple_ngram_bytes, full_moe_bytes);
+            const ss_1 = computeQwen4StreamSizingEx(&pack_info.mc, q4_max_seq, eff_kv_mode, tp_w, false, false, auto_res, c.kv_host_tokens, 1) orelse ss;
+            const host_fit = resolveQwen4StreamHostFit(
+                mem_avail,
+                ple_ram_est,
+                emb_free,
+                moe_host_est,
+                c.kv_host_tokens,
+                ss_1.host_mirror_bytes *| @as(u64, tp_w),
+                stream_headroom,
+                dec_max_seqs,
+            );
+            if (host_fit.allow and host_fit.max_slots >= dec_max_seqs and stream_state_bytes +| (64 * 1024 * 1024) < dec_resident_state_total) {
+                dec_kv_res_tokens = auto_res;
+                dec_state_bytes = stream_state_bytes;
+                try out.print("[hix2-pd-local] auto-enabled qsa_kvstream on decode (resident={d}tok kv_cache={s} ctx={d} TP={d} saved_mb={d})\n", .{
+                    dec_kv_res_tokens,
+                    @tagName(eff_kv_mode),
+                    q4_max_seq,
+                    tp_w,
+                    (dec_resident_state_total -| stream_state_bytes) / (1024 * 1024),
+                });
+            }
+        }
+    }
+    const dec_fixed_need = (pack_info.offloaded_weights_bytes -| emb_free) +| dec_est.scratch_bytes +| dec_state_bytes;
     const pf_moe_mb: usize = if (explicit_moe_mb) |m| m else blk: {
         if ((pack_info.full_weights_bytes -| emb_free) +| pf_est.scratch_bytes +| pf_est.per_slot_bytes <= pf_avail) break :blk 0;
         const room_mb: usize = @intCast((pf_avail -| pf_fixed_need -| (256 * 1024 * 1024)) / (1024 * 1024));
@@ -1770,7 +1827,7 @@ fn runQwen4PdLocalServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !vo
         break :blk std.math.clamp(room_mb, min_moe_pool_mb, @max(min_moe_pool_mb, max_mb));
     };
     const dec_moe_mb: usize = if (explicit_moe_mb) |m| m else blk: {
-        if ((pack_info.full_weights_bytes -| emb_free) +| dec_est.scratch_bytes +| (@as(u64, dec_max_seqs) * dec_est.per_slot_bytes) <= dec_avail) break :blk 0;
+        if ((pack_info.full_weights_bytes -| emb_free) +| dec_est.scratch_bytes +| dec_state_bytes <= dec_avail) break :blk 0;
         const room_mb: usize = @intCast((dec_avail -| dec_fixed_need -| (256 * 1024 * 1024)) / (1024 * 1024));
         const max_mb: usize = @intCast(full_moe_bytes / (1024 * 1024));
         break :blk std.math.clamp(room_mb, min_moe_pool_mb, @max(min_moe_pool_mb, max_mb));
@@ -1782,8 +1839,8 @@ fn runQwen4PdLocalServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !vo
     const threshold = c.pd_threshold_tokens orelse local_sdma.DEFAULT_PD_LOCAL_THRESHOLD_TOKENS;
 
     try out.print(
-        "[hix2-pd-local] init 2xTP={d} prefill_gpus={any} decode_gpus={any} max_seq_len={d} kv={s} threshold={d} pf_chunk={d} dec_chunk={d} pf_moe_mb={d} dec_moe_mb={d} dec_max_seqs={d}\n",
-        .{ tp_w, c.gpu_ids[0..tp_w], c.gpu_ids[tp_w .. tp_w * 2], q4_max_seq, @tagName(eff_kv_mode), threshold, pf_chunk, dec_chunk, pf_moe_mb, dec_moe_mb, dec_max_seqs },
+        "[hix2-pd-local] init 2xTP={d} prefill_gpus={any} decode_gpus={any} max_seq_len={d} kv={s} threshold={d} pf_chunk={d} dec_chunk={d} pf_moe_mb={d} dec_moe_mb={d} dec_max_seqs={d} dec_kv_res={d}\n",
+        .{ tp_w, c.gpu_ids[0..tp_w], c.gpu_ids[tp_w .. tp_w * 2], q4_max_seq, @tagName(eff_kv_mode), threshold, pf_chunk, dec_chunk, pf_moe_mb, dec_moe_mb, dec_max_seqs, dec_kv_res_tokens },
     );
     try out.flush();
 
@@ -1828,6 +1885,8 @@ fn runQwen4PdLocalServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !vo
             .served_model_name = c.served_model_name,
             .ple_storage = .auto,
             .kv_mode = eff_kv_mode,
+            .kv_resident_tokens = dec_kv_res_tokens,
+            .kv_host_tokens = if (dec_kv_res_tokens > 0) c.kv_host_tokens else 0,
             .moe_offload_vram_mb = dec_moe_mb,
             .moe_offload_disk_path = if (dec_moe_mb > 0) spill.moe_path else null,
             .moe_ssd_cache_dir = if (dec_moe_mb > 0) nvme_dir else null,

@@ -116,8 +116,8 @@ pub const Qwen4PdLocalCoordinator = struct {
     ) !*Qwen4PdLocalCoordinator {
         try local_sdma.validateTopology(opts.tp_world, opts.gpu_ids.len, 1);
         if (opts.topo.num_gpus < opts.tp_world * 2) return error.PdLocalGpuCountMismatch;
-        if (opts.prefill_cfg.kv_resident_tokens > 0 or opts.decode_cfg.kv_resident_tokens > 0) {
-            return error.PdLocalRequiresResidentKv;
+        if (opts.prefill_cfg.kv_resident_tokens > 0) {
+            return error.PdLocalRequiresResidentPrefillKv;
         }
         if (opts.prefill_cfg.kv_mode != opts.decode_cfg.kv_mode) {
             return error.PdLocalKvModeMismatch;
@@ -233,6 +233,13 @@ pub const Qwen4PdLocalCoordinator = struct {
             dst_buf.dev_idx = dst_phys;
             self.pairs[r] = try local_sdma.PeerArenaPair.init(raw_device, src_phys, dst_phys, dst_buf);
             self.pairs_inited = @intCast(r + 1);
+            if (self.decode_eng.rankAt(r).qsa_kvstream.*) |*dqs| {
+                if (dqs.host_mirror_buf) |hm_raw| {
+                    var hm = hm_raw;
+                    hm.dev_idx = dst_phys;
+                    _ = try raw_device.enablePeerAccess(dst_phys, src_phys, hm);
+                }
+            }
         }
 
         self.prefill_thread = try std.Thread.spawn(.{}, prefillWorkerMain, .{self});
@@ -476,25 +483,35 @@ pub const Qwen4PdLocalCoordinator = struct {
         const dst_sl = &dst_rk.slots[dst_slot_idx];
         const src_kp = &(src_rk.kv_pager.*.?);
         const dst_kp = &(dst_rk.kv_pager.*.?);
+        const dst_qs_opt = &(dst_rk.qsa_kvstream.*);
         var total_bytes: u64 = 0;
 
-        // 1. Active paged KV blocks across all QSA layers.
+        // 1. Active paged KV blocks across all QSA layers (directly into Decode's
+        //    host mirror when `qsa_kvstream` is enabled on Decode, else VRAM KV pool).
         const n_blks_needed = (processed_pos + KvPagerMod.BLOCK_SIZE - 1) / KvPagerMod.BLOCK_SIZE;
         const blk_bytes: u64 = @intCast(src_kp.block_bytes);
         std.debug.assert(src_kp.num_layers == dst_kp.num_layers);
         std.debug.assert(src_kp.block_bytes == dst_kp.block_bytes);
+        if (dst_qs_opt.*) |*dqs| {
+            std.debug.assert(dqs.cfg.num_qsa_layers == src_kp.num_layers);
+            std.debug.assert(dqs.cfg.block_bytes == src_kp.block_bytes);
+        }
         for (0..src_kp.num_layers) |l| {
             const max_l_src = src_kp.maxLogicalBlocksForLayer(l);
             const max_l_dst = dst_kp.maxLogicalBlocksForLayer(l);
             const n_blks = @min(n_blks_needed, @min(max_l_src, max_l_dst));
             const src_row = src_kp.host_tables[l][0..max_l_src];
             const dst_row = dst_kp.host_tables[l][dst_slot_idx * max_l_dst ..][0..max_l_dst];
+            const dst_base_l: u64 = if (dst_qs_opt.*) |*dqs|
+                dqs.hostLayerVa(l)
+            else
+                dst_kp.kv_pool_slices[l].va;
             for (0..n_blks) |lb| {
                 const ps = src_row[lb];
                 const pd = dst_row[lb];
                 if (ps == KvPagerMod.TAP_NONE or pd == KvPagerMod.TAP_NONE) return error.PdLocalUnmappedKvBlock;
                 const src_va = src_kp.kv_pool_slices[l].va + @as(u64, ps) * blk_bytes;
-                const dst_va = dst_kp.kv_pool_slices[l].va + @as(u64, pd) * blk_bytes;
+                const dst_va = dst_base_l + @as(u64, pd) * blk_bytes;
                 try local_sdma.appendSeg(segs, self.allocator, dst_va, src_va, blk_bytes);
                 total_bytes += blk_bytes;
             }
@@ -532,6 +549,7 @@ pub const Qwen4PdLocalCoordinator = struct {
             total_bytes += @intCast(copy_b);
         }
 
+        local_sdma.sortAndCoalesceSegs(segs);
         return total_bytes;
     }
 
@@ -628,9 +646,14 @@ pub const Qwen4PdLocalCoordinator = struct {
             return;
         }
 
-        // Upload the newly allocated Decode block tables before activating the slot.
+        // Upload the newly allocated Decode block tables and invalidate any stale
+        // `qsa_kvstream` ring entries before activating the slot.
         for (0..self.tp_world) |r| {
             const rk = self.decode_eng.rankAt(r);
+            if (rk.qsa_kvstream.*) |*dqs| {
+                dqs.clearInRingPrefill();
+                dqs.ring_dirty = true;
+            }
             if (rk.kv_pager.*) |*kp| {
                 try kp.syncTablesToDevice(self.decode_eng.device, rk.state_arena);
             }

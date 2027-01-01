@@ -118,6 +118,33 @@ pub fn appendSeg(
     return sdma.appendCoalescedSeg(segs, allocator, dst_va, src_va, nbytes);
 }
 
+/// Sorts disjoint copy segments by `src_va` and merges adjacent `(src_va, dst_va)`
+/// runs in place. Recovers full SDMA coalescing even when LIFO block free-lists
+/// hand out reversed or fragmented KV block mappings.
+pub fn sortAndCoalesceSegs(segs: *std.ArrayList(hal.SdmaCopySeg)) void {
+    const items = segs.items;
+    if (items.len < 2) return;
+    std.mem.sort(hal.SdmaCopySeg, items, {}, struct {
+        fn lessThan(_: void, a: hal.SdmaCopySeg, b: hal.SdmaCopySeg) bool {
+            return a.src_va < b.src_va;
+        }
+    }.lessThan);
+    var out_n: usize = 0;
+    for (items) |cur| {
+        if (cur.nbytes == 0) continue;
+        if (out_n > 0) {
+            const prev = &items[out_n - 1];
+            if (prev.src_va + prev.nbytes == cur.src_va and prev.dst_va + prev.nbytes == cur.dst_va) {
+                prev.nbytes += cur.nbytes;
+                continue;
+            }
+        }
+        items[out_n] = cur;
+        out_n += 1;
+    }
+    segs.items.len = out_n;
+}
+
 test "decideRoute keeps short, image, and warm-prefix prompts on Decode" {
     try std.testing.expectEqual(RouteTarget.decode_local, decideRoute(512, 1024, 0, false));
     try std.testing.expectEqual(RouteTarget.decode_local, decideRoute(4096, 1024, 0, true));
@@ -148,4 +175,20 @@ test "appendSeg coalesces adjacent linear segments" {
     try std.testing.expectEqual(@as(usize, 2), segs.items.len);
     try std.testing.expectEqual(@as(u64, 8192), segs.items[0].nbytes);
     try std.testing.expectEqual(@as(u64, 0x8000), segs.items[1].dst_va);
+}
+
+test "sortAndCoalesceSegs merges reversed LIFO-allocated blocks into one run" {
+    const a = std.testing.allocator;
+    var segs: std.ArrayList(hal.SdmaCopySeg) = .empty;
+    defer segs.deinit(a);
+    try appendSeg(&segs, a, 0x4000, 0x2000, 4096);
+    try appendSeg(&segs, a, 0x3000, 0x1000, 4096);
+    try appendSeg(&segs, a, 0x9000, 0x8000, 2048);
+    try appendSeg(&segs, a, 0x5000, 0x3000, 4096);
+    sortAndCoalesceSegs(&segs);
+    try std.testing.expectEqual(@as(usize, 2), segs.items.len);
+    try std.testing.expectEqual(@as(u64, 0x1000), segs.items[0].src_va);
+    try std.testing.expectEqual(@as(u64, 0x3000), segs.items[0].dst_va);
+    try std.testing.expectEqual(@as(u64, 12288), segs.items[0].nbytes);
+    try std.testing.expectEqual(@as(u64, 0x8000), segs.items[1].src_va);
 }

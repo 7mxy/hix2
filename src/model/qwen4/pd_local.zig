@@ -175,6 +175,27 @@ pub const Qwen4PdLocalCoordinator = struct {
         );
         errdefer self.prefill_eng.deinit();
 
+        // Borrow `prefill_eng`'s immutable PLE RAM tables on `decode_eng` so we avoid
+        // duplicating ~20 GiB of host RAM and re-reading `ple_static` during boot.
+        // Safe because `deinit()` tears down `decode_eng` before `prefill_eng`.
+        var shared_ple_slice: ?[]types.PleShardBacking = null;
+        defer if (shared_ple_slice) |sp| allocator.free(sp);
+        var decode_cfg = opts.decode_cfg;
+        if (self.prefill_eng.w.ple_storage == .ram and self.prefill_eng.w.num_ple_layers > 0) {
+            const sp = try allocator.alloc(types.PleShardBacking, self.prefill_eng.w.num_ple_layers);
+            var pi: usize = 0;
+            for (self.prefill_eng.w.layers) |*lw| {
+                if (lw.ple) |*p| {
+                    sp[pi] = p.ngram_backing;
+                    pi += 1;
+                }
+            }
+            std.debug.assert(pi == sp.len);
+            shared_ple_slice = sp;
+            decode_cfg.shared_ple = sp;
+            decode_cfg.ple_storage = .ram;
+        }
+
         self.decode_eng = try qwen4_engine.Qwen4Engine.initFromPackTp(
             allocator,
             io,
@@ -184,7 +205,7 @@ pub const Qwen4PdLocalCoordinator = struct {
             opts.hsaco_dir,
             opts.mem_kind,
             opts.pack_path,
-            opts.decode_cfg,
+            decode_cfg,
             tp_w,
             dec_topo,
             opts.gpu_ids[tp_w .. tp_w * 2],

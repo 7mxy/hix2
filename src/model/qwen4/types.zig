@@ -186,6 +186,9 @@ pub const Qwen4EngineConfig = struct {
     spotlight_head_path: ?[]const u8 = null,
     host_embed: bool = false,
     hc_sharded_opt: ?bool = null,
+    /// Optional read-only PLE RAM views borrowed from another in-process engine
+    /// (must outlive this engine; skips re-reading/allocating `ple_static`).
+    shared_ple: ?[]const PleShardBacking = null,
     enable_megakernel: bool = true,
     kv_blocks_per_layer: usize = 0,
     max_snapshots: usize = 16,
@@ -1722,6 +1725,7 @@ pub const PleShardBacking = union(enum) {
         views: []ngram.ShardInt8View,
         i8_allocs: [][]align(64) u8,
         scale_allocs: [][]align(64) u8,
+        owns_allocs: bool = true,
     },
     disk: []ngram.ShardDiskDesc,
 };

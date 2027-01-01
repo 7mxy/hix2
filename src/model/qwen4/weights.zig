@@ -1317,6 +1317,9 @@ pub const SharedPackOptions = struct {
     /// Optional host-pinned embedding slices owned by rank 0 (`host_embed_buf == null`
     /// on peer ranks) and already granted access via `DeviceHAL.grantHostBufferAccess`.
     shared_embed: ?SharedEmbedView = null,
+    /// Optional read-only PLE RAM backing borrowed from another in-process engine
+    /// (`tp_rank == 0` only; caller guarantees owner outlives this engine).
+    shared_ple: ?[]const types.PleShardBacking = null,
 };
 
 const QuantBlobShard = union(enum) {
@@ -3488,6 +3491,60 @@ pub const Qwen4Weights = struct {
         return try expert_pager.hi2V7LayoutFromHeader(&hdr, lut_opt, sm_len, ds_len, dz_len, ics_len);
     }
 
+    pub const StreamedHi2V7Sizes = struct {
+        pb_per_layer: []usize,
+        expert_bytes_per_layer: [][]usize,
+
+        pub fn deinit(self: *StreamedHi2V7Sizes, allocator: std.mem.Allocator) void {
+            for (self.expert_bytes_per_layer) |row| allocator.free(row);
+            allocator.free(self.expert_bytes_per_layer);
+            allocator.free(self.pb_per_layer);
+            self.* = undefined;
+        }
+    };
+
+    pub fn measureStreamedHi2V7SizesFromStream(
+        allocator: std.mem.Allocator,
+        sref: *const hix2pack.Hix2PackStream,
+        mm_opt: ?[]const u8,
+        num_layers: usize,
+        n_exp: usize,
+        tp_shard: ?Hi2V7MoeTpShard,
+    ) !?StreamedHi2V7Sizes {
+        if (num_layers == 0 or n_exp == 0) return null;
+        const pb_per_layer = try allocator.alloc(usize, num_layers);
+        errdefer allocator.free(pb_per_layer);
+        const ebl = try allocator.alloc([]usize, num_layers);
+        errdefer allocator.free(ebl);
+        var inited_layers: usize = 0;
+        errdefer for (ebl[0..inited_layers]) |row| allocator.free(row);
+        for (0..num_layers) |l| {
+            const row = try allocator.alloc(usize, n_exp);
+            ebl[l] = row;
+            inited_layers = l + 1;
+            var max_slab_l: usize = 256;
+            for (0..n_exp) |e| {
+                const l13 = (try readHi2V7ExpertSliceLayoutFromStream(sref, mm_opt, l, e, true, tp_shard)) orelse {
+                    for (ebl[0..inited_layers]) |r| allocator.free(r);
+                    allocator.free(ebl);
+                    allocator.free(pb_per_layer);
+                    return null;
+                };
+                const l2 = (try readHi2V7ExpertSliceLayoutFromStream(sref, mm_opt, l, e, false, tp_shard)) orelse {
+                    for (ebl[0..inited_layers]) |r| allocator.free(r);
+                    allocator.free(ebl);
+                    allocator.free(pb_per_layer);
+                    return null;
+                };
+                const sb = try expert_pager.computeHi2V7ExpertSlabBytes(.{ .w13 = l13, .w2 = l2 });
+                row[e] = sb;
+                max_slab_l = @max(max_slab_l, sb);
+            }
+            pb_per_layer[l] = max_slab_l;
+        }
+        return .{ .pb_per_layer = pb_per_layer, .expert_bytes_per_layer = ebl };
+    }
+
     pub fn measureStreamedHi2V7PageBytesFromStream(
         allocator: std.mem.Allocator,
         sref: *const hix2pack.Hix2PackStream,
@@ -3496,26 +3553,10 @@ pub const Qwen4Weights = struct {
         n_exp: usize,
         tp_shard: ?Hi2V7MoeTpShard,
     ) !?[]usize {
-        if (num_layers == 0 or n_exp == 0) return null;
-        const pb_per_layer = try allocator.alloc(usize, num_layers);
-        errdefer allocator.free(pb_per_layer);
-        for (0..num_layers) |l| {
-            var max_slab_l: usize = 256;
-            for (0..n_exp) |e| {
-                const l13 = (try readHi2V7ExpertSliceLayoutFromStream(sref, mm_opt, l, e, true, tp_shard)) orelse {
-                    allocator.free(pb_per_layer);
-                    return null;
-                };
-                const l2 = (try readHi2V7ExpertSliceLayoutFromStream(sref, mm_opt, l, e, false, tp_shard)) orelse {
-                    allocator.free(pb_per_layer);
-                    return null;
-                };
-                const sb = try expert_pager.computeHi2V7ExpertSlabBytes(.{ .w13 = l13, .w2 = l2 });
-                max_slab_l = @max(max_slab_l, sb);
-            }
-            pb_per_layer[l] = max_slab_l;
-        }
-        return pb_per_layer;
+        const sizes = (try measureStreamedHi2V7SizesFromStream(allocator, sref, mm_opt, num_layers, n_exp, tp_shard)) orelse return null;
+        for (sizes.expert_bytes_per_layer) |row| allocator.free(row);
+        allocator.free(sizes.expert_bytes_per_layer);
+        return sizes.pb_per_layer;
     }
 
     pub fn measureStreamedPageBytesForConfig(
@@ -3708,6 +3749,7 @@ pub const Qwen4Weights = struct {
     fn freePleBacking(allocator: std.mem.Allocator, backing: types.PleShardBacking) void {
         switch (backing) {
             .ram => |rb| {
+                if (!rb.owns_allocs) return;
                 for (rb.i8_allocs) |b| allocator.free(b);
                 for (rb.scale_allocs) |b| allocator.free(b);
                 allocator.free(rb.i8_allocs);
@@ -3864,27 +3906,31 @@ pub const Qwen4Weights = struct {
             .len = moe_sh0_plan.len,
         } else null;
         const stream_moe = offload_moe and (has_v7_experts_pack or (tp_world == 1 and mc.quant_format == .hi2_v5_0));
-        const streamed_pb_per_layer: ?[]usize = if (stream_moe) blk_pb: {
-            if (has_v7_experts_pack) {
-                break :blk_pb (try measureStreamedHi2V7PageBytesFromStream(
-                    allocator,
-                    &stream,
-                    mapped_pack,
-                    num_layers,
-                    @intCast(mc.n_routed_experts),
-                    v7_tp_shard_opt,
-                )) orelse return error.InvalidBlob;
-            }
-            break :blk_pb (try measureStreamedV5PageBytesFromStream(
+        var v7_sizes: ?StreamedHi2V7Sizes = if (stream_moe and has_v7_experts_pack)
+            (try measureStreamedHi2V7SizesFromStream(
+                allocator,
+                &stream,
+                mapped_pack,
+                num_layers,
+                @intCast(mc.n_routed_experts),
+                v7_tp_shard_opt,
+            )) orelse return error.InvalidBlob
+        else
+            null;
+        defer if (v7_sizes) |*s| s.deinit(allocator);
+        const streamed_v5_pb: ?[]usize = if (stream_moe and !has_v7_experts_pack)
+            (try measureStreamedV5PageBytesFromStream(
                 allocator,
                 &stream,
                 mapped_pack,
                 num_layers,
                 @intCast(mc.n_routed_experts),
                 blob_ext,
-            )) orelse return error.InvalidBlob;
-        } else null;
-        defer if (streamed_pb_per_layer) |pb| allocator.free(pb);
+            )) orelse return error.InvalidBlob
+        else
+            null;
+        defer if (streamed_v5_pb) |pb| allocator.free(pb);
+        const streamed_pb_per_layer: ?[]usize = if (v7_sizes) |s| s.pb_per_layer else streamed_v5_pb;
 
         const pager_cfg_plan = expert_pager.MoeOffloadConfig{
             .dev_idx = dev_idx,
@@ -3898,6 +3944,7 @@ pub const Qwen4Weights = struct {
             .ssd_offload = cfg.moe_ssd_offload,
             .non_inclusive = cfg.moe_non_inclusive,
             .min_slots_per_layer = @max(@as(usize, 1), @as(usize, @intCast(mc.allocMoeTopk()))),
+            .expert_bytes_per_layer = if (v7_sizes) |s| s.expert_bytes_per_layer else null,
             .lookahead_stage_disk = false,
         };
         const moe_planned_ram_bytes: u64 = if (!offload_moe)
@@ -4154,6 +4201,14 @@ pub const Qwen4Weights = struct {
                         .views = try allocator.alloc(ngram.ShardInt8View, 0),
                         .i8_allocs = try allocator.alloc([]align(64) u8, 0),
                         .scale_allocs = try allocator.alloc([]align(64) u8, 0),
+                    } };
+                } else if (opts.shared_ple != null and self.num_ple_layers < opts.shared_ple.?.len and opts.shared_ple.?[self.num_ple_layers] == .ram) {
+                    const rb = opts.shared_ple.?[self.num_ple_layers].ram;
+                    backing = .{ .ram = .{
+                        .views = rb.views,
+                        .i8_allocs = &.{},
+                        .scale_allocs = &.{},
+                        .owns_allocs = false,
                     } };
                 } else if (ple_mode == .ram) {
                     const sref = &(self.stream.?);

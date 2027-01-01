@@ -1208,7 +1208,11 @@ pub const Qwen4Engine = struct {
                     ctx.cfg,
                     ctx.tp_world,
                     ctx.tp_rank,
-                    .{ .shared_mmap = ctx.shared_mmap, .shared_embed = ctx.shared_embed },
+                    .{
+                        .shared_mmap = ctx.shared_mmap,
+                        .shared_embed = ctx.shared_embed,
+                        .shared_ple = if (ctx.tp_rank == 0) ctx.cfg.shared_ple else null,
+                    },
                 ) catch |e| {
                     ctx.out.err = e;
                     return;

@@ -2515,19 +2515,24 @@ pub const StepPath = enum(u8) { eager = 0, graph = 1, mega = 2 };
 pub const RankSkewSummary = struct {
     slowest_work_rank: usize = 0,
     slowest_work_ms: f64 = 0.0,
+    fastest_work_rank: usize = 0,
     fastest_work_ms: f64 = 0.0,
     work_skew_ms: f64 = 0.0,
     slowest_moe_rank: usize = 0,
     slowest_moe_ms: f64 = 0.0,
     max_ar2_rank: usize = 0,
     max_ar2_ms: f64 = 0.0,
+    min_ar2_rank: usize = 0,
     min_ar2_ms: f64 = 0.0,
     ar2_spread_ms: f64 = 0.0,
+    ar2_imbalance_pct: f64 = 0.0,
 };
 
 /// Summarizes cross-rank work skew and `ar2` barrier wait imbalance from
 /// per-rank phase timings (`buckets 0..11` = pre-`ar2` work, `8..11` = MoE,
-/// `12` = `ar2` barrier wait). Zero-allocation and safe for any rank count.
+/// `12` = `ar2` barrier wait). `min_ar2_ms` isolates shared collective body
+/// time while `ar2_spread_ms` / `ar2_imbalance_pct` measure barrier wait skew.
+/// Zero-allocation and safe for any rank count.
 pub fn computeRankSkewSummary(rank_ms: []const [PROF_BUCKET_COUNT]f64) RankSkewSummary {
     if (rank_ms.len == 0) return .{};
     var out: RankSkewSummary = .{};
@@ -2542,7 +2547,10 @@ pub fn computeRankSkewSummary(rank_ms: []const [PROF_BUCKET_COUNT]f64) RankSkewS
             out.slowest_work_ms = work;
             out.slowest_work_rank = ri;
         }
-        if (work < min_work) min_work = work;
+        if (ri == 0 or work < min_work) {
+            min_work = work;
+            out.fastest_work_rank = ri;
+        }
         if (ri == 0 or moe > out.slowest_moe_ms) {
             out.slowest_moe_ms = moe;
             out.slowest_moe_rank = ri;
@@ -2551,13 +2559,25 @@ pub fn computeRankSkewSummary(rank_ms: []const [PROF_BUCKET_COUNT]f64) RankSkewS
             out.max_ar2_ms = ar2;
             out.max_ar2_rank = ri;
         }
-        if (ar2 < min_ar2) min_ar2 = ar2;
+        if (ri == 0 or ar2 < min_ar2) {
+            min_ar2 = ar2;
+            out.min_ar2_rank = ri;
+        }
     }
     out.fastest_work_ms = if (std.math.isFinite(min_work)) min_work else 0.0;
     out.work_skew_ms = @max(0.0, out.slowest_work_ms - out.fastest_work_ms);
     out.min_ar2_ms = if (std.math.isFinite(min_ar2)) min_ar2 else 0.0;
     out.ar2_spread_ms = @max(0.0, out.max_ar2_ms - out.min_ar2_ms);
+    out.ar2_imbalance_pct = if (out.max_ar2_ms > 0.0) out.ar2_spread_ms / out.max_ar2_ms * 100.0 else 0.0;
     return out;
+}
+
+/// Classifies the execution path taken by `forwardVerifyStepWithAlpha` for
+/// host profiling observability (`last_step_path`).
+pub fn classifyVerifyStepPath(mv_ok: bool, use_graph: bool, ev_fallback: bool) StepPath {
+    if (mv_ok) return .mega;
+    if (use_graph and !ev_fallback) return .graph;
+    return .eager;
 }
 
 pub const Runner = struct {
@@ -14273,8 +14293,8 @@ pub const Runner = struct {
                     }
                     if (self.ranks.len > 1) {
                         const skew = computeRankSkewSummary(all_rank_ms[0..self.ranks.len]);
-                        std.debug.print("[DSV41-PROF-RANK-SUMMARY m={d} pos={d}] slowest_work_r={d} ({d:.2}ms skew={d:.2}ms) slowest_moe_r={d} ({d:.2}ms) max_ar2_r={d} ({d:.2}ms spread={d:.2}ms)\n", .{
-                            m_tokens, start_pos, skew.slowest_work_rank, skew.slowest_work_ms, skew.work_skew_ms, skew.slowest_moe_rank, skew.slowest_moe_ms, skew.max_ar2_rank, skew.max_ar2_ms, skew.ar2_spread_ms,
+                        std.debug.print("[DSV41-PROF-RANK-SUMMARY m={d} pos={d}] slowest_work_r={d} ({d:.2}ms) fastest_work_r={d} ({d:.2}ms skew={d:.2}ms) slowest_moe_r={d} ({d:.2}ms) max_ar2_r={d} ({d:.2}ms) min_ar2_r={d} ({d:.2}ms spread={d:.2}ms imbalance={d:.1}%)\n", .{
+                            m_tokens, start_pos, skew.slowest_work_rank, skew.slowest_work_ms, skew.fastest_work_rank, skew.fastest_work_ms, skew.work_skew_ms, skew.slowest_moe_rank, skew.slowest_moe_ms, skew.max_ar2_rank, skew.max_ar2_ms, skew.min_ar2_rank, skew.min_ar2_ms, skew.ar2_spread_ms, skew.ar2_imbalance_pct,
                         });
                     }
                 }
@@ -16012,6 +16032,7 @@ pub const Runner = struct {
                 ktrace_mv_done = true;
             }
             if (mv_ok) {
+                self.last_step_path = classifyVerifyStepPath(true, use_graph, false);
                 if (out_logits_rows) |lr| {
                     const vocab_sz: usize = rk0.w.mc.vocab_size;
                     if (self.ranks.len > 1 and rk0.w.tp_plan.head_sharded) {
@@ -16094,6 +16115,7 @@ pub const Runner = struct {
                 cap_ranks = 0;
                 // Discard newly captured graph if an eviction fired mid-capture.
                 if (self.pollFitq2EvDelta() != 0) {
+                    self.last_step_path = classifyVerifyStepPath(false, use_graph, true);
                     dg.deinit(self.allocator);
                     try self.runForwardImpl(kv, tokens, start_pos, null, graph_taps, true, true, 0, async_ptr, true, null, null, false, false, null, steer_ctx, false);
                     if (self.ranks.len == 1) try self.syncRank(rk0) else try self.syncAll();
@@ -16153,7 +16175,9 @@ pub const Runner = struct {
                 self.prof_session.?.endKernelTraceStep(rk0.dev_idx, true);
                 ktrace_vg_done = true;
             }
+            self.last_step_path = classifyVerifyStepPath(false, true, false);
         } else {
+            self.last_step_path = classifyVerifyStepPath(false, false, false);
             if (self.rcfg.enforce_zero_eager_decode and self.expert_profile_sampler == null and !self.is_metal and start_pos >= 2 and tokens.len <= d7_chain.MAX_CHAIN_VERIFY_ROWS and tokens.len <= kv.window_cap) {
                 return error.EagerDecodeForbidden;
             }
@@ -18802,18 +18826,51 @@ test "computeRankSkewSummary identifies straggling MoE rank and ar2 wait spread"
     const s = computeRankSkewSummary(&ranks);
     try t.expectEqual(@as(usize, 2), s.slowest_work_rank);
     try t.expectApproxEqAbs(@as(f64, 8.0), s.slowest_work_ms, 1e-9);
+    try t.expectEqual(@as(usize, 0), s.fastest_work_rank);
     try t.expectApproxEqAbs(@as(f64, 3.0), s.fastest_work_ms, 1e-9);
     try t.expectApproxEqAbs(@as(f64, 5.0), s.work_skew_ms, 1e-9);
     try t.expectEqual(@as(usize, 2), s.slowest_moe_rank);
     try t.expectApproxEqAbs(@as(f64, 6.0), s.slowest_moe_ms, 1e-9);
     try t.expectEqual(@as(usize, 0), s.max_ar2_rank);
     try t.expectApproxEqAbs(@as(f64, 5.2), s.max_ar2_ms, 1e-9);
+    try t.expectEqual(@as(usize, 2), s.min_ar2_rank);
     try t.expectApproxEqAbs(@as(f64, 0.2), s.min_ar2_ms, 1e-9);
     try t.expectApproxEqAbs(@as(f64, 5.0), s.ar2_spread_ms, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 5.0 / 5.2 * 100.0), s.ar2_imbalance_pct, 1e-9);
+
+    // Zero ar2 time must yield 0.0% imbalance (no NaN/div-by-zero).
+    var zero_ar2: [2][PROF_BUCKET_COUNT]f64 = @splat(@splat(0.0));
+    zero_ar2[0][1] = 1.0;
+    zero_ar2[1][1] = 2.0;
+    const z = computeRankSkewSummary(&zero_ar2);
+    try t.expectEqual(@as(usize, 0), z.fastest_work_rank);
+    try t.expectEqual(@as(usize, 0), z.min_ar2_rank);
+    try t.expectApproxEqAbs(@as(f64, 0.0), z.ar2_imbalance_pct, 1e-9);
+
+    // Balanced ar2 time must yield 0.0% imbalance.
+    var bal: [2][PROF_BUCKET_COUNT]f64 = @splat(@splat(0.0));
+    bal[0][12] = 3.5;
+    bal[1][12] = 3.5;
+    const b = computeRankSkewSummary(&bal);
+    try t.expectApproxEqAbs(@as(f64, 0.0), b.ar2_spread_ms, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 0.0), b.ar2_imbalance_pct, 1e-9);
 
     const empty = computeRankSkewSummary(&.{});
     try t.expectEqual(@as(usize, 0), empty.slowest_work_rank);
+    try t.expectEqual(@as(usize, 0), empty.fastest_work_rank);
+    try t.expectEqual(@as(usize, 0), empty.min_ar2_rank);
     try t.expectApproxEqAbs(@as(f64, 0.0), empty.work_skew_ms, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 0.0), empty.ar2_imbalance_pct, 1e-9);
+}
+
+test "classifyVerifyStepPath tracks mega, graph, and eager fallback paths" {
+    const t = std.testing;
+    try t.expectEqual(StepPath.mega, classifyVerifyStepPath(true, false, false));
+    try t.expectEqual(StepPath.mega, classifyVerifyStepPath(true, true, true));
+    try t.expectEqual(StepPath.graph, classifyVerifyStepPath(false, true, false));
+    try t.expectEqual(StepPath.eager, classifyVerifyStepPath(false, true, true));
+    try t.expectEqual(StepPath.eager, classifyVerifyStepPath(false, false, false));
+    try t.expectEqual(StepPath.eager, classifyVerifyStepPath(false, false, true));
 }
 
 test "sortColdMissesHeatAsc streams coldest misses first and preserves resident prefix" {
@@ -18881,7 +18938,7 @@ test "deepseek41 Fitq2GraphKey, KvVerifyGraphSet m<=16, and patchStageGraphArgs"
     const kp: fitq2_experts.DecodeStage.KvPages = .{
         .va = .{ 0x1000, 0x2000, 0, 0x4000 },
         .generation = .{ 11, 22, 0, 44 },
-        .pages = 4,
+        .pages = .{ 4, 4, 0, 4 },
     };
     fitq2_experts.patchStageGraphArgs(std.mem.asBytes(&kv_args).ptr, .{
         .ka_off = 0,
@@ -18892,7 +18949,7 @@ test "deepseek41 Fitq2GraphKey, KvVerifyGraphSet m<=16, and patchStageGraphArgs"
     try t.expectEqual(@as(u64, 99), kv_args.loan.generation);
     try t.expectEqualSlices(u64, &kp.va, &kv_args.kv_va);
     try t.expectEqualSlices(u64, &kp.generation, &kv_args.kv_generation);
-    try t.expectEqual(@as(u32, 4), kv_args.kv_pages);
+    try t.expectEqualSlices(u8, &kp.pages, &kv_args.kv_pages);
 
     // preserve_hot encodes the dedicated (1 << 45) tag namespace.
     fitq2_experts.patchStageGraphArgs(std.mem.asBytes(&kv_args).ptr, .{
@@ -18913,5 +18970,5 @@ test "deepseek41 Fitq2GraphKey, KvVerifyGraphSet m<=16, and patchStageGraphArgs"
     try t.expectEqual(@as(u64, 100), kv_args.loan.generation);
     try t.expectEqualSlices(u64, &.{ 0, 0, 0, 0 }, &kv_args.kv_va);
     try t.expectEqualSlices(u64, &.{ 0, 0, 0, 0 }, &kv_args.kv_generation);
-    try t.expectEqual(@as(u32, 0), kv_args.kv_pages);
+    try t.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, &kv_args.kv_pages);
 }

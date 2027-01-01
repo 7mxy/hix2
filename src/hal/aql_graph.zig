@@ -227,6 +227,7 @@ pub const AqlGraph = struct {
     fallback_ops: std.ArrayList(FallbackOp) = .empty,
     uses_fallback_replay: bool = false,
     phase_marks: std.ArrayList(PhaseMark) = .empty,
+    internal_signals: std.ArrayList(hal.Signal) = .empty,
     last_is_barrier_safe: bool = true,
     has_link_gate: bool = false,
     last_ka_off: u32 = 0,
@@ -298,6 +299,7 @@ pub const AqlGraph = struct {
         self.bank_va_patches.deinit(self.allocator);
         self.fallback_ops.deinit(self.allocator);
         self.phase_marks.deinit(self.allocator);
+        self.internal_signals.deinit(self.allocator);
         self.chain_pending_done.deinit(self.allocator);
         self.chain_target_patches.deinit(self.allocator);
         if (self.chain_ctr_buf) |buf| self.device.freeMem(buf);
@@ -321,6 +323,7 @@ pub const AqlGraph = struct {
         self.bank_va_patches.clearRetainingCapacity();
         self.fallback_ops.clearRetainingCapacity();
         self.phase_marks.clearRetainingCapacity();
+        self.internal_signals.clearRetainingCapacity();
         self.last_is_barrier_safe = true;
         self.has_link_gate = false;
         self.last_ka_off = 0;
@@ -335,6 +338,32 @@ pub const AqlGraph = struct {
         self.chain_replays = 0;
         self.chain_stages_chained = 0;
         self.chain_stages_barrier = 0;
+    }
+
+    /// Records an internal cross-queue completion signal owned by this graph so
+    /// callers can re-arm all peer signals to `1` before ringing any doorbell.
+    pub fn recordInternalSignal(self: *AqlGraph, sig: hal.Signal) hal.Error!void {
+        if (sig.handle_va == 0) return;
+        for (self.internal_signals.items) |existing| {
+            if (existing.handle_va == sig.handle_va) return;
+        }
+        try self.internal_signals.append(self.allocator, sig);
+    }
+
+    /// Re-arms every internal cross-queue signal owned by this graph to `1`
+    /// with release semantics before replaying the graph.
+    pub fn resetInternalSignals(self: *const AqlGraph) void {
+        for (self.internal_signals.items) |sig| {
+            if (sig.host_ptr) |hp| {
+                @atomicStore(i64, @as(*i64, @ptrCast(@volatileCast(hp))), 1, .release);
+            }
+        }
+    }
+
+    /// Re-arms every internal cross-queue signal across a set of paired graphs
+    /// before ANY peer queue rings its doorbell, preventing waiter/signaler races.
+    pub fn resetInternalSignalsMany(graphs: []const *const AqlGraph) void {
+        for (graphs) |g| g.resetInternalSignals();
     }
 
     pub fn markPhase(self: *AqlGraph, phase_id: u8) hal.Error!void {
@@ -566,13 +595,67 @@ pub const AqlGraph = struct {
     }
 
     pub fn allocKernarg(self: *AqlGraph, size: usize) hal.Error!usize {
-        const aligned_sz = (size + 63) & ~@as(usize, 63);
-        if (self.kernarg_pos + aligned_sz > self.kernarg_cap) {
-            return error.OutOfMemory;
+        const aligned_sz = std.mem.alignForward(usize, size, 64);
+        const needed = std.math.add(usize, self.kernarg_pos, aligned_sz) catch return error.OutOfMemory;
+        if (needed > self.kernarg_cap) {
+            try self.growKernarg(needed);
         }
         const off = self.kernarg_pos;
-        self.kernarg_pos += aligned_sz;
+        self.kernarg_pos = needed;
         return off;
+    }
+
+    /// Dynamically doubles (or grows to `needed`, page-aligned) the host-pinned
+    /// kernarg arena and rebases every recorded AQL kernel dispatch packet's
+    /// `kernarg_address` (`bytes 40..48`). Barrier packets (`type != 2`) and
+    /// offset-based patch tables remain untouched.
+    fn growKernarg(self: *AqlGraph, needed: usize) hal.Error!void {
+        const max_cap: usize = (@as(usize, std.math.maxInt(u32)) + 1) & ~@as(usize, 4095);
+        if (needed > max_cap) {
+            std.debug.print("[aql-graph] kernarg exceeds u32 offset limit dev={d} pos={d} need={d} cap={d} pkts={d}\n", .{
+                self.dev_idx,
+                self.kernarg_pos,
+                needed - self.kernarg_pos,
+                self.kernarg_cap,
+                self.packets.items.len,
+            });
+            return error.OutOfMemory;
+        }
+        const doubled = std.math.mul(usize, self.kernarg_cap, 2) catch max_cap;
+        const new_cap = @min(max_cap, std.mem.alignForward(usize, @max(doubled, needed), 4096));
+        const new_buf = self.device.allocMem(self.dev_idx, new_cap, .host_pinned) catch |err| {
+            std.debug.print("[aql-graph] kernarg grow allocMem failed dev={d} old_cap={d} new_cap={d} pkts={d}: {s}\n", .{
+                self.dev_idx,
+                self.kernarg_cap,
+                new_cap,
+                self.packets.items.len,
+                @errorName(err),
+            });
+            return err;
+        };
+        const new_hp = new_buf.host_ptr orelse {
+            self.device.freeMem(new_buf);
+            return error.OutOfMemory;
+        };
+        const old_buf = self.kernarg_buf;
+        if (self.kernarg_pos > 0) {
+            const old_hp = old_buf.host_ptr orelse {
+                self.device.freeMem(new_buf);
+                return error.OutOfMemory;
+            };
+            @memcpy(new_hp[0..self.kernarg_pos], old_hp[0..self.kernarg_pos]);
+        }
+        const old_end = old_buf.va +| old_buf.size;
+        for (self.packets.items) |*pkt| {
+            if ((pkt[0] & 0xFF) != 2) continue; // HSA_PACKET_TYPE_KERNEL_DISPATCH
+            const ka_va = std.mem.readInt(u64, pkt[40..48], .little);
+            if (ka_va >= old_buf.va and ka_va < old_end) {
+                std.mem.writeInt(u64, pkt[40..48], new_buf.va + (ka_va - old_buf.va), .little);
+            }
+        }
+        self.device.freeMem(old_buf);
+        self.kernarg_buf = new_buf;
+        self.kernarg_cap = @intCast(new_buf.size);
     }
 
     pub fn recordPatch(self: *AqlGraph, seq_idx: u16, field_byte_offset: usize, kind: PatchKind) hal.Error!void {
@@ -754,7 +837,7 @@ pub const MpkStepState = extern struct {
     // Cacheline 1 (bytes 64..127): host-polled completion & termination.
     complete_seq: u64 = 0,
     done_flag: u32 = 0,
-    status: u32 = @intFromEnum(MpkStepStatus.ok),
+    status: u32 = @backingInt(MpkStepStatus.ok),
     patch_active_k_va: u64 = 0,
     reserved1: [10]u32 = @splat(0),
 };
@@ -805,15 +888,15 @@ pub fn simulateMpkStepEpilogue(
     patch_active_k: ?*u32,
 ) MpkStepStatus {
     if (state.cu_mask_full_residency == 0) {
-        state.status = @intFromEnum(MpkStepStatus.bypassed_cu_mask);
+        state.status = @backingInt(MpkStepStatus.bypassed_cu_mask);
         return .bypassed_cu_mask;
     }
     if (state.done_flag != 0) {
-        state.status = @intFromEnum(MpkStepStatus.done_already);
+        state.status = @backingInt(MpkStepStatus.done_already);
         return .done_already;
     }
     if (state.complete_seq == std.math.maxInt(u64)) {
-        state.status = @intFromEnum(MpkStepStatus.overflow);
+        state.status = @backingInt(MpkStepStatus.overflow);
         return .overflow;
     }
 
@@ -861,7 +944,7 @@ pub fn simulateMpkStepEpilogue(
     state.pos = next_pos;
     state.seq_len = next_seq_len;
     state.active_k = next_active_k;
-    state.status = @intFromEnum(status);
+    state.status = @backingInt(status);
 
     if ((state.flags & MPK_STEP_FLAG_PATCH_KERNARGS) != 0) {
         if (patch_pos) |p| p.* = next_pos;
@@ -2918,4 +3001,76 @@ test "AqlGraph.patchSlotVa and recordMpkStepEpilogue enforce residency gate and 
     try std.testing.expectEqual(@as(u64, 0x3000_0000), mock.last_state_va);
     try std.testing.expect(mock.last_opts.barrier);
     try std.testing.expectEqual(@as(?hal.FenceScope, .system), mock.last_opts.release);
+
+    // Internal cross-queue signal tracking: dedup, ignore zero handle_va, and
+    // re-arm all paired peer signals to 1 before ringing any doorbell.
+    var g2 = try AqlGraph.init(std.testing.allocator, dev, 0, 4096);
+    defer g2.deinit();
+    var routes_val: i64 = 0;
+    var gate_val: i64 = 0;
+    var weights_val: i64 = 0;
+    const routes_sig: hal.Signal = .{ .handle_va = 0x1000, .host_ptr = @ptrCast(@volatileCast(&routes_val)) };
+    const gate_sig: hal.Signal = .{ .handle_va = 0x2000, .host_ptr = @ptrCast(@volatileCast(&gate_val)) };
+    const weights_sig: hal.Signal = .{ .handle_va = 0x3000, .host_ptr = @ptrCast(@volatileCast(&weights_val)) };
+    try g.recordInternalSignal(routes_sig);
+    try g.recordInternalSignal(routes_sig);
+    try g.recordInternalSignal(.{ .handle_va = 0, .host_ptr = null });
+    try g2.recordInternalSignal(gate_sig);
+    try g2.recordInternalSignal(weights_sig);
+    try std.testing.expectEqual(@as(usize, 1), g.internal_signals.items.len);
+    try std.testing.expectEqual(@as(usize, 2), g2.internal_signals.items.len);
+    AqlGraph.resetInternalSignalsMany(&.{ &g, &g2 });
+    try std.testing.expectEqual(@as(i64, 1), routes_val);
+    try std.testing.expectEqual(@as(i64, 1), gate_val);
+    try std.testing.expectEqual(@as(i64, 1), weights_val);
+    g.reset();
+    try std.testing.expectEqual(@as(usize, 0), g.internal_signals.items.len);
+
+    // Dynamic kernarg auto-grow across >= 2 doublings preserves bytes, rebases
+    // dispatch packet kernarg_address [40..48], leaves barriers untouched, and
+    // keeps PatchSlot / BankVaPatch offsets valid.
+    var ga = try AqlGraph.init(std.testing.allocator, dev, 0, 4096);
+    defer ga.deinit();
+    const initial_cap = ga.kernarg_cap;
+    const initial_va = ga.kernarg_buf.va;
+    const off0 = try ga.allocKernarg(2048);
+    ga.last_ka_off = @intCast(off0);
+    const sentinel = [_]u8{ 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x23, 0x45, 0x67 };
+    @memcpy(ga.kernarg_buf.host_ptr.?[off0..][0..sentinel.len], &sentinel);
+    try ga.recordPatch(0, 0, .pos_u32);
+    try ga.recordBankVaPatch(16, 2, 2, .{ 0x100, 0x200, 0, 0, 0, 0, 0, 0 });
+
+    var dispatch_pkt: RawAqlPacket = @splat(0);
+    dispatch_pkt[0] = 2; // HSA_PACKET_TYPE_KERNEL_DISPATCH
+    std.mem.writeInt(u64, dispatch_pkt[40..48], initial_va + off0, .little);
+    try ga.packets.append(std.testing.allocator, dispatch_pkt);
+
+    var barrier_pkt: RawAqlPacket = @splat(0);
+    barrier_pkt[0] = 3; // HSA_PACKET_TYPE_BARRIER_AND
+    const barrier_payload: u64 = initial_va + off0;
+    std.mem.writeInt(u64, barrier_pkt[40..48], barrier_payload, .little);
+    try ga.packets.append(std.testing.allocator, barrier_pkt);
+
+    // First doubling (4096 -> 8192).
+    const off1 = try ga.allocKernarg(4096);
+    try std.testing.expectEqual(@as(usize, 2048), off1);
+    try std.testing.expect(ga.kernarg_cap >= initial_cap * 2);
+    // Second doubling (8192 -> 16384+).
+    const off2 = try ga.allocKernarg(8192);
+    try std.testing.expectEqual(@as(usize, 6144), off2);
+    try std.testing.expect(ga.kernarg_cap >= initial_cap * 4);
+    // Prior kernarg bytes copied verbatim.
+    try std.testing.expectEqualSlices(u8, &sentinel, ga.kernarg_buf.host_ptr.?[off0..][0..sentinel.len]);
+    // Dispatch packet kernarg_address rebased; barrier packet untouched.
+    try std.testing.expectEqual(
+        ga.kernarg_buf.va + off0,
+        std.mem.readInt(u64, ga.packets.items[0][40..48], .little),
+    );
+    try std.testing.expectEqual(
+        barrier_payload,
+        std.mem.readInt(u64, ga.packets.items[1][40..48], .little),
+    );
+    // Offset-based patch tables remain valid against the grown arena.
+    try std.testing.expectEqual(@as(?u64, ga.kernarg_buf.va + off0), ga.patchSlotVa(0, .pos_u32));
+    try std.testing.expectEqual(@as(u32, @intCast(off0 + 16)), ga.bank_va_patches.items[0].kernarg_off);
 }

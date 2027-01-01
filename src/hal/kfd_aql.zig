@@ -3229,7 +3229,8 @@ pub const KfdAql = struct {
 
         const acq: hal.FenceScope = opts.acquire orelse .system;
         if (q.capture_graph) |g| {
-            const rel: hal.FenceScope = opts.release orelse .none;
+            const preserve_sig = opts.preserve_signal_on_capture and signal != null;
+            const rel: hal.FenceScope = opts.release orelse (if (preserve_sig) .system else .none);
             var effective_opts = opts;
             effective_opts.barrier = g.onUnchainedDispatch(opts.barrier);
             var raw: hal.RawAqlPacket = undefined;
@@ -3240,10 +3241,15 @@ pub const KfdAql = struct {
             for (0..5) |i| {
                 pkt.dep_signal[i] = if (i < deps.len) deps[i].handle_va else 0;
             }
-            pkt.completion_signal = 0;
+            pkt.completion_signal = if (preserve_sig) signal.?.handle_va else 0;
             pkt.header = buildBarrierHeader(effective_opts, acq, rel);
             g.packets.append(g.allocator, raw) catch return error.OutOfMemory;
-            g.last_is_barrier_safe = effective_opts.barrier;
+            if (preserve_sig) {
+                try g.recordInternalSignal(signal.?.*);
+                g.last_is_barrier_safe = false;
+            } else {
+                g.last_is_barrier_safe = effective_opts.barrier;
+            }
             return;
         }
 
@@ -4604,6 +4610,142 @@ test "submitKernelEx capture clears AQL packet barrier bit under hix2_aql_chain"
             .vgpr_count = 32,
         }, .{ 1, 1, 1 }, .{ 64, 1, 1 }, 0, &args, null, .{}),
     );
+}
+
+test "KfdAql submitBarrierEx preserve_signal_on_capture retains cross-queue signal safely" {
+    const Mock = struct {
+        fn unimplDeinit(_: *anyopaque) void {}
+        fn unimplInit(_: *anyopaque, _: []const u32) hal.Error!hal.TopologyInfo {
+            return error.InvalidGpu;
+        }
+        fn allocMem(_: *anyopaque, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
+            return .{ .va = 0x1000_0000, .size = bytes, .handle = 1, .host_ptr = null, .kind = kind, .dev_idx = dev };
+        }
+        fn unimplImport(_: *anyopaque, _: u32, _: i32, _: usize) hal.Error!hal.GpuBuf {
+            return error.Unsupported;
+        }
+        fn freeMem(_: *anyopaque, _: hal.GpuBuf) void {}
+        fn unimplPeer(_: *anyopaque, _: u32, _: u32) hal.Error!void {}
+        fn unimplLoad(_: *anyopaque, _: u32, _: []const u8) hal.Error!hal.ModuleHandle {
+            return error.InvalidGpu;
+        }
+        fn unimplGetK(_: *anyopaque, _: hal.ModuleHandle, _: []const u8) hal.Error!hal.KernelDesc {
+            return error.InvalidGpu;
+        }
+        fn unimplCreateQ(_: *anyopaque, _: u32, _: hal.QueuePriority) hal.Error!hal.QueueHandle {
+            return error.InvalidGpu;
+        }
+        fn unimplDestroyQ(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn unimplSubmit(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal) hal.Error!void {}
+        fn unimplSubmitEx(_: *anyopaque, _: hal.QueueHandle, _: hal.KernelDesc, _: [3]u32, _: [3]u32, _: u32, _: []const u8, _: ?*hal.Signal, _: hal.DispatchOpts) hal.Error!void {}
+        fn unimplFlush(_: *anyopaque, _: hal.QueueHandle) void {}
+        fn unimplBarrier(_: *anyopaque, _: hal.QueueHandle, _: []const hal.Signal, _: ?*hal.Signal) hal.Error!void {}
+        fn unimplWait(_: *anyopaque, _: hal.QueueHandle, _: *hal.Signal, _: u64) hal.Error!void {}
+        fn unimplPoll(_: *anyopaque, _: *const hal.Signal) bool {
+            return true;
+        }
+        fn unimplCopyAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: usize, _: ?*hal.Signal) hal.Error!void {}
+        fn unimplCopyBatchAsync(_: *anyopaque, _: hal.QueueHandle, _: u64, _: u64, _: u32, _: ?*hal.Signal) hal.Error!void {}
+        fn copyH2D(_: *anyopaque, _: hal.GpuBuf, _: usize, _: []const u8) hal.Error!void {}
+        fn unimplCopyD2H(_: *anyopaque, _: []u8, _: hal.GpuBuf, _: usize) hal.Error!void {}
+        fn unimplAllocSig(_: *anyopaque, _: u32) hal.Error!hal.Signal {
+            return error.InvalidGpu;
+        }
+        fn unimplFreeSig(_: *anyopaque, _: u32, _: hal.Signal) void {}
+        fn simdCount(_: *anyopaque, _: u32) u32 {
+            return 80;
+        }
+        fn gfxTarget(_: *anyopaque, _: u32) u32 {
+            return 1030;
+        }
+        fn unimplBegin(_: *anyopaque, _: hal.QueueHandle, _: *hal.AqlGraph) hal.Error!void {}
+        fn unimplEnd(_: *anyopaque, _: hal.QueueHandle) hal.Error!void {}
+        fn unimplReplay(_: *anyopaque, _: hal.QueueHandle, _: *const hal.AqlGraph, _: ?*hal.Signal) hal.Error!void {}
+    };
+    var dummy: u8 = 0;
+    const vt: hal.DeviceHAL.VTable = .{
+        .deinit = Mock.unimplDeinit,
+        .initDevices = Mock.unimplInit,
+        .allocMem = Mock.allocMem,
+        .importDmabuf = Mock.unimplImport,
+        .freeMem = Mock.freeMem,
+        .enablePeerAccess = Mock.unimplPeer,
+        .loadHsaco = Mock.unimplLoad,
+        .getKernel = Mock.unimplGetK,
+        .createQueue = Mock.unimplCreateQ,
+        .destroyQueue = Mock.unimplDestroyQ,
+        .submitKernel = Mock.unimplSubmit,
+        .submitKernelEx = Mock.unimplSubmitEx,
+        .flushQueue = Mock.unimplFlush,
+        .submitBarrier = Mock.unimplBarrier,
+        .waitSignal = Mock.unimplWait,
+        .pollSignal = Mock.unimplPoll,
+        .submitCopyAsync = Mock.unimplCopyAsync,
+        .submitCopyBatchAsync = Mock.unimplCopyBatchAsync,
+        .copyH2D = Mock.copyH2D,
+        .copyD2H = Mock.unimplCopyD2H,
+        .allocSignal = Mock.unimplAllocSig,
+        .freeSignal = Mock.unimplFreeSig,
+        .simdCount = Mock.simdCount,
+        .gfxTarget = Mock.gfxTarget,
+        .beginGraphCapture = Mock.unimplBegin,
+        .endGraphCapture = Mock.unimplEnd,
+        .replayGraph = Mock.unimplReplay,
+    };
+    const dev: hal.DeviceHAL = .{ .ctx = &dummy, .vtable = &vt };
+
+    var g = try hal.AqlGraph.init(std.testing.allocator, dev, 0, 4096);
+    defer g.deinit();
+
+    var ka: KfdAql = .{ .allocator = std.testing.allocator };
+    defer ka.queues.deinit(std.testing.allocator);
+    const dummy_buf: hal.GpuBuf = .{ .va = 0, .size = 0, .handle = 0, .host_ptr = null, .kind = .host_pinned, .dev_idx = 0 };
+    var db_page: [4096]u8 align(4096) = @splat(0);
+    var db_slot: u64 = 0;
+    try ka.queues.append(std.testing.allocator, .{
+        .dev_idx = 0,
+        .queue_id = 1,
+        .ring_buf = dummy_buf,
+        .ctrl_buf = dummy_buf,
+        .eop_buf = dummy_buf,
+        .cwsr_buf = dummy_buf,
+        .kernarg_buf = dummy_buf,
+        .doorbell_page = &db_page,
+        .doorbell_ptr = @ptrCast(&db_slot),
+        .capture_graph = &g,
+    });
+    const qh: hal.QueueHandle = .{ .dev_idx = 0, .idx = 0 };
+    var dep_val: i64 = 1;
+    var out_val: i64 = 0;
+    const dep_sig: hal.Signal = .{ .handle_va = 0xAAAA_0000, .host_ptr = @ptrCast(@volatileCast(&dep_val)) };
+    var out_sig: hal.Signal = .{ .handle_va = 0xBBBB_0000, .host_ptr = @ptrCast(@volatileCast(&out_val)) };
+
+    // Default capture zeroes completion_signal and does not record internal_signals.
+    try KfdAql.submitBarrierEx(&ka, qh, &.{dep_sig}, &out_sig, .{ .barrier = true });
+    const p0: *const AqlBarrierPacket = @ptrCast(@alignCast(&g.packets.items[0]));
+    try std.testing.expectEqual(@as(u64, 0xAAAA_0000), p0.dep_signal[0]);
+    try std.testing.expectEqual(@as(u64, 0), p0.completion_signal);
+    try std.testing.expectEqual(@as(usize, 0), g.internal_signals.items.len);
+    try std.testing.expect(g.last_is_barrier_safe);
+
+    // preserve_signal_on_capture retains completion_signal, records it for pre-replay
+    // re-arming, forces last_is_barrier_safe = false, and defaults release scope to system.
+    try KfdAql.submitBarrierEx(&ka, qh, &.{dep_sig}, &out_sig, .{
+        .barrier = true,
+        .acquire = .system,
+        .preserve_signal_on_capture = true,
+    });
+    const p1: *const AqlBarrierPacket = @ptrCast(@alignCast(&g.packets.items[1]));
+    try std.testing.expectEqual(@as(u64, 0xAAAA_0000), p1.dep_signal[0]);
+    try std.testing.expectEqual(@as(u64, 0xBBBB_0000), p1.completion_signal);
+    try std.testing.expectEqual(@as(usize, 1), g.internal_signals.items.len);
+    try std.testing.expectEqual(@as(u64, 0xBBBB_0000), g.internal_signals.items[0].handle_va);
+    try std.testing.expect(!g.last_is_barrier_safe);
+    const rel_scope = (p1.header >> HSA_PACKET_HEADER_SCRELEASE_SHIFT) & 3;
+    try std.testing.expectEqual(HSA_FENCE_SCOPE_SYSTEM, rel_scope);
+
+    hal.AqlGraph.resetInternalSignalsMany(&.{&g});
+    try std.testing.expectEqual(@as(i64, 1), out_val);
 }
 
 test "createSdmaQueueWithIoctl selects engine_id on KFD >= 1.17 and falls back cleanly on KFD < 1.17" {

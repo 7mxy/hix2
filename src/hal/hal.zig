@@ -301,6 +301,7 @@ pub const DispatchOpts = struct {
     release: ?FenceScope = null,
     flush_doorbell: bool = false,
     suppress_doorbell: bool = false,
+    preserve_signal_on_capture: bool = false,
     aql_chain: ?AqlChainDispatch = null,
 };
 

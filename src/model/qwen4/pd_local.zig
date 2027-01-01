@@ -416,18 +416,25 @@ pub const Qwen4PdLocalCoordinator = struct {
         return self.decode_eng.cancelRequest(req_id);
     }
 
-    pub fn step(self: *Qwen4PdLocalCoordinator) !bool {
-        var did_work = false;
-
-        // 1. Poll any in-flight hardware SDMA P2P transfer (non-blocking ~10 ns).
+    fn pollHandoffDone(self: *Qwen4PdLocalCoordinator) !bool {
         if (self.handoff_inflight) |*inf| {
             if (self.allPairsDone()) {
                 const done_ns = util.nowNs() - inf.submit_ns;
                 const done_ns_u64: u64 = @intCast(@max(@as(i128, 0), done_ns));
                 try self.finalizeHandoff(inf, done_ns_u64);
                 self.handoff_inflight = null;
-                did_work = true;
+                return true;
             }
+        }
+        return false;
+    }
+
+    pub fn step(self: *Qwen4PdLocalCoordinator) !bool {
+        var did_work = false;
+
+        // 1. Poll any in-flight hardware SDMA P2P transfer (non-blocking ~10 ns).
+        if (try self.pollHandoffDone()) {
+            did_work = true;
         }
 
         // 2. If SDMA lane is idle and Prefill has a ready slot, reserve a Decode slot
@@ -456,6 +463,12 @@ pub const Qwen4PdLocalCoordinator = struct {
 
         // 3. Advance Decode independently — zero stall from in-flight Prefill or SDMA.
         if (try self.decode_eng.step()) {
+            did_work = true;
+        }
+
+        // 4. Reap SDMA transfers that completed during `decode_eng.step()` immediately
+        //    so Prefill is released without waiting for another HTTP/decode cycle.
+        if (try self.pollHandoffDone()) {
             did_work = true;
         }
         return did_work;

@@ -4850,4 +4850,38 @@ pub fn build(b: *std.Build) void {
     test_pd_step.dependOn(&b.addRunArtifact(pd_registry_tests).step);
     test_pd_step.dependOn(&b.addRunArtifact(pd_local_sdma_tests).step);
     test_pd_step.dependOn(&b.addRunArtifact(router_tests).step);
+
+    const bench_cold_v7_mod = b.createModule(.{
+        .root_source_file = b.path("src/cpu/cold_expert_v7.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "codebooks", .module = codebooks_mod },
+            .{ .name = "util", .module = util_mod },
+        },
+    });
+    const bench_hybrid_deque_mod = b.createModule(.{
+        .root_source_file = b.path("src/cpu/hybrid_deque.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const bench_cpu_tail_fitq2 = b.addExecutable(.{
+        .name = "bench_cpu_tail_fitq2",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/bench_cpu_tail_fitq2.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "cold_v7", .module = bench_cold_v7_mod },
+                .{ .name = "hybrid_deque", .module = bench_hybrid_deque_mod },
+                .{ .name = "util", .module = util_mod },
+            },
+        }),
+    });
+    bench_cpu_tail_fitq2.use_llvm = true;
+    const bench_cpu_tail_fitq2_install = b.addInstallArtifact(bench_cpu_tail_fitq2, .{});
+    const bench_cpu_tail_fitq2_step = b.step("bench-cpu-tail-fitq2", "Build standalone FITQ 2.0 batched CPU cold-expert microbench");
+    bench_cpu_tail_fitq2_step.dependOn(&bench_cpu_tail_fitq2_install.step);
 }

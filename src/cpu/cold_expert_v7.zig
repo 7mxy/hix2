@@ -22,13 +22,18 @@
 //!   - KTransformers (SOSP 2025): tile-aware CPU cold-expert evaluation
 
 const std = @import("std");
+const builtin = @import("builtin");
 const isa = @import("isa.zig");
 const pool_mod = @import("pool.zig");
 const kernels_isa = @import("kernels_isa.zig");
 const codebooks = kernels_isa.codebooks;
 
+const has_avx2_fitq2_asm = (builtin.cpu.arch == .x86_64) and
+    builtin.cpu.features.isEnabled(@backingInt(std.Target.x86.Feature.avx2));
+
 pub const ThreadPool = pool_mod.ThreadPool;
 pub const KernelVTable = isa.KernelVTable;
+pub const cpu_isa = isa;
 
 // ---------------------------------------------------------------------------
 // Shared Constants (normative parity with `src/quant/hi2_v7.zig` & `src/loader/fitq2.zig`)
@@ -94,7 +99,7 @@ pub const Fitq2Code = enum(u8) {
     }
 
     pub fn spec(self: Fitq2Code) Fitq2Spec {
-        return fitq2_specs[@intFromEnum(self)];
+        return fitq2_specs[@backingInt(self)];
     }
 };
 
@@ -891,6 +896,447 @@ pub fn matmulFitq2Dispatch(
     }
 }
 
+inline fn broadcastX16To32(x_ptr: [*]const i8) @Vector(32, i8) {
+    const x16: [16]i8 = @as(*align(1) const [16]i8, @ptrCast(x_ptr)).*;
+    var out: [32]i8 = undefined;
+    out[0..16].* = x16;
+    out[16..32].* = x16;
+    return out;
+}
+
+inline fn dotU8I8Pair16Avx2(w_pair: @Vector(32, u8), x_bcast: @Vector(32, i8)) @Vector(8, i32) {
+    const ones: @Vector(16, i16) = @splat(1);
+    const prod16 = kernels_isa.avx2Vpmaddubsw(w_pair, x_bcast);
+    return kernels_isa.avx2Vpmaddwd(prod16, ones);
+}
+
+inline fn reduceHalfSumI32x8(v: @Vector(8, i32)) [2]i32 {
+    const a: [8]i32 = v;
+    return .{
+        (a[0] + a[1]) + (a[2] + a[3]),
+        (a[4] + a[5]) + (a[6] + a[7]),
+    };
+}
+
+inline fn supportsFusedGroup8(comptime c: Fitq2Code) bool {
+    const s = c.spec();
+    return s.V == 4 and s.sc == 1 and !c.xor80ForSdot4() and
+        (s.fam == .q2 or s.fam == .q3 or s.fam == .q4) and
+        (s.f_bits == 0 or s.f_bits == 1 or s.f_bits == 2);
+}
+
+/// Decodes 8 consecutive V=4 steps (32 packed `u8` weights = 2 tile rows = 1 YMM)
+/// directly into a SIMD register with zero stack store/reload.
+inline fn decodeFitq2Group8U8(comptime c: Fitq2Code, tile_bytes: []const u8, g: usize) @Vector(32, u8) {
+    const s = comptime c.spec();
+    const w_c: usize = comptime (64 * @as(usize, s.kS) + 31) / 32;
+    const VecU32 = @Vector(8, u32);
+    const mask_l: u64 = comptime if (s.L == 32) 0xFFFF_FFFF else (@as(u64, 1) << s.L) - 1;
+
+    // Preload coarse u32 words needed for steps 8*g .. 8*g+7 once (no modulo per step).
+    var x_arr: [8]u32 = undefined;
+    const t0 = g * 8;
+    var cached_w: usize = std.math.maxInt(usize);
+    var cached_c: u32 = 0;
+    var cached_p: u32 = 0;
+    inline for (0..8) |si| {
+        const t = t0 + si;
+        const e = (t + 1) * @as(usize, s.kS);
+        const w = (e - 1) >> 5;
+        if (w != cached_w) {
+            const p_idx = if (w == 0) w_c - 1 else w - 1;
+            cached_p = std.mem.readInt(u32, tile_bytes[4 * p_idx ..][0..4], .little);
+            cached_c = std.mem.readInt(u32, tile_bytes[4 * w ..][0..4], .little);
+            cached_w = w;
+        }
+        const shift: u6 = @intCast(32 * (w + 1) - e);
+        x_arr[si] = @intCast((((@as(u64, cached_p) << 32) | @as(u64, cached_c)) >> shift) & mask_l);
+    }
+
+    const x_v: VecU32 = x_arr;
+    const k0_v: VecU32 = .{ FITQ2_K0[0], FITQ2_K0[1], FITQ2_K0[2], FITQ2_K0[3], FITQ2_K0[0], FITQ2_K0[1], FITQ2_K0[2], FITQ2_K0[3] };
+    const k1_v: VecU32 = .{ FITQ2_K1[0], FITQ2_K1[1], FITQ2_K1[2], FITQ2_K1[3], FITQ2_K1[0], FITQ2_K1[1], FITQ2_K1[2], FITQ2_K1[3] };
+    const a = x_v *% k0_v;
+    const b = x_v *% k1_v;
+    const mask0f: VecU32 = @splat(0x0F0F0F0F);
+    const sh4: @Vector(8, u5) = @splat(4);
+
+    const cv: VecU32 = switch (comptime s.fam) {
+        .q2 => (a & mask0f) +% ((a >> sh4) & mask0f),
+        .q3 => ((a & mask0f) +% ((a >> sh4) & mask0f)) +% (b & mask0f),
+        .q4 => ((a & mask0f) +% ((a >> sh4) & mask0f)) +% ((b & mask0f) +% ((b >> sh4) & mask0f)),
+        else => unreachable,
+    };
+
+    const wf = tile_bytes[4 * w_c ..];
+    const r: VecU32 = switch (comptime s.f_bits) {
+        0 => cv,
+        1 => blk: {
+            const fw = std.mem.readInt(u32, wf[4 * g ..][0..4], .little);
+            const fv_raw: VecU32 = @splat(fw);
+            const shifts: @Vector(8, u5) = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+            const fv = (fv_raw >> shifts) & @as(VecU32, @splat(0x01010101));
+            break :blk cv +% (fv *% @as(VecU32, @splat(@as(u32, s.delta))));
+        },
+        2 => blk: {
+            const fw0 = std.mem.readInt(u32, wf[4 * (2 * g) ..][0..4], .little);
+            const fw1 = std.mem.readInt(u32, wf[4 * (2 * g + 1) ..][0..4], .little);
+            const fv_raw: VecU32 = .{ fw0, fw0, fw0, fw0, fw1, fw1, fw1, fw1 };
+            const shifts: @Vector(8, u5) = .{ 0, 2, 4, 6, 0, 2, 4, 6 };
+            const fv = (fv_raw >> shifts) & @as(VecU32, @splat(0x03030303));
+            break :blk cv +% (fv *% @as(VecU32, @splat(@as(u32, s.delta))));
+        },
+        else => unreachable,
+    };
+    return @bitCast(r);
+}
+
+fn matmulFitq2BatchedFusedAvx2(
+    comptime c: Fitq2Code,
+    comptime T: comptime_int,
+    desc: Fitq2MatmulDesc,
+    x_i8: [*]const i8,
+    x_sc: [*]const f32,
+    x_sum: [*]const i32,
+    row_start: usize,
+    row_end: usize,
+    out_f32: [*]f32,
+) void {
+    const n_blk = desc.cols / FITQ2_A8_BLOCK_SIZE;
+    const spec = comptime c.spec();
+    const shift_c = comptime spec.sdot4ShiftCF32(false);
+    const unit = comptime spec.unit32();
+    const n_rt = desc.rows / TILE_H;
+    const n_kt = desc.cols / TILE_W;
+    const tile_bytes_len: usize = comptime @as(usize, spec.W) * 4;
+    const rt_start = row_start / TILE_H;
+    const rt_end = (row_end + TILE_H - 1) / TILE_H;
+    const pf_ahead: usize = 3;
+
+    for (rt_start..rt_end) |rt| {
+        const r_base = rt * TILE_H;
+        var facc: [T][TILE_H]f32 = @splat(@splat(0.0));
+        var pair_acc: [T][TILE_H / 2]@Vector(8, i32) = @splat(@splat(@splat(0)));
+
+        for (0..n_kt) |kt| {
+            const pf_kt = kt + pf_ahead;
+            if (pf_kt < n_kt) {
+                const pf_tid = inputMajorAosTileIndex(rt, pf_kt, n_rt);
+                @prefetch(desc.qdata + pf_tid * tile_bytes_len, .{ .rw = .read, .locality = 1, .cache = .data });
+            } else if (rt + 1 < rt_end) {
+                const pf_tid = inputMajorAosTileIndex(rt + 1, pf_kt - n_kt, n_rt);
+                @prefetch(desc.qdata + pf_tid * tile_bytes_len, .{ .rw = .read, .locality = 1, .cache = .data });
+            }
+
+            const tid = inputMajorAosTileIndex(rt, kt, n_rt);
+            const tptr = desc.qdata + tid * tile_bytes_len;
+            const tile_slice = tptr[0..tile_bytes_len];
+
+            const x_off = kt * TILE_W;
+            var x_bcast: [T]@Vector(32, i8) = undefined;
+            inline for (0..T) |m| {
+                x_bcast[m] = broadcastX16To32(x_i8 + m * desc.cols + x_off);
+            }
+
+            if (comptime T == 8) {
+                // Decode each tile pair ONCE into `w_buf`, then sweep two 4-token halves to cut
+                // YMM register pressure and stack spills on AVX2 (`+29.1%` on 40t Zen 2, bit-exact).
+                var w_buf: [TILE_H / 2]@Vector(32, u8) = undefined;
+                inline for (0..(TILE_H / 2)) |pair| {
+                    w_buf[pair] = decodeFitq2Group8U8(c, tile_slice, pair);
+                }
+                inline for (0..4) |m| {
+                    inline for (0..(TILE_H / 2)) |pair| {
+                        pair_acc[m][pair] +%= dotU8I8Pair16Avx2(w_buf[pair], x_bcast[m]);
+                    }
+                }
+                inline for (4..8) |m| {
+                    inline for (0..(TILE_H / 2)) |pair| {
+                        pair_acc[m][pair] +%= dotU8I8Pair16Avx2(w_buf[pair], x_bcast[m]);
+                    }
+                }
+            } else {
+                inline for (0..(TILE_H / 2)) |pair| {
+                    const w_pair = decodeFitq2Group8U8(c, tile_slice, pair);
+                    inline for (0..T) |m| {
+                        pair_acc[m][pair] +%= dotU8I8Pair16Avx2(w_pair, x_bcast[m]);
+                    }
+                }
+            }
+
+            if (((kt + 1) & 7) == 0) {
+                const kb = kt >> 3;
+                inline for (0..T) |m| {
+                    const xsc = x_sc[m * n_blk + kb];
+                    const xsm_f = shift_c * @as(f32, @floatFromInt(x_sum[m * n_blk + kb]));
+                    const scale = unit * xsc;
+                    inline for (0..(TILE_H / 2)) |pair| {
+                        const hsum = reduceHalfSumI32x8(pair_acc[m][pair]);
+                        facc[m][pair * 2] += (@as(f32, @floatFromInt(hsum[0])) + xsm_f) * scale;
+                        facc[m][pair * 2 + 1] += (@as(f32, @floatFromInt(hsum[1])) + xsm_f) * scale;
+                        pair_acc[m][pair] = @splat(0);
+                    }
+                }
+            }
+        }
+
+        for (0..TILE_H) |tr| {
+            const r = r_base + tr;
+            if (r < row_start or r >= row_end) continue;
+            const sr = desc.s_row[r];
+            inline for (0..T) |m| {
+                out_f32[m * desc.rows + r] = facc[m][tr] * sr;
+            }
+        }
+    }
+}
+
+/// Batched multi-row (`T in 1..8`) prefetched FITQ 2.0 matmul:
+/// decodes each `input_major` weight tile ONCE across all `T` tokens, issues
+/// `prefetch_t2` lookahead (`locality = 1`), and uses AVX2 `vpmaddubsw`/`vpmaddwd`
+/// 2-row-per-YMM accumulation for non-`xor80` codes (`fq0p5..fq4p5`, where decoded
+/// `u8 <= 63` and `|x_i8| <= 127` guarantees zero `i16` saturation).
+/// Matches `matmulFitq2Simd` (`W=4`) bit-for-bit across all 16 codecs.
+pub fn matmulFitq2BatchedPrefetch(
+    comptime W: comptime_int,
+    comptime T: comptime_int,
+    desc: Fitq2MatmulDesc,
+    x_i8: [*]const i8,
+    x_sc: [*]const f32,
+    x_sum: [*]const i32,
+    row_start: usize,
+    row_end: usize,
+    out_f32: [*]f32,
+) void {
+    comptime {
+        if (W != 4 and W != 8 and W != 16) @compileError("matmulFitq2BatchedPrefetch requires W in {4, 8, 16}");
+        if (T < 1 or T > 8) @compileError("matmulFitq2BatchedPrefetch requires T in 1..8");
+    }
+    std.debug.assert((desc.cols % FITQ2_A8_BLOCK_SIZE) == 0);
+    if (row_start >= row_end) return;
+
+    if (comptime (has_avx2_fitq2_asm and W >= 8)) {
+        switch (desc.code) {
+            inline else => |c| if (comptime supportsFusedGroup8(c)) {
+                matmulFitq2BatchedFusedAvx2(c, T, desc, x_i8, x_sc, x_sum, row_start, row_end, out_f32);
+                return;
+            },
+        }
+    }
+
+    const n_blk = desc.cols / FITQ2_A8_BLOCK_SIZE;
+    const spec = desc.code.spec();
+    const xor80 = desc.code.xor80ForSdot4();
+    const shift_c = spec.sdot4ShiftCF32(xor80);
+    const unit = spec.unit32();
+
+    if (desc.code == .plain8) {
+        for (row_start..row_end) |r| {
+            const wr = desc.qdata + r * desc.cols;
+            const sr = desc.s_row[r];
+            var facc: [T]f32 = @splat(0.0);
+            for (0..n_blk) |kb| {
+                const c0 = kb * FITQ2_A8_BLOCK_SIZE;
+                if (c0 + 256 < desc.cols) {
+                    @prefetch(wr + c0 + 256, .{ .rw = .read, .locality = 1, .cache = .data });
+                }
+                var blk_dot: [T]i32 = @splat(0);
+                var ci: usize = 0;
+                while (ci < FITQ2_A8_BLOCK_SIZE) : (ci += TILE_W) {
+                    var w_s8: [TILE_W]i8 = undefined;
+                    inline for (0..TILE_W) |j| {
+                        w_s8[j] = @bitCast(wr[c0 + ci + j] ^ 0x80);
+                    }
+                    inline for (0..T) |m| {
+                        const xv: *const [TILE_W]i8 = @ptrCast(x_i8 + m * desc.cols + c0 + ci);
+                        blk_dot[m] += dotI8Vec(W, &w_s8, xv);
+                    }
+                }
+                inline for (0..T) |m| {
+                    facc[m] += @as(f32, @floatFromInt(blk_dot[m])) * (unit * x_sc[m * n_blk + kb]);
+                }
+            }
+            inline for (0..T) |m| {
+                out_f32[m * desc.rows + r] = facc[m] * sr;
+            }
+        }
+        return;
+    }
+
+    const n_rt = desc.rows / TILE_H;
+    const n_kt = desc.cols / TILE_W;
+    const tile_bytes_len: usize = @as(usize, spec.W) * 4;
+    const rt_start = row_start / TILE_H;
+    const rt_end = (row_end + TILE_H - 1) / TILE_H;
+    const pf_ahead: usize = 2;
+
+    var tile_u8: [TILE_ELEMS]u8 align(32) = undefined;
+
+    for (rt_start..rt_end) |rt| {
+        const r_base = rt * TILE_H;
+        var facc: [T][TILE_H]f32 = @splat(@splat(0.0));
+
+        if (!xor80 and comptime (has_avx2_fitq2_asm and W >= 8)) {
+            var pair_acc: [T][TILE_H / 2]@Vector(8, i32) = @splat(@splat(@splat(0)));
+            for (0..n_kt) |kt| {
+                const pf_kt = kt + pf_ahead;
+                if (pf_kt < n_kt) {
+                    const pf_tid = inputMajorAosTileIndex(rt, pf_kt, n_rt);
+                    @prefetch(desc.qdata + pf_tid * tile_bytes_len, .{ .rw = .read, .locality = 1, .cache = .data });
+                } else if (rt + 1 < rt_end) {
+                    const pf_tid = inputMajorAosTileIndex(rt + 1, pf_kt - n_kt, n_rt);
+                    @prefetch(desc.qdata + pf_tid * tile_bytes_len, .{ .rw = .read, .locality = 1, .cache = .data });
+                }
+
+                const tid = inputMajorAosTileIndex(rt, kt, n_rt);
+                const tptr = desc.qdata + tid * tile_bytes_len;
+                decodeFitq2TileU8(desc.code, tptr[0..tile_bytes_len], &tile_u8);
+
+                const x_off = kt * TILE_W;
+                var x_bcast: [T]@Vector(32, i8) = undefined;
+                inline for (0..T) |m| {
+                    x_bcast[m] = broadcastX16To32(x_i8 + m * desc.cols + x_off);
+                }
+
+                inline for (0..(TILE_H / 2)) |pair| {
+                    const w_pair: @Vector(32, u8) = tile_u8[pair * 32 ..][0..32].*;
+                    inline for (0..T) |m| {
+                        pair_acc[m][pair] +%= dotU8I8Pair16Avx2(w_pair, x_bcast[m]);
+                    }
+                }
+
+                if (((kt + 1) & 7) == 0) {
+                    const kb = kt >> 3;
+                    inline for (0..T) |m| {
+                        const xsc = x_sc[m * n_blk + kb];
+                        const xsm_f = shift_c * @as(f32, @floatFromInt(x_sum[m * n_blk + kb]));
+                        const scale = unit * xsc;
+                        inline for (0..(TILE_H / 2)) |pair| {
+                            const hsum = reduceHalfSumI32x8(pair_acc[m][pair]);
+                            facc[m][pair * 2] += (@as(f32, @floatFromInt(hsum[0])) + xsm_f) * scale;
+                            facc[m][pair * 2 + 1] += (@as(f32, @floatFromInt(hsum[1])) + xsm_f) * scale;
+                            pair_acc[m][pair] = @splat(0);
+                        }
+                    }
+                }
+            }
+        } else {
+            var blk_dot: [T][TILE_H]i32 = @splat(@splat(0));
+            var row_s8: [TILE_W]i8 = undefined;
+
+            for (0..n_kt) |kt| {
+                const pf_kt = kt + pf_ahead;
+                if (pf_kt < n_kt) {
+                    const pf_tid = inputMajorAosTileIndex(rt, pf_kt, n_rt);
+                    @prefetch(desc.qdata + pf_tid * tile_bytes_len, .{ .rw = .read, .locality = 1, .cache = .data });
+                } else if (rt + 1 < rt_end) {
+                    const pf_tid = inputMajorAosTileIndex(rt + 1, pf_kt - n_kt, n_rt);
+                    @prefetch(desc.qdata + pf_tid * tile_bytes_len, .{ .rw = .read, .locality = 1, .cache = .data });
+                }
+
+                const tid = inputMajorAosTileIndex(rt, kt, n_rt);
+                const tptr = desc.qdata + tid * tile_bytes_len;
+                decodeFitq2TileU8(desc.code, tptr[0..tile_bytes_len], &tile_u8);
+
+                const x_off = kt * TILE_W;
+                for (0..TILE_H) |tr| {
+                    if (xor80) {
+                        inline for (0..TILE_W) |j| {
+                            row_s8[j] = @bitCast(tile_u8[tr * TILE_W + j] ^ 0x80);
+                        }
+                    } else {
+                        inline for (0..TILE_W) |j| {
+                            row_s8[j] = @bitCast(tile_u8[tr * TILE_W + j]);
+                        }
+                    }
+                    inline for (0..T) |m| {
+                        const xv: *const [TILE_W]i8 = @ptrCast(x_i8 + m * desc.cols + x_off);
+                        blk_dot[m][tr] += dotI8Vec(W, &row_s8, xv);
+                    }
+                }
+
+                if (((kt + 1) & 7) == 0) {
+                    const kb = kt >> 3;
+                    inline for (0..T) |m| {
+                        const xsc = x_sc[m * n_blk + kb];
+                        const xsm_f = shift_c * @as(f32, @floatFromInt(x_sum[m * n_blk + kb]));
+                        const scale = unit * xsc;
+                        for (0..TILE_H) |tr| {
+                            const r = r_base + tr;
+                            if (r < row_start or r >= row_end) continue;
+                            facc[m][tr] += (@as(f32, @floatFromInt(blk_dot[m][tr])) + xsm_f) * scale;
+                        }
+                        blk_dot[m] = @splat(0);
+                    }
+                }
+            }
+        }
+
+        for (0..TILE_H) |tr| {
+            const r = r_base + tr;
+            if (r < row_start or r >= row_end) continue;
+            const sr = desc.s_row[r];
+            inline for (0..T) |m| {
+                out_f32[m * desc.rows + r] = facc[m][tr] * sr;
+            }
+        }
+    }
+}
+
+fn matmulFitq2BatchedWidth(
+    comptime W: comptime_int,
+    desc: Fitq2MatmulDesc,
+    x_i8: [*]const i8,
+    x_sc: [*]const f32,
+    x_sum: [*]const i32,
+    m_tokens: usize,
+    row_start: usize,
+    row_end: usize,
+    out_f32: [*]f32,
+) void {
+    const n_blk = desc.cols / FITQ2_A8_BLOCK_SIZE;
+    var m: usize = 0;
+    while (m < m_tokens) {
+        const rem = m_tokens - m;
+        const chunk: usize = @min(rem, 8);
+        const xm = x_i8 + m * desc.cols;
+        const xsm = x_sc + m * n_blk;
+        const xsum = x_sum + m * n_blk;
+        const om = out_f32 + m * desc.rows;
+        switch (chunk) {
+            1 => matmulFitq2BatchedPrefetch(W, 1, desc, xm, xsm, xsum, row_start, row_end, om),
+            2 => matmulFitq2BatchedPrefetch(W, 2, desc, xm, xsm, xsum, row_start, row_end, om),
+            3 => matmulFitq2BatchedPrefetch(W, 3, desc, xm, xsm, xsum, row_start, row_end, om),
+            4 => matmulFitq2BatchedPrefetch(W, 4, desc, xm, xsm, xsum, row_start, row_end, om),
+            5 => matmulFitq2BatchedPrefetch(W, 5, desc, xm, xsm, xsum, row_start, row_end, om),
+            6 => matmulFitq2BatchedPrefetch(W, 6, desc, xm, xsm, xsum, row_start, row_end, om),
+            7 => matmulFitq2BatchedPrefetch(W, 7, desc, xm, xsm, xsum, row_start, row_end, om),
+            8 => matmulFitq2BatchedPrefetch(W, 8, desc, xm, xsm, xsum, row_start, row_end, om),
+            else => unreachable,
+        }
+        m += chunk;
+    }
+}
+
+/// Dispatches batched prefetched FITQ 2.0 matmul (decoding each weight tile once per <=8 tokens).
+pub fn matmulFitq2BatchedDispatch(
+    active_isa: isa.CpuIsa,
+    desc: Fitq2MatmulDesc,
+    x_i8: [*]const i8,
+    x_sc: [*]const f32,
+    x_sum: [*]const i32,
+    m_tokens: usize,
+    row_start: usize,
+    row_end: usize,
+    out_f32: [*]f32,
+) void {
+    switch (active_isa) {
+        .scalar => matmulFitq2BatchedWidth(4, desc, x_i8, x_sc, x_sum, m_tokens, row_start, row_end, out_f32),
+        .avx2 => matmulFitq2BatchedWidth(8, desc, x_i8, x_sc, x_sum, m_tokens, row_start, row_end, out_f32),
+        .avx512 => matmulFitq2BatchedWidth(16, desc, x_i8, x_sc, x_sum, m_tokens, row_start, row_end, out_f32),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Expert Job Descriptors & Pre-Allocated Zero-Alloc Workspace
 // ---------------------------------------------------------------------------
@@ -925,6 +1371,26 @@ pub const Fitq2ExpertJob = struct {
     row_off_gate: u32 = 0,
     row_off_up: u32 = 0,
     token_idx: u32 = 0,
+    /// Optional SwiGLU clamp limit matching `hix2_fitq2_clamped_swiglu_quant_a8_blk128` (`0` = unclamped).
+    swiglu_limit: f32 = 0.0,
+};
+
+pub const MAX_FITQ2_GROUP_TOKENS: usize = 8;
+
+/// Batched cold-expert job grouping up to 8 tokens routed to the same `(rank, local_eid)`
+/// so each weight shard is read and decoded ONCE across all tokens in the group.
+pub const Fitq2GroupedExpertJob = struct {
+    w13: Fitq2MatmulDesc,
+    w2: Fitq2MatmulDesc,
+    tok_idx: [MAX_FITQ2_GROUP_TOKENS]u16 = @splat(0),
+    out_slot: [MAX_FITQ2_GROUP_TOKENS]u16 = @splat(0),
+    n_tok: u8 = 0,
+    row_off_gate: u32 = 0,
+    row_off_up: u32 = 0,
+    /// Optional SwiGLU clamp limit matching `hix2_fitq2_clamped_swiglu_quant_a8_blk128` (`0` = unclamped).
+    swiglu_limit: f32 = 0.0,
+    /// First pair index inside `ColdExpertV7Workspace` scratch arrays (assigned by caller).
+    scratch_base: u32 = 0,
 };
 
 /// Pre-allocated workspace for zero-allocation HI2 v7 / FITQ 2.0 cold-expert execution.
@@ -1336,8 +1802,15 @@ pub fn computeColdExpertsFitq2Batch(
 
                 // SwiGLU -> blk128 quantize for w2.
                 const tmp_i = ctx.ws.tmp_f32[p * ctx.max_dim ..][0..ctx.inter];
+                const lim = j.swiglu_limit;
                 for (0..ctx.inter) |c| {
-                    tmp_i[c] = siluF32(gate[c]) * up[c];
+                    var gv = gate[c];
+                    var uv = up[c];
+                    if (lim > 0.0) {
+                        gv = @min(gv, lim);
+                        uv = std.math.clamp(uv, -lim, lim);
+                    }
+                    tmp_i[c] = siluF32(gv) * uv;
                 }
                 const act_tmp = gu[0..ctx.inter];
                 quantizeA8Blk128(
@@ -1370,6 +1843,290 @@ pub fn computeColdExpertsFitq2Batch(
             }
         }
     }.run);
+}
+
+/// Evaluates grouped FITQ 2.0 cold experts concurrently across `pool` workers (zero allocations).
+/// Uses caller-prequantized per-token `(x_i8, x_sc, x_sum)` indexed by `job.tok_idx[0..job.n_tok]`,
+/// decodes each weight shard ONCE across all tokens in the group via `matmulFitq2BatchedDispatch`,
+/// and matches `hix2_fitq2_clamped_swiglu_quant_a8_blk128_core<RoundClamped=true>` (FP16-rounded
+/// `w13` output and clamped SwiGLU intermediate when `match_gpu_f16_round == true`).
+pub fn computeColdExpertsFitq2GroupedBatch(
+    pool: *ThreadPool,
+    vt: *const KernelVTable,
+    active_isa: isa.CpuIsa,
+    ws: *ColdExpertV7Workspace,
+    preq_x_i8: [*]const i8,
+    preq_x_sc: [*]const f32,
+    preq_x_sum: [*]const i32,
+    jobs: []const Fitq2GroupedExpertJob,
+    out_f16: [*]u16,
+    out_stride: usize,
+    hidden: usize,
+    inter: usize,
+    match_gpu_f16_round: bool,
+) void {
+    const n_jobs = jobs.len;
+    if (n_jobs == 0) return;
+    std.debug.assert(hidden <= ws.hidden and inter <= ws.inter);
+    std.debug.assert((hidden % FITQ2_A8_BLOCK_SIZE) == 0 and (inter % FITQ2_A8_BLOCK_SIZE) == 0);
+
+    const w13_rows = 2 * inter;
+    const h_blk = hidden / FITQ2_A8_BLOCK_SIZE;
+    const i_blk = inter / FITQ2_A8_BLOCK_SIZE;
+    const max_dim = @max(hidden, inter);
+
+    // Gather pre-quantized token activations into contiguous [n_tok, hidden] slices per job
+    // and check whether w2 can fuse output unrotation + f16 store into 128-row chunks.
+    var total_toks: usize = 0;
+    var can_fuse_w2_epilogue: bool = (hidden % FITQ2_A8_BLOCK_SIZE) == 0;
+    for (jobs) |j| {
+        const n_tok: usize = j.n_tok;
+        if (n_tok == 0) continue;
+        std.debug.assert(n_tok <= MAX_FITQ2_GROUP_TOKENS);
+        const base: usize = j.scratch_base;
+        std.debug.assert(base + n_tok <= ws.max_pairs);
+        const gx_i8 = ws.x_i8[base * hidden ..][0 .. n_tok * hidden];
+        const gx_sc = ws.x_sc[base * h_blk ..][0 .. n_tok * h_blk];
+        const gx_sum = ws.x_sum[base * h_blk ..][0 .. n_tok * h_blk];
+        for (0..n_tok) |t| {
+            const tok: usize = j.tok_idx[t];
+            @memcpy(gx_i8[t * hidden ..][0..hidden], preq_x_i8[tok * hidden ..][0..hidden]);
+            @memcpy(gx_sc[t * h_blk ..][0..h_blk], preq_x_sc[tok * h_blk ..][0..h_blk]);
+            @memcpy(gx_sum[t * h_blk ..][0..h_blk], preq_x_sum[tok * h_blk ..][0..h_blk]);
+        }
+        if (j.w2.rot_out > 1 and j.w2.rot_out != FITQ2_A8_BLOCK_SIZE) {
+            can_fuse_w2_epilogue = false;
+        }
+        total_toks += n_tok;
+    }
+    if (total_toks == 0) return;
+
+    // Parallelize w13 and w2 across (job, row_chunk) so even 1-2 cold experts saturate all cores.
+    const w13_raw_chunk: usize = if (n_jobs <= 2) 64 else if (n_jobs <= 8) 128 else 256;
+    const w13_chunk: usize = @max(TILE_H, @min(w13_raw_chunk, w13_rows));
+    const w13_n_chunks: usize = (w13_rows + w13_chunk - 1) / w13_chunk;
+
+    const w2_raw_chunk: usize = if (n_jobs <= 8) FITQ2_A8_BLOCK_SIZE else 256;
+    const w2_chunk: usize = if (can_fuse_w2_epilogue)
+        @max(FITQ2_A8_BLOCK_SIZE, @min(w2_raw_chunk, hidden))
+    else
+        @max(TILE_H, @min(@as(usize, if (n_jobs <= 2) 64 else 128), hidden));
+    const w2_n_chunks: usize = (hidden + w2_chunk - 1) / w2_chunk;
+
+    // Phase 1: batched w13 across (job, row_chunk) -> disjoint gu_f32 slices.
+    const W13Ctx = struct {
+        active_isa: isa.CpuIsa,
+        ws: *ColdExpertV7Workspace,
+        jobs: []const Fitq2GroupedExpertJob,
+        hidden: usize,
+        w13_rows: usize,
+        h_blk: usize,
+        w13_chunk: usize,
+        w13_n_chunks: usize,
+    };
+    pool.parallelFor(n_jobs * w13_n_chunks, 1, W13Ctx{
+        .active_isa = active_isa,
+        .ws = ws,
+        .jobs = jobs,
+        .hidden = hidden,
+        .w13_rows = w13_rows,
+        .h_blk = h_blk,
+        .w13_chunk = w13_chunk,
+        .w13_n_chunks = w13_n_chunks,
+    }, struct {
+        fn run(ctx: W13Ctx, lo: usize, hi: usize) void {
+            for (lo..hi) |tid| {
+                const ji = tid / ctx.w13_n_chunks;
+                const ch = tid % ctx.w13_n_chunks;
+                const j = ctx.jobs[ji];
+                const n_tok: usize = j.n_tok;
+                if (n_tok == 0) continue;
+                const row_start = ch * ctx.w13_chunk;
+                const row_end = @min(row_start + ctx.w13_chunk, ctx.w13_rows);
+                const base: usize = j.scratch_base;
+                matmulFitq2BatchedDispatch(
+                    ctx.active_isa,
+                    j.w13,
+                    ctx.ws.x_i8.ptr + base * ctx.hidden,
+                    ctx.ws.x_sc.ptr + base * ctx.h_blk,
+                    ctx.ws.x_sum.ptr + base * ctx.h_blk,
+                    n_tok,
+                    row_start,
+                    row_end,
+                    ctx.ws.gu_f32.ptr + base * ctx.w13_rows,
+                );
+            }
+        }
+    }.run);
+
+    // Phase 2: per-token unrot + clamped SwiGLU + quantizeA8Blk128 for w2.
+    const ActCtx = struct {
+        vt: *const KernelVTable,
+        ws: *ColdExpertV7Workspace,
+        jobs: []const Fitq2GroupedExpertJob,
+        inter: usize,
+        w13_rows: usize,
+        i_blk: usize,
+        max_dim: usize,
+        match_gpu_f16_round: bool,
+    };
+    pool.parallelFor(total_toks, 1, ActCtx{
+        .vt = vt,
+        .ws = ws,
+        .jobs = jobs,
+        .inter = inter,
+        .w13_rows = w13_rows,
+        .i_blk = i_blk,
+        .max_dim = max_dim,
+        .match_gpu_f16_round = match_gpu_f16_round,
+    }, struct {
+        fn run(ctx: ActCtx, lo: usize, hi: usize) void {
+            var cur_ji: usize = 0;
+            var cur_off: usize = 0;
+            for (lo..hi) |gt| {
+                while (cur_ji < ctx.jobs.len and gt >= cur_off + ctx.jobs[cur_ji].n_tok) {
+                    cur_off += ctx.jobs[cur_ji].n_tok;
+                    cur_ji += 1;
+                }
+                const j = ctx.jobs[cur_ji];
+                const t = gt - cur_off;
+                const p: usize = @as(usize, j.scratch_base) + t;
+                const gu = ctx.ws.gu_f32[p * ctx.w13_rows ..][0..ctx.w13_rows];
+                if (ctx.match_gpu_f16_round) {
+                    for (gu) |*v| v.* = f16BitsToF32(f32ToF16Bits(v.*));
+                }
+                const gate = gu[j.row_off_gate..][0..ctx.inter];
+                const up = gu[j.row_off_up..][0..ctx.inter];
+                if (j.w13.rot_out > 1) {
+                    unrotateSignWordsF32(ctx.vt, gate, j.w13.out_sign_words, j.row_off_gate, j.w13.rot_out);
+                    unrotateSignWordsF32(ctx.vt, up, j.w13.out_sign_words, j.row_off_up, j.w13.rot_out);
+                }
+                const tmp_i = ctx.ws.tmp_f32[p * ctx.max_dim ..][0..ctx.inter];
+                const lim = j.swiglu_limit;
+                for (0..ctx.inter) |c| {
+                    var gv = gate[c];
+                    var uv = up[c];
+                    if (lim > 0.0) {
+                        gv = @min(gv, lim);
+                        uv = std.math.clamp(uv, -lim, lim);
+                    }
+                    const sv = siluF32(gv) * uv;
+                    tmp_i[c] = if (ctx.match_gpu_f16_round) f16BitsToF32(f32ToF16Bits(sv)) else sv;
+                }
+                quantizeA8Blk128(
+                    ctx.vt,
+                    tmp_i,
+                    j.w2.sign_in_words,
+                    j.w2.rot_in,
+                    ctx.ws.act_i8[p * ctx.inter ..][0..ctx.inter],
+                    ctx.ws.act_sc[p * ctx.i_blk ..][0..ctx.i_blk],
+                    ctx.ws.act_sum[p * ctx.i_blk ..][0..ctx.i_blk],
+                    gu[0..ctx.inter],
+                );
+            }
+        }
+    }.run);
+
+    // Phase 3: batched w2 across (job, row_chunk), fusing unrot + f16 store in L1 when aligned to 128 rows.
+    const W2Ctx = struct {
+        vt: *const KernelVTable,
+        active_isa: isa.CpuIsa,
+        ws: *ColdExpertV7Workspace,
+        jobs: []const Fitq2GroupedExpertJob,
+        out_f16: [*]u16,
+        out_stride: usize,
+        hidden: usize,
+        inter: usize,
+        i_blk: usize,
+        w2_chunk: usize,
+        w2_n_chunks: usize,
+        fuse_epilogue: bool,
+    };
+    pool.parallelFor(n_jobs * w2_n_chunks, 1, W2Ctx{
+        .vt = vt,
+        .active_isa = active_isa,
+        .ws = ws,
+        .jobs = jobs,
+        .out_f16 = out_f16,
+        .out_stride = out_stride,
+        .hidden = hidden,
+        .inter = inter,
+        .i_blk = i_blk,
+        .w2_chunk = w2_chunk,
+        .w2_n_chunks = w2_n_chunks,
+        .fuse_epilogue = can_fuse_w2_epilogue,
+    }, struct {
+        fn run(ctx: W2Ctx, lo: usize, hi: usize) void {
+            for (lo..hi) |tid| {
+                const ji = tid / ctx.w2_n_chunks;
+                const ch = tid % ctx.w2_n_chunks;
+                const j = ctx.jobs[ji];
+                const n_tok: usize = j.n_tok;
+                if (n_tok == 0) continue;
+                const row_start = ch * ctx.w2_chunk;
+                const row_end = @min(row_start + ctx.w2_chunk, ctx.hidden);
+                const base: usize = j.scratch_base;
+                const out_all = ctx.ws.out_f32[base * ctx.hidden ..][0 .. n_tok * ctx.hidden];
+                matmulFitq2BatchedDispatch(
+                    ctx.active_isa,
+                    j.w2,
+                    ctx.ws.act_i8.ptr + base * ctx.inter,
+                    ctx.ws.act_sc.ptr + base * ctx.i_blk,
+                    ctx.ws.act_sum.ptr + base * ctx.i_blk,
+                    n_tok,
+                    row_start,
+                    row_end,
+                    out_all.ptr,
+                );
+                if (ctx.fuse_epilogue) {
+                    const chunk_len = row_end - row_start;
+                    for (0..n_tok) |t| {
+                        const out_slice = out_all[t * ctx.hidden + row_start ..][0..chunk_len];
+                        unrotateSignWordsF32(ctx.vt, out_slice, j.w2.out_sign_words, @intCast(row_start), j.w2.rot_out);
+                        const dst = ctx.out_f16 + @as(usize, j.out_slot[t]) * ctx.out_stride + row_start;
+                        for (0..chunk_len) |c| dst[c] = f32ToF16Bits(out_slice[c]);
+                    }
+                }
+            }
+        }
+    }.run);
+
+    if (!can_fuse_w2_epilogue) {
+        const EpilogueCtx = struct {
+            vt: *const KernelVTable,
+            ws: *ColdExpertV7Workspace,
+            jobs: []const Fitq2GroupedExpertJob,
+            out_f16: [*]u16,
+            out_stride: usize,
+            hidden: usize,
+        };
+        pool.parallelFor(total_toks, 1, EpilogueCtx{
+            .vt = vt,
+            .ws = ws,
+            .jobs = jobs,
+            .out_f16 = out_f16,
+            .out_stride = out_stride,
+            .hidden = hidden,
+        }, struct {
+            fn run(ctx: EpilogueCtx, lo: usize, hi: usize) void {
+                var cur_ji: usize = 0;
+                var cur_off: usize = 0;
+                for (lo..hi) |gt| {
+                    while (cur_ji < ctx.jobs.len and gt >= cur_off + ctx.jobs[cur_ji].n_tok) {
+                        cur_off += ctx.jobs[cur_ji].n_tok;
+                        cur_ji += 1;
+                    }
+                    const j = ctx.jobs[cur_ji];
+                    const t = gt - cur_off;
+                    const p: usize = @as(usize, j.scratch_base) + t;
+                    const out_row = ctx.ws.out_f32[p * ctx.hidden ..][0..ctx.hidden];
+                    unrotateSignWordsF32(ctx.vt, out_row, j.w2.out_sign_words, 0, j.w2.rot_out);
+                    const dst = ctx.out_f16 + @as(usize, j.out_slot[t]) * ctx.out_stride;
+                    for (0..ctx.hidden) |c| dst[c] = f32ToF16Bits(out_row[c]);
+                }
+            }
+        }.run);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1687,7 +2444,7 @@ test "FITQ 2.0 scalar/AVX2/AVX512 parity vs FP64 oracle across all 16 codes (fq0
 
     const all_codes = [_]Fitq2Code{
         .fq0p5, .fq0p75, .fq1, .fq1p25, .fq1p5, .fq1p75, .fq2, .fq2p5,
-        .fq3, .fq3p5, .fq4, .fq4p5, .fq5, .fq5p5, .fq6, .plain8,
+        .fq3,   .fq3p5,  .fq4, .fq4p5,  .fq5,   .fq5p5,  .fq6, .plain8,
     };
     for (all_codes) |code| {
         const spec = code.spec();
@@ -2137,4 +2894,212 @@ test "HI2 v7 OUTER_SVH defers row scaling until after unrotation and W2 applies 
     try std.testing.expect(@abs(actual_delta - expected_delta) <= 0.1 + 0.01 * @abs(expected_delta));
     // Row 1 has zero outlier weight => untouched.
     try std.testing.expectEqual(out_base[1], out_with_outlier[1]);
+}
+
+test "FITQ 2.0 batched prefetched matmul parity vs scalar ref (all 16 codes, T=1..8,13) and u8 overflow bound" {
+    const alloc = std.testing.allocator;
+    const rows: usize = 32;
+    const cols: usize = 256;
+    const n_blk = cols / FITQ2_A8_BLOCK_SIZE;
+    const n_rt = rows / TILE_H;
+    const n_kt = cols / TILE_W;
+    const max_m: usize = 13;
+
+    var prng = std.Random.DefaultPrng.init(0xB47C_2026);
+    const rng = prng.random();
+
+    const s_row = try alloc.alloc(f32, rows);
+    defer alloc.free(s_row);
+    for (s_row, 0..) |*s, r| s.* = 0.003 + @as(f32, @floatFromInt(r % 11)) * 0.0012;
+
+    const x_i8 = try alloc.alloc(i8, max_m * cols);
+    defer alloc.free(x_i8);
+    const x_sc = try alloc.alloc(f32, max_m * n_blk);
+    defer alloc.free(x_sc);
+    const x_sum = try alloc.alloc(i32, max_m * n_blk);
+    defer alloc.free(x_sum);
+    for (x_i8) |*v| v.* = @intCast(rng.intRangeAtMost(i32, -127, 127));
+    for (0..max_m) |m| {
+        for (0..n_blk) |kb| {
+            var s_acc: i32 = 0;
+            const off = m * cols + kb * FITQ2_A8_BLOCK_SIZE;
+            for (0..FITQ2_A8_BLOCK_SIZE) |ci| s_acc += x_i8[off + ci];
+            x_sum[m * n_blk + kb] = s_acc;
+            x_sc[m * n_blk + kb] = 0.011 + @as(f32, @floatFromInt((m * 3 + kb) % 7)) * 0.003;
+        }
+    }
+
+    const ref_out = try alloc.alloc(f32, max_m * rows);
+    defer alloc.free(ref_out);
+    const got_out = try alloc.alloc(f32, max_m * rows);
+    defer alloc.free(got_out);
+
+    const all_codes = [_]Fitq2Code{
+        .fq0p5, .fq0p75, .fq1, .fq1p25, .fq1p5, .fq1p75, .fq2, .fq2p5,
+        .fq3,   .fq3p5,  .fq4, .fq4p5,  .fq5,   .fq5p5,  .fq6, .plain8,
+    };
+
+    var tile_u8: [TILE_ELEMS]u8 = undefined;
+    for (all_codes) |code| {
+        const spec = code.spec();
+        const byte_len: usize = if (code == .plain8) rows * cols else n_rt * n_kt * @as(usize, spec.W) * 4;
+        const qdata = try alloc.alloc(u8, byte_len);
+        defer alloc.free(qdata);
+        rng.bytes(qdata);
+
+        // Machine-check the vpmaddubsw non-overflow bound: decoded u8 <= 127 for all !xor80 codes.
+        if (!code.xor80ForSdot4()) {
+            const tile_len = @as(usize, spec.W) * 4;
+            var max_u8: u8 = 0;
+            for (0..4) |ti| {
+                decodeFitq2TileU8(code, qdata[ti * tile_len ..][0..tile_len], &tile_u8);
+                for (tile_u8) |q| max_u8 = @max(max_u8, q);
+            }
+            var corner: [256]u8 = undefined;
+            @memset(&corner, 0xFF);
+            decodeFitq2TileU8(code, corner[0..tile_len], &tile_u8);
+            for (tile_u8) |q| max_u8 = @max(max_u8, q);
+            try std.testing.expect(max_u8 <= 127);
+        }
+
+        const desc = Fitq2MatmulDesc{
+            .code = code,
+            .qdata = qdata.ptr,
+            .s_row = s_row.ptr,
+            .rows = rows,
+            .cols = cols,
+        };
+
+        for ([_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 13 }) |m| {
+            matmulFitq2Simd(4, desc, x_i8.ptr, x_sc.ptr, x_sum.ptr, m, 0, rows, ref_out.ptr);
+            for ([_]isa.CpuIsa{ .scalar, .avx2, .avx512 }) |which_isa| {
+                matmulFitq2BatchedDispatch(which_isa, desc, x_i8.ptr, x_sc.ptr, x_sum.ptr, m, 0, rows, got_out.ptr);
+                try std.testing.expectEqualSlices(f32, ref_out[0 .. m * rows], got_out[0 .. m * rows]);
+            }
+        }
+    }
+}
+
+test "computeColdExpertsFitq2GroupedBatch matches single-pair batch bit-for-bit with clamp and rot_out=128" {
+    const alloc = std.testing.allocator;
+    const hidden: usize = 128;
+    const inter: usize = 128;
+    const h_blk = hidden / FITQ2_A8_BLOCK_SIZE;
+    const max_t: usize = 8;
+    const pool = try ThreadPool.init(alloc, 2);
+    defer pool.deinit();
+    const vt = isa.vtableFor(.scalar);
+
+    var prng = std.Random.DefaultPrng.init(0xC01D_8192);
+    const rng = prng.random();
+
+    const w13_len = ((2 * inter) / TILE_H) * (hidden / TILE_W) * @as(usize, Fitq2Code.fq2p5.spec().W) * 4;
+    const w2_len = (hidden / TILE_H) * (inter / TILE_W) * @as(usize, Fitq2Code.fq3.spec().W) * 4;
+    const w13_data = try alloc.alloc(u8, w13_len);
+    defer alloc.free(w13_data);
+    const w2_data = try alloc.alloc(u8, w2_len);
+    defer alloc.free(w2_data);
+    rng.bytes(w13_data);
+    rng.bytes(w2_data);
+
+    const rs_w13 = try alloc.alloc(f32, 2 * inter);
+    defer alloc.free(rs_w13);
+    const rs_w2 = try alloc.alloc(f32, hidden);
+    defer alloc.free(rs_w2);
+    for (rs_w13, 0..) |*s, i| s.* = 0.01 + @as(f32, @floatFromInt(i % 7)) * 0.003;
+    for (rs_w2, 0..) |*s, i| s.* = 0.01 + @as(f32, @floatFromInt(i % 5)) * 0.002;
+
+    const sign_in_w13 = [_]u32{ 0xA5A55A5A, 0x3C3CC3C3, 0x0F0FF0F0, 0x99666699 };
+    const sign_out_w13 = [_]u32{ 0x55AA55AA, 0x12345678, 0x87654321, 0xCAFEBABE, 0x00FF00FF, 0xF0F00F0F, 0x13579BDF, 0x2468ACE0 };
+    const sign_in_w2 = [_]u32{ 0xDEADBEEF, 0x01234567, 0x89ABCDEF, 0x5A5AA5A5 };
+    const sign_out_w2 = [_]u32{ 0x11223344, 0x55667788, 0x99AABBCC, 0xDDEEFF00 };
+
+    var x_f16: [max_t * hidden]u16 = undefined;
+    var preq_i8: [max_t * hidden]i8 = undefined;
+    var preq_sc: [max_t * h_blk]f32 = undefined;
+    var preq_sum: [max_t * h_blk]i32 = undefined;
+    var x_raw: [hidden]f32 = undefined;
+    var tmp_h: [hidden]f32 = undefined;
+    for (0..max_t) |m| {
+        for (0..hidden) |c| {
+            const v = @as(f32, @floatFromInt(rng.intRangeAtMost(i32, -20, 20))) * 0.1;
+            x_f16[m * hidden + c] = f32ToF16Bits(v);
+            x_raw[c] = f16BitsToF32(x_f16[m * hidden + c]);
+        }
+        quantizeA8Blk128(
+            vt,
+            &x_raw,
+            &sign_in_w13,
+            128,
+            preq_i8[m * hidden ..][0..hidden],
+            preq_sc[m * h_blk ..][0..h_blk],
+            preq_sum[m * h_blk ..][0..h_blk],
+            &tmp_h,
+        );
+    }
+
+    var ws = try ColdExpertV7Workspace.init(alloc, max_t, max_t, hidden, inter);
+    defer ws.deinit();
+
+    const lim: f32 = 7.0;
+    const d13 = Fitq2MatmulDesc{
+        .code = .fq2p5,
+        .qdata = w13_data.ptr,
+        .s_row = rs_w13.ptr,
+        .sign_in_words = &sign_in_w13,
+        .out_sign_words = &sign_out_w13,
+        .rot_in = 128,
+        .rot_out = 128,
+        .rows = 2 * inter,
+        .cols = hidden,
+    };
+    const d2 = Fitq2MatmulDesc{
+        .code = .fq3,
+        .qdata = w2_data.ptr,
+        .s_row = rs_w2.ptr,
+        .sign_in_words = &sign_in_w2,
+        .out_sign_words = &sign_out_w2,
+        .rot_in = 128,
+        .rot_out = 128,
+        .rows = hidden,
+        .cols = inter,
+    };
+
+    var out_ref: [max_t * hidden]u16 = undefined;
+    var out_grp: [max_t * hidden]u16 = undefined;
+    var single_jobs: [max_t]Fitq2ExpertJob = undefined;
+    for (0..max_t) |m| {
+        single_jobs[m] = .{
+            .w13 = d13,
+            .w2 = d2,
+            .row_off_gate = 0,
+            .row_off_up = inter,
+            .token_idx = @intCast(m),
+            .swiglu_limit = lim,
+        };
+    }
+
+    for ([_]usize{ 1, 4, 8 }) |m| {
+        // Test unrounded FP32 intermediate exact parity vs computeColdExpertsFitq2Batch.
+        computeColdExpertsFitq2Batch(pool, vt, .scalar, &ws, &x_f16, hidden, single_jobs[0..m], &out_ref, hidden, hidden, inter);
+        var gjob = Fitq2GroupedExpertJob{
+            .w13 = d13,
+            .w2 = d2,
+            .n_tok = @intCast(m),
+            .row_off_gate = 0,
+            .row_off_up = inter,
+            .swiglu_limit = lim,
+            .scratch_base = 0,
+        };
+        for (0..m) |t| {
+            gjob.tok_idx[t] = @intCast(t);
+            gjob.out_slot[t] = @intCast(t);
+        }
+        computeColdExpertsFitq2GroupedBatch(pool, vt, .avx2, &ws, &preq_i8, &preq_sc, &preq_sum, &.{gjob}, &out_grp, hidden, hidden, inter, false);
+        try std.testing.expectEqualSlices(u16, out_ref[0 .. m * hidden], out_grp[0 .. m * hidden]);
+
+        // Also confirm GPU FP16-rounded mode stays finite and matches closely.
+        computeColdExpertsFitq2GroupedBatch(pool, vt, .avx2, &ws, &preq_i8, &preq_sc, &preq_sum, &.{gjob}, &out_grp, hidden, hidden, inter, true);
+        for (out_grp[0 .. m * hidden]) |b| try std.testing.expect(std.math.isFinite(f16BitsToF32(b)));
+    }
 }

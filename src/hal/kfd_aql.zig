@@ -2131,6 +2131,7 @@ pub const KfdAql = struct {
         zero_host: bool,
         kind: hal.MemKind,
         allow_small_bar_fallback: bool,
+        read_only_host: bool,
     ) hal.Error!hal.GpuBuf {
         const d = self.devs[dev];
         var do_mmap = map_drm;
@@ -2179,17 +2180,18 @@ pub const KfdAql = struct {
 
         var host_ptr: ?[*]u8 = if (mmap_off_in != 0) @ptrFromInt(va) else null;
         if (do_mmap) {
+            const prot: linux.PROT = if (read_only_host) .{ .READ = true } else .{ .READ = true, .WRITE = true };
             const m_rc = linux.mmap(
                 @ptrFromInt(va),
                 aligned,
-                .{ .READ = true, .WRITE = true },
+                prot,
                 .{ .TYPE = .SHARED, .FIXED = true },
                 d.drm_fd,
                 @bitCast(args.mmap_offset),
             );
             if (linux.errno(m_rc) != .SUCCESS) return error.MmapFailed;
             host_ptr = @ptrFromInt(m_rc);
-            if (zero_host) @memset(host_ptr.?[0..aligned], 0);
+            if (zero_host and !read_only_host) @memset(host_ptr.?[0..aligned], 0);
         }
 
         return .{
@@ -2212,7 +2214,9 @@ pub const KfdAql = struct {
             KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE |
             (if (!gpu_cached) (KFD_IOC_ALLOC_MEM_FLAGS_COHERENT | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED) else 0);
         const kind: hal.MemKind = if (gpu_cached) .host_gpu_cached else .host_pinned;
-        return self.allocKfdGpuBuf(dev, va, aligned, flags, 0, !gpu_cached, !gpu_cached, kind, false);
+        // Map gpu_cached GTT BOs read-only on host so immutable weights remain CPU-readable
+        // without risking non-coherent CPU writes; copyH2D routes gpu_cached via GPU blit.
+        return self.allocKfdGpuBuf(dev, va, aligned, flags, 0, true, !gpu_cached, kind, false, gpu_cached);
     }
 
     fn allocMemInternal(self: *KfdAql, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
@@ -2237,7 +2241,7 @@ pub const KfdAql = struct {
             flags |= KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC;
             want_bar = true;
         }
-        return self.allocKfdGpuBuf(dev, va, aligned, flags, 0, want_bar, false, kind, want_bar);
+        return self.allocKfdGpuBuf(dev, va, aligned, flags, 0, want_bar, false, kind, want_bar, false);
     }
 
     fn freeMem(ctx: *anyopaque, buf: hal.GpuBuf) void {
@@ -3545,12 +3549,14 @@ pub const KfdAql = struct {
         if (offset + src.len > buf.size) return error.OutOfMemory;
         if (src.len == 0) return;
         _ = self.host_write_gen.fetchAdd(1, .release);
-        if (buf.host_ptr) |hp| {
-            @memcpy(hp[offset .. offset + src.len], src);
-            asm volatile ("sfence" ::: .{ .memory = true });
-            const p: *const volatile u8 = @ptrCast(hp + offset);
-            _ = p.*;
-            return;
+        if (buf.kind != .host_gpu_cached) {
+            if (buf.host_ptr) |hp| {
+                @memcpy(hp[offset .. offset + src.len], src);
+                asm volatile ("sfence" ::: .{ .memory = true });
+                const p: *const volatile u8 = @ptrCast(hp + offset);
+                _ = p.*;
+                return;
+            }
         }
         return self.blitTransfer(buf, offset, src, null);
     }
@@ -4235,6 +4241,7 @@ test "shouldUseSdmaForStageTransfer gates RDNA1 staged H2D/D2H at 4 MiB" {
 pub fn shouldUseBlitForD2H(kind: hal.MemKind, has_host_ptr: bool, len: usize) bool {
     if (len == 0) return false;
     if (!has_host_ptr) return true;
+    if (kind == .host_gpu_cached) return true;
     if (kind == .host_pinned) return false;
     return len > D2H_BLIT_THRESHOLD;
 }

@@ -235,6 +235,7 @@ fn makeCommonServeOpts(
         .kv_host_tokens = cli.kv_host_tokens,
         .host_embed_opt = cli.host_embed_opt,
         .host_vision_opt = cli.host_vision_opt,
+        .cpu_tail_opt = cli.cpu_tail_opt,
         .wmma_mode = cli.wmma_mode,
         .spill_dir = cli.spill_dir,
         .moe_ssd_cache = cli.moe_ssd_cache,

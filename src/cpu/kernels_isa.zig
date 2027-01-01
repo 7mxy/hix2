@@ -110,6 +110,45 @@ const has_avx512_vnni_asm = (builtin.cpu.arch == .x86_64) and
     builtin.cpu.features.isEnabled(@backingInt(std.Target.x86.Feature.avx512bw)) and
     builtin.cpu.features.isEnabled(@backingInt(std.Target.x86.Feature.avx512vnni));
 
+pub inline fn avx2Vpabsb(a: @Vector(32, i8)) @Vector(32, u8) {
+    var out: @Vector(32, u8) = undefined;
+    asm ("vpabsb %[a], %[out]"
+        : [out] "=x" (out),
+        : [a] "x" (a),
+    );
+    return out;
+}
+
+pub inline fn avx2Vpsignb(a: @Vector(32, i8), s: @Vector(32, i8)) @Vector(32, i8) {
+    var out: @Vector(32, i8) = undefined;
+    asm ("vpsignb %[s], %[a], %[out]"
+        : [out] "=x" (out),
+        : [a] "x" (a),
+          [s] "x" (s),
+    );
+    return out;
+}
+
+pub inline fn avx2Vpmaddubsw(ua: @Vector(32, u8), sb: @Vector(32, i8)) @Vector(16, i16) {
+    var out: @Vector(16, i16) = undefined;
+    asm ("vpmaddubsw %[sb], %[ua], %[out]"
+        : [out] "=x" (out),
+        : [ua] "x" (ua),
+          [sb] "x" (sb),
+    );
+    return out;
+}
+
+pub inline fn avx2Vpmaddwd(a: @Vector(16, i16), b: @Vector(16, i16)) @Vector(8, i32) {
+    var out: @Vector(8, i32) = undefined;
+    asm ("vpmaddwd %[b], %[a], %[out]"
+        : [out] "=x" (out),
+        : [a] "x" (a),
+          [b] "x" (b),
+    );
+    return out;
+}
+
 inline fn f16BitsToF32(b: u16) f32 {
     return @floatCast(@as(f16, @bitCast(b)));
 }
@@ -877,45 +916,6 @@ pub fn Impl(comptime W: comptime_int) type {
                 : [out] "=x" (out),
                 : [idx] "x" (idx),
                   [lut] "x" (lut),
-            );
-            return out;
-        }
-
-        inline fn avx2Vpabsb(a: @Vector(32, i8)) @Vector(32, u8) {
-            var out: @Vector(32, u8) = undefined;
-            asm ("vpabsb %[a], %[out]"
-                : [out] "=x" (out),
-                : [a] "x" (a),
-            );
-            return out;
-        }
-
-        inline fn avx2Vpsignb(a: @Vector(32, i8), s: @Vector(32, i8)) @Vector(32, i8) {
-            var out: @Vector(32, i8) = undefined;
-            asm ("vpsignb %[s], %[a], %[out]"
-                : [out] "=x" (out),
-                : [a] "x" (a),
-                  [s] "x" (s),
-            );
-            return out;
-        }
-
-        inline fn avx2Vpmaddubsw(ua: @Vector(32, u8), sb: @Vector(32, i8)) @Vector(16, i16) {
-            var out: @Vector(16, i16) = undefined;
-            asm ("vpmaddubsw %[sb], %[ua], %[out]"
-                : [out] "=x" (out),
-                : [ua] "x" (ua),
-                  [sb] "x" (sb),
-            );
-            return out;
-        }
-
-        inline fn avx2Vpmaddwd(a: @Vector(16, i16), b: @Vector(16, i16)) @Vector(8, i32) {
-            var out: @Vector(8, i32) = undefined;
-            asm ("vpmaddwd %[b], %[a], %[out]"
-                : [out] "=x" (out),
-                : [a] "x" (a),
-                  [b] "x" (b),
             );
             return out;
         }

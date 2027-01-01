@@ -196,6 +196,7 @@ Commits to `main` auto-build and push `ghcr.io/blivioniag/hix2:latest` (`:main`,
 | `--kv-o1 <mode>` | — | `off` | `off` \| `shadow` \| `on` | `KirKvO1` `O(1)` global KV tiering (`Muse-Glimmer` / `Mistral-5`) |
 | `--kv-o1-budget <tokens>` | — | `4096` | `256..1048576` | Tier-0 exact VRAM KV token budget per seq when `--kv-o1 != off` |
 | `--host-embed` / `--no-host-embed` | — | `auto` | flag | Keep token embeddings in host RAM vs VRAM (`Muse-Glimmer`, `Qwen4`, `Inkling-2`; `DeepSeek-V4.1` leaves it disabled on Metal and skips auto-sizing, and auto-enables on non-Metal backends only when RAM and residency checks pass) |
+| `--cpu-tail` / `--no-cpu-tail` | `HIX2_CPU_TAIL` | `off` | flag | Opt-in lossless hybrid CPU cold-expert tail for `DeepSeek-V4.1` `FITQ 2.0` (`TP=1..8`, zero new env vars; `--no-cpu-tail` forces off even if `HIX2_CPU_TAIL=1`). Uses a hardware-signal closed-loop splitter that skips `LoanCache`/`KvLoan` HBM2 hits and auto-disables back to full GPU overlap if CPU trails GPU. Best for `200K–262K` ctx, `fp16` KV, `TP=2`, low-VRAM, or high-BW host-RAM rigs where VRAM `LoanCache` hit rate drops below `~80%`. |
 | `--moe-act <mode>` | — | `a8` | `a8` \| `a16` | MoE prefill activation precision (Inkling-2-Mini only) |
 | `--gpu-memory-utilization <f>` | — | `0.94` | `0.10..0.98` | Fraction of GPU VRAM used for sizing |
 | `--ram-budget-mb <n>` | — | `0` | `0` or `>= TP world` (MiB) | Host RAM offload budget (Inkling-2-Mini / Qwen4 / Mistral-5; required `> 0` for KV disk spill) |

@@ -53,7 +53,7 @@ Complete runtime catalog verified against `src/util/env.zig` (`HIX2_ENV_DOCS`) a
 | `HIX2_FITQ_VERIFY_SHA256` *(unregistered)* | `0` disables; else verify | verify (`tp_rank==0`) | — | Skip FITQ/FITQ2 tensor/payload SHA-256 verification when `0` (`fitq_loader.zig`, `fitq2_loader.zig`) |
 | `HIX2_METAL_MEDIA` *(unregistered)* | `0\|false\|off` disables; else on | `1` (macOS Metal builds) | — | Enable/disable native Metal media decode/encode (`hal/metal_media.zig`) |
 | `HIX2_MOE_CPU_COLD` *(unregistered)* | `0` disables; else on | `1` | — | Enable AVX2/CPU evaluation of cold MoE experts (`serve.zig`, `qwen4/engine.zig`, `moe_offload_test.zig`) |
-| `HIX2_CPU_TAIL` *(unregistered)* | `1\|true` enables; else off | `0` | — | Enable CPU tail worker pool for cold MoE experts (`cpu/cpu_tail.zig`) |
+| `HIX2_CPU_TAIL` *(unregistered)* | `1\|true` enables; else off | `0` | `--cpu-tail` / `--no-cpu-tail` | Opt-in lossless CPU cold-expert tail for MoE (`cpu/cpu_tail.zig`, `deepseek41` `FITQ 2.0`). Default off; best for `200K–262K` ctx / `fp16` KV / `TP=2` / low-VRAM or high-BW host-RAM rigs where VRAM `LoanCache` hit rate drops below `~80%` |
 | `HIX2_CPU_TAIL_ISA` *(unregistered)* | `avx512\|avx2\|scalar` | `auto` | — | Override CPU tail SIMD ISA (`cpu/cpu_tail.zig`) |
 | `HIX2_CPU_TAIL_THREADS` *(unregistered)* | `<u32>` | `0` (`auto`) | — | Worker thread count for CPU tail pool (`cpu/cpu_tail.zig`, via `parseEnvU32`) |
 | `HIX2_CPU_TAIL_MAX_M` *(unregistered)* | `<1..32>` (clamped) | `16` | — | Max batch `M` handled by CPU tail pool (`cpu/cpu_tail.zig`, via `parseEnvU32`) |

@@ -158,6 +158,7 @@ pub const CliConfig = struct {
     kv_o1_budget_tokens: u32 = 4096,
     host_embed_opt: ?bool = null,
     host_vision_opt: ?bool = null,
+    cpu_tail_opt: ?bool = null,
     spill_dir: ?[]const u8 = null,
     moe_ssd_cache: ?[]const u8 = null,
     nvme_offload_dir: ?[]const u8 = null,
@@ -430,44 +431,45 @@ fn isKnownOption(s: []const u8) bool {
     const sp = splitFlagEq(s);
     if (std.mem.eql(u8, sp.flag, "--preset")) return true;
     const known = [_][]const u8{
-        "-h",                          "--help",                "--model",
-        "--revision",                  "--cache-dir",           "--hf-token",
-        "--offline",                   "--tokenizer",           "--gpus",
-        "--tp",                        "--pp",                  "--pp-splits",
-        "--pd-local",                  "--pd-threshold-tokens", "--arch",
-        "--pd-transport",              "--backend",             "--cpu-isa",
-        "--cpu-threads",               "--hsaco-dir",           "--sdma",
-        "--no-sdma",                   "--decode-qos",          "--p2p",
-        "--p2p-cached",                "--wmma",                "--no-wmma",
-        "--host",                      "--port",                "--served-model-name",
-        "--max-seq-len",               "--max-active-seqs",     "--kv-cache",
-        "--moe-act",                   "--kv-resident",         "--kv-host-tokens",
-        "--kv-o1",                     "--kv-o1-budget",        "--gpu-memory-utilization",
-        "--ram-budget-mb",             "--moe-offload-pct",     "--spill-dir",
-        "--moe-ssd-cache",             "--nvme-offload",        "--speculator",
-        "--spec-suffix",               "--mtp-steps",           "--no-vision",
-        "--lm-head-i8",                "--spotlight",           "--spotlight-head",
-        "--allow-no-engram",           "--mtp-model",           "--dflash2-model",
-        "--draft-model",               "--solospec-adapter",    "--solospec-lossy-topk",
-        "--solospec-litetree",         "--solospec-block",      "--prune-safetensors",
-        "--iters",                     "--ref",                 "--prefill-len",
-        "--prefill-chunk",             "--prefill-span",        "--approx-prefill",
-        "--golden-dir",                "--vision-golden-dir",   "--video-golden-dir",
-        "--audio-golden-dir",          "--speech-golden-dir",   "--profile",
-        "--autotune",                  "--tune-cache-dir",      "--base",
-        "--quant",                     "--text",                "--max-tokens",
-        "--out",                       "--target-bpw",          "--activation",
-        "--gate-tier",                 "--bootstrap",           "--min-tokens",
-        "--steer-file",                "--steer-alpha",         "--steer-layers",
-        "--steer-allow-hook-mismatch", "--capture-resid-dir",   "--host-embed",
-        "--no-host-embed",             "--host-vision",         "--no-host-vision",
-        "--expert-profile",            "--expert-profile-save", "--no-expert-profile-save",
-        "--corpus",                    "--moe-topk",            "--moe-token-alpha",
-        "--moe-adaptive-skip",         "--url",                 "--spotlight-url",
-        "--write",                     "--force",               "--prompt",
-        "--duration",                  "--steps",               "--guidance",
-        "--seed",                      "--scheduler",           "--format",
-        "--codec",                     "--encode-backend",
+        "-h",                          "--help",                   "--model",
+        "--revision",                  "--cache-dir",              "--hf-token",
+        "--offline",                   "--tokenizer",              "--gpus",
+        "--tp",                        "--pp",                     "--pp-splits",
+        "--pd-local",                  "--pd-threshold-tokens",    "--arch",
+        "--pd-transport",              "--backend",                "--cpu-isa",
+        "--cpu-threads",               "--hsaco-dir",              "--sdma",
+        "--no-sdma",                   "--decode-qos",             "--p2p",
+        "--p2p-cached",                "--wmma",                   "--no-wmma",
+        "--host",                      "--port",                   "--served-model-name",
+        "--max-seq-len",               "--max-active-seqs",        "--kv-cache",
+        "--moe-act",                   "--kv-resident",            "--kv-host-tokens",
+        "--kv-o1",                     "--kv-o1-budget",           "--gpu-memory-utilization",
+        "--ram-budget-mb",             "--moe-offload-pct",        "--spill-dir",
+        "--moe-ssd-cache",             "--nvme-offload",           "--speculator",
+        "--spec-suffix",               "--mtp-steps",              "--no-vision",
+        "--lm-head-i8",                "--spotlight",              "--spotlight-head",
+        "--allow-no-engram",           "--mtp-model",              "--dflash2-model",
+        "--draft-model",               "--solospec-adapter",       "--solospec-lossy-topk",
+        "--solospec-litetree",         "--solospec-block",         "--prune-safetensors",
+        "--iters",                     "--ref",                    "--prefill-len",
+        "--prefill-chunk",             "--prefill-span",           "--approx-prefill",
+        "--golden-dir",                "--vision-golden-dir",      "--video-golden-dir",
+        "--audio-golden-dir",          "--speech-golden-dir",      "--profile",
+        "--autotune",                  "--tune-cache-dir",         "--base",
+        "--quant",                     "--text",                   "--max-tokens",
+        "--out",                       "--target-bpw",             "--activation",
+        "--gate-tier",                 "--bootstrap",              "--min-tokens",
+        "--steer-file",                "--steer-alpha",            "--steer-layers",
+        "--steer-allow-hook-mismatch", "--capture-resid-dir",      "--host-embed",
+        "--no-host-embed",             "--host-vision",            "--no-host-vision",
+        "--cpu-tail",                  "--no-cpu-tail",            "--expert-profile",
+        "--expert-profile-save",       "--no-expert-profile-save", "--corpus",
+        "--moe-topk",                  "--moe-token-alpha",        "--moe-adaptive-skip",
+        "--url",                       "--spotlight-url",          "--write",
+        "--force",                     "--prompt",                 "--duration",
+        "--steps",                     "--guidance",               "--seed",
+        "--scheduler",                 "--format",                 "--codec",
+        "--encode-backend",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -857,6 +859,12 @@ fn parseCommonOption(c: *CliConfig, arg: []const u8, arg_it: anytype, cli_model_
     } else if (std.mem.eql(u8, sp.flag, "--no-host-vision")) {
         if (sp.eq_val != null) return error.InvalidArgs;
         c.host_vision_opt = false;
+    } else if (std.mem.eql(u8, sp.flag, "--cpu-tail")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
+        c.cpu_tail_opt = true;
+    } else if (std.mem.eql(u8, sp.flag, "--no-cpu-tail")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
+        c.cpu_tail_opt = false;
     } else {
         return false;
     }
@@ -1764,6 +1772,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --draft-model <dir|file>          Companion draft model (e.g. DSpine2 HF safetensors dir)
             \\  --host-embed / --no-host-embed    Keep embeddings in host RAM vs VRAM (auto: VRAM if resident, RAM if offloaded on DeepSeek-V4.1)
             \\  --host-vision / --no-host-vision  Log resolved vision placement policy (DeepSeek-V4.1 only; vision loader wiring pending)
+            \\  --cpu-tail / --no-cpu-tail        Opt-in lossless CPU cold-expert tail for DeepSeek-V4.1 FITQ 2.0 (default: off; overrides HIX2_CPU_TAIL)
             \\  --solospec-adapter <dir>          NVIDIA SoloSpec LoRA adapter bundle dir (NVlabs/SoloSpec)
             \\  --solospec-lossy-topk <u32>       Cap active MoE experts during SoloSpec Pass 1 draft (0 = full top_k; Pass 2 always exact)
             \\  --solospec-litetree <auto|on|off> Enable LiteTree head re-scoring & tree verification (default: auto)
@@ -3070,21 +3079,23 @@ test "applyArgs and applyEnv parse --moe-topk and --moe-token-alpha with CLI ove
     // --wmma <auto|on|off|1|0> / --no-wmma, --host-embed/--no-host-embed, and --host-vision/--no-host-vision work across serve, test, and bench
     {
         var c = CliConfig{};
-        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--wmma", "on", "--host-embed", "--host-vision" };
+        const argv = [_][]const u8{ "serve", "/tmp/q4.hix2pack", "--wmma", "on", "--host-embed", "--host-vision", "--cpu-tail" };
         var it = SliceArgIter{ .items = &argv };
         try applyArgs(&c, &it, &disc.writer);
         try std.testing.expectEqual(util_mod.common.WmmaMode.on, c.wmma_mode);
         try std.testing.expectEqual(@as(?bool, true), c.host_embed_opt);
         try std.testing.expectEqual(@as(?bool, true), c.host_vision_opt);
+        try std.testing.expectEqual(@as(?bool, true), c.cpu_tail_opt);
     }
     {
         var c = CliConfig{};
-        const argv = [_][]const u8{ "test", "glimmer", "--wmma=0", "--no-host-embed", "--no-host-vision", "--gpus", "0" };
+        const argv = [_][]const u8{ "test", "glimmer", "--wmma=0", "--no-host-embed", "--no-host-vision", "--no-cpu-tail", "--gpus", "0" };
         var it = SliceArgIter{ .items = &argv };
         try applyArgs(&c, &it, &disc.writer);
         try std.testing.expectEqual(util_mod.common.WmmaMode.off, c.wmma_mode);
         try std.testing.expectEqual(@as(?bool, false), c.host_embed_opt);
         try std.testing.expectEqual(@as(?bool, false), c.host_vision_opt);
+        try std.testing.expectEqual(@as(?bool, false), c.cpu_tail_opt);
     }
     {
         var c = CliConfig{};
@@ -3093,6 +3104,7 @@ test "applyArgs and applyEnv parse --moe-topk and --moe-token-alpha with CLI ove
         try applyArgs(&c, &it, &disc.writer);
         try std.testing.expectEqual(@as(?bool, null), c.host_embed_opt);
         try std.testing.expectEqual(@as(?bool, null), c.host_vision_opt);
+        try std.testing.expectEqual(@as(?bool, null), c.cpu_tail_opt);
     }
     {
         var c = CliConfig{};

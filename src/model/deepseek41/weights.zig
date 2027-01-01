@@ -1296,6 +1296,7 @@ pub const DeepSeek41Weights = struct {
         }
         if (self.fitq2_copy_queue) |queue| self.device.destroyQueue(queue);
         for (self.layers) |*lay| {
+            if (lay.experts == .fitq2) lay.experts.fitq2.deinitCpuTailHostMeta(self.allocator);
             self.allocator.free(lay.wo_a_groups);
             lay.arena.deinit(self.device);
         }

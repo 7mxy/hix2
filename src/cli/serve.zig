@@ -39,6 +39,7 @@ const tune_experts_mod = @import("tune_experts.zig");
 const hy41_runner = @import("../model/hy41/runner.zig");
 const ds41_cfg = @import("../model/deepseek41/config.zig");
 const ds41_engine = @import("../model/deepseek41/engine.zig");
+const ds41_fitq2_experts = @import("../model/deepseek41/fitq2_experts.zig");
 const ds41_mtp = @import("../model/deepseek41/mtp.zig");
 const ds41_weights = @import("../model/deepseek41/weights.zig");
 const ds41_runner = @import("../model/deepseek41/runner.zig");
@@ -789,6 +790,7 @@ pub const CommonServeOpts = struct {
     kv_host_tokens: usize = 0,
     host_embed_opt: ?bool = null,
     host_vision_opt: ?bool = null,
+    cpu_tail_opt: ?bool = null,
     wmma_mode: util_mod.common.WmmaMode = .auto,
     spill_dir: ?[]const u8 = null,
     moe_ssd_cache: ?[]const u8 = null,
@@ -3183,6 +3185,8 @@ pub fn resolveHostVisionPlacement(opt: ?bool, moe_offloaded: bool, host_ram_ok: 
 
 pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     const c = opts.common;
+    ds41_fitq2_experts.cpu_tail_override = c.cpu_tail_opt;
+    defer ds41_fitq2_experts.cpu_tail_override = null;
     try rejectQwen4OnlyServeOpts(null, c.moe_topk, c.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
     try rejectUnsupportedMoeSsdCache(c.moe_ssd_cache orelse c.nvme_offload_dir, "deepseek41", out);

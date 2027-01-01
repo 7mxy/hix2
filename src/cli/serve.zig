@@ -3307,8 +3307,11 @@ fn runDeepSeek41ServeImpl(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 try out.print("Error: --speculator dspine2 requires deepseek41 FITQ2 TP=4 on KFD\n", .{});
                 return error.InvalidArgs;
             }
-            if (c.approx_prefill) {
-                try out.print("Error: --speculator dspine2 uses 100% lossless full-depth prefill; remove --approx-prefill\n", .{});
+            if (c.approx_prefill and (util_mod.env.fitq2_preset.active == .off or
+                !util_mod.env.parseBoolTrue(util_mod.env.getSlice(util_mod.env.Names.ds41_fitq2_greedy_order) orelse "0") or
+                dsv41_kv_mode != .fp16 or !c.prefill_chunk_explicit or dsv41_chunk != 4096 or (c.prefill_span_opt orelse 0) != 1))
+            {
+                try out.print("Error: experimental DSpine2 approximate prefill requires the V620 TP4 preset, HIX2_DS41_FITQ2_GREEDY_ORDER=1, FP16 KV, --prefill-chunk 4096 and --prefill-span 1\n", .{});
                 return error.InvalidArgs;
             }
             if (dsv41_kv_ring != 0 or dsv41_kv_i8 or (dsv41_kv_mode != .fp16 and dsv41_kv_mode != .hi2_8b)) {

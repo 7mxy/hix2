@@ -89,6 +89,33 @@ test "computeMinVerifyLogitsCap preserves defaults and enables 16 for d7_wide_m1
     try t.expectEqual(@as(u32, 1), computeMinVerifyLogitsCap(true, 4, 1, false, false, false, true));
 }
 
+// Keep the same token boundaries as full-depth TP4 prefill. The shorter
+// final chunk stays at the end, even when alignment or taper was requested.
+fn fixedD7Chunks(s: *api.SamplingParams) void {
+    s.hix2_fitq2_tail_cone = true;
+    s.hix2_fitq2_align_tail = false;
+    s.hix2_fitq2_taper = false;
+    s.hix2_fitq2_pair_prefix = false;
+    s.hix2_fitq2_shared_tail = false;
+    s.hix2_fitq2_prefix_kv_only = false;
+}
+
+test "fixed D7 prefill preserves verification options and removes chunk overrides" {
+    var s: api.SamplingParams = .{
+        .hix2_fitq2_align_tail = true,
+        .hix2_fitq2_taper = true,
+        .hix2_fitq2_shared_tail = true,
+        .hix2_fitq2_pair_prefix = true,
+        .hix2_fitq2_prefix_kv_only = true,
+        .hix2_d7_min_confidence = 20,
+    };
+    fixedD7Chunks(&s);
+    try std.testing.expect(s.hix2_fitq2_tail_cone);
+    try std.testing.expect(!s.hix2_fitq2_align_tail and !s.hix2_fitq2_taper);
+    try std.testing.expect(!s.hix2_fitq2_shared_tail and !s.hix2_fitq2_pair_prefix and !s.hix2_fitq2_prefix_kv_only);
+    try std.testing.expectEqual(@as(u8, 20), s.hix2_d7_min_confidence);
+}
+
 pub const EngineConfig = struct {
     max_seq_len: u32 = 262_144,
     max_chunk: u32 = 2048,
@@ -1868,14 +1895,20 @@ pub const DeepSeek41Engine = struct {
         else
             false;
         const draft_block = if (mtp_rt_opt) |*mr| mr.mw.block_size else 0;
-        const prompt_tail = if (cfg.approx_prefill or (cfg.fitq2_request_depth and backend_kind == .kfd_aql and w_ranks[0].quant_mode == .fitq2 and
+        const prompt_tail = if (cfg.approx_prefill or (cfg.dspine2_model_spec == null and cfg.fitq2_request_depth and backend_kind == .kfd_aql and w_ranks[0].quant_mode == .fitq2 and
             rcfg.kv_resident_tokens == 0 and
             util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_PROMPT_TAIL") orelse "0")))
             ds41_cfg.PromptTailPlan.forModel(&w_ranks[0].mc, draft_block)
         else
             null;
+        const d7_cone: ?ds41_cfg.PromptTailPlan = if (cfg.dspine2_model_spec != null and cfg.approx_prefill) blk: {
+            if (!cfg.fitq2_request_depth or rcfg.max_chunk != 4096 or rcfg.prefill_span > 1 or
+                rcfg.kv_mode != .fp16 or !rn.fitq2_greedy_order) return error.InvalidD7;
+            const plan = prompt_tail orelse return error.InvalidD7;
+            break :blk plan.d7Cone(mc.num_hidden_layers, mc.sliding_window_size, d7mod.WINDOW_ROWS, d7mod.MAX_DRAFT_TOKENS) orelse return error.InvalidD7;
+        } else null;
         if (prompt_tail) |plan| {
-            try out_log.print("[dsv41-prefill] FITQ2 prompt-tail begins after {d} prefix layers, full tail >= {d} tokens\n", .{ plan.prefix_layers, plan.full_tail_rows });
+            try out_log.print("[dsv41-prefill] FITQ2 prompt-tail begins after {d} prefix layers, full tail >= {d} tokens\n", .{ plan.prefix_layers, (d7_cone orelse plan).full_tail_rows });
         }
         eng.* = .{
             .allocator = allocator,
@@ -1886,7 +1919,7 @@ pub const DeepSeek41Engine = struct {
             .rn = rn,
             .mtp_rt = mtp_rt_opt,
             .prompt_tail = prompt_tail,
-            .cone_tail = if (prompt_tail) |plan| plan.cone(
+            .cone_tail = if (d7_cone) |fixed| fixed else if (prompt_tail) |plan| plan.cone(
                 device.gfxTarget(dev_indices[0]) == hal.parseGfxTarget("gfx1030") and util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_TAIL_CONE") orelse "0"),
                 w_ranks.len,
                 rcfg.max_chunk,
@@ -1978,7 +2011,7 @@ pub const DeepSeek41Engine = struct {
                 qs,
                 eng.rn.ranks[0].w.fitq2_copy_queue orelse return error.InvalidD7,
             );
-            std.debug.print("[d7-native] KFD standalone ready (dynamic-length, zero-Python, lossless prefill)\n", .{});
+            std.debug.print("[d7-native] KFD standalone ready (dynamic-length, zero-Python, {s} prefill)\n", .{if (d7_cone != null) "fixed YOCO" else "full-depth"});
         }
         return eng;
     }
@@ -2396,6 +2429,7 @@ pub const DeepSeek41Engine = struct {
             sl.in_use = true;
             sl.req_id = wr.req_id;
             sl.sampling = wr.sampling;
+            if (self.rn.d7_native != null and self.cfg.approx_prefill) fixedD7Chunks(&sl.sampling);
             sl.mixed = MixedBudget.init(wr.sampling);
             sl.resume_prefill_ns = 0;
             sl.eos_token_id = wr.eos_token_id;
@@ -3174,6 +3208,9 @@ pub const DeepSeek41Engine = struct {
     }
 
     fn stepD7BatchTurn(self: *DeepSeek41Engine) !bool {
+        // Joint verification uses a different reduction order. Keep the
+        // fixed prefill experiment on the ordered per-slot path.
+        if (self.cfg.approx_prefill) return false;
         if (self.rn.d7_native == null or self.rn.ranks.len != 4 or self.rn.verify_logits_cap < 12) return false;
         const n_slots = self.slots.len;
         const Seg = struct {
@@ -3392,7 +3429,8 @@ pub const DeepSeek41Engine = struct {
                 draft.ids[0..draft.len],
                 draft.len == d7mod.MAX_DRAFT_TOKENS,
                 .{
-                    .hip_verify_m16 = D7_WIDE_M16_HIP_READY,
+                    // Ordered solo verification covers the anchor and up to seven proposals.
+                    .hip_verify_m16 = D7_WIDE_M16_HIP_READY and !self.cfg.approx_prefill,
                     .verify_logits_cap = self.rn.verify_logits_cap,
                     .max_verify_tokens = sl.kv.max_verify_tokens,
                     .window_cap = sl.kv.window_cap,
@@ -4704,7 +4742,8 @@ pub const DeepSeek41Engine = struct {
             const sl = &self.slots[idx];
             if (!sl.in_use or sl.processed_pos >= sl.orig_prompt_len) continue;
             const rem = sl.orig_prompt_len - sl.processed_pos;
-            const tail = if (sl.sampling.hix2_fitq2_tail_cone and sl.cached_prompt_tokens == 0) self.cone_tail else self.prompt_tail;
+            const d7_fallback = self.rn.d7_native != null and (sl.slot_idx >= self.d7_slots.len or self.d7_slots[sl.slot_idx] == null);
+            const tail = if (d7_fallback) null else if (sl.sampling.hix2_fitq2_tail_cone and sl.cached_prompt_tokens == 0) self.cone_tail else self.prompt_tail;
             if (sl.processed_pos == 0 and sl.sampling.hix2_fitq2_tail_cone) {
                 if (tail) |plan| std.debug.print("[fitq2-cone] suffix={d}\n", .{plan.full_tail_rows});
             }

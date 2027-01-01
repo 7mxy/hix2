@@ -310,6 +310,15 @@ pub const PromptTailPlan = struct {
         return .{ .prefix_layers = self.prefix_layers, .full_tail_rows = std.mem.alignForward(usize, required, 128) };
     }
 
+    /// DSpine2 has its own 128-row window and proposes up to seven tokens.
+    /// Retain the speculative margin on both windows and round up to 128.
+    pub fn d7Cone(self: PromptTailPlan, layers: usize, window: usize, draft_window: usize, drafts: usize) ?PromptTailPlan {
+        if (self.prefix_layers != 21 or self.full_tail_rows != 4096 or layers != 40 or
+            window != 128 or draft_window != 128 or drafts != 7) return null;
+        const required = (layers - self.prefix_layers) * (window - 1) + window + draft_window + 2 * drafts + 1;
+        return .{ .prefix_layers = self.prefix_layers, .full_tail_rows = std.mem.alignForward(usize, required, 128) };
+    }
+
     /// Move the short final chunk into the prefix when the complete
     /// suffix fits one chunk or an integral number of complete chunks.
     pub fn alignedChunk(self: PromptTailPlan, remaining: usize, capacity: usize, cached: usize) usize {
@@ -487,6 +496,22 @@ test "prompt-tail chunk alignment preserves complete suffix and chunk count" {
             if (len > 4096 and len % cap >= 256) try t.expectEqual(@as(usize, 4096), tail);
         }
     }
+}
+
+test "native D7 fixed schedule rounds its own seven-token bound" {
+    const original = PromptTailPlan{ .prefix_layers = 21, .full_tail_rows = 4096 };
+    const plan = original.d7Cone(40, 128, 128, 7).?;
+    try std.testing.expectEqual(@as(usize, 2688), plan.full_tail_rows);
+    try std.testing.expect(original.d7Cone(40, 128, 128, 8) == null);
+    try std.testing.expect(original.d7Cone(41, 128, 128, 7) == null);
+    try std.testing.expect(original.d7Cone(40, 129, 128, 7) == null);
+    try std.testing.expect(original.d7Cone(40, 128, 129, 7) == null);
+    for ([_]usize{ 6783, 6784, 54174, 64989, 262015 }, [_]usize{ 6783, 2688, 5022, 3549, 3967 }) |n, want| {
+        var left = n;
+        while (left >= 4096 and plan.canShorten(left - 4096, 0)) left -= 4096;
+        try std.testing.expectEqual(want, left);
+    }
+    try std.testing.expect(!plan.canShorten(4096, 1));
 }
 
 test "prompt-tail TP4 cone preserves full suffix and TP8 behavior" {

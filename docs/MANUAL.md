@@ -231,6 +231,32 @@ Commits to `main` auto-build and push `ghcr.io/blivioniag/hix2:latest` (`:main`,
 | `--spotlight-head <path\|dir>` | — | auto-detect sibling `spotlight_head.safetensors` | file or dir path | Load trained Spotlight sidecar head (`LFM3`, `Qwen4`, `DeepSeek-V4.1`; not loaded under `PP>1`) for calibrated `[0.0, 1.0]` `/v1/spotlight` scoring |
 | `-h`, `--help` | — | — | flag | Print command usage and exit |
 
+#### Fixed YOCO prefill with DSpine2
+
+Full-depth prefill remains the default. To test the fixed schedule on
+DeepSeek V4.1 Flash 1214 FITQ2, use four gfx1030 GPUs on KFD with FP16
+KV. Set `HIX2_DS41_FITQ2_GREEDY_ORDER=1` and add these options to your
+existing TP4 server command.
+
+```sh
+--preset ds41-fitq2-v620-tp4-c1 --speculator dspine2 --draft-model <dir> \
+  --prefill-chunk 4096 --prefill-span 1 --approx-prefill
+```
+
+Use greedy requests. The engine keeps the original 4096-token boundaries.
+It runs the first 21 layers on complete prefix chunks only when at least
+2688 tokens remain for all 40 layers. Short prompts, cached prefixes and
+requests ineligible for DSpine2 use full depth. The fixed schedule
+overrides tail alignment, taper, shared tails, paired prefixes and KV-only
+prefix execution. Verification runs one slot at a time with up to seven
+proposals and one anchor. This can cost concurrent throughput.
+
+For a parity check, keep the same prompt tokens, chunk size, model,
+placement and sampler. Compare against cold full-depth greedy runs without
+`--approx-prefill`. Check generated IDs and the complete target score
+vector at each emitted position. Text equality alone cannot establish
+bitwise parity. This opt-in path still needs qualification on each build.
+
 #### DSpine2 verification width
 
 On DeepSeek V4.1 Flash FITQ2 TP4 with FP16 or `hi2-8b` KV, use `--speculator dspine2 --draft-model <dir>` and [ordered verification](ENV_VARS.md#dspine2-ordered-verification). Set `"hix2_d7_min_confidence": 20` in a greedy chat completion request to try shorter verification. The field takes an integer percentage from 0 to 100. Omitting it or setting it to 0 keeps the existing width. The cap applies only to individual verification turns with the scored pick kernel and ordered FP16 or `hi2-8b` verification. Joint turns keep their own row budget even when the request sets a threshold.

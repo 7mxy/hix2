@@ -356,3 +356,233 @@ test "AdaptiveSpecTokens adapts depth up for high acceptance and respects min_to
     stop_ctrl.forget(303);
     try std.testing.expect(stop_ctrl.findSlot(303) == null);
 }
+
+/// Zero-allocation, zero-hardcoded-constant online EWMA cost estimator for
+/// cold-expert-aware speculative continuation capping.
+///
+/// Learns `base_step_ms`, marginal `row_ms`, per-miss DMA cost `miss_ms`, and
+/// `miss_per_row` purely from probed step telemetry. Remains neutral (returns
+/// `max_k`) until calibrated with at least `min_observations` valid steps and
+/// positive latency slope.
+pub const ColdCostEstimator = struct {
+    ewma_alpha: f64 = 0.20,
+    min_observations: u32 = 2,
+    base_step_ms: f64 = 0.0,
+    row_ms: f64 = 0.0,
+    miss_ms: f64 = 0.0,
+    miss_per_row: f64 = 0.0,
+    prev_rows: u32 = 0,
+    prev_step_ms: f64 = 0.0,
+    has_slope: bool = false,
+    observations: u32 = 0,
+
+    pub fn isCalibrated(self: *const ColdCostEstimator) bool {
+        return self.observations >= self.min_observations and
+            self.has_slope and
+            std.math.isFinite(self.base_step_ms) and
+            std.math.isFinite(self.row_ms) and
+            (self.base_step_ms > 0.0 or self.row_ms > 0.0);
+    }
+
+    pub fn observeStep(
+        self: *ColdCostEstimator,
+        rows: u32,
+        step_ms: f64,
+        cold_misses: u32,
+        h2d_ms: f64,
+    ) void {
+        if (rows == 0 or !std.math.isFinite(step_ms) or step_ms <= 0.0) return;
+        const a = std.math.clamp(self.ewma_alpha, 0.01, 1.0);
+        const r_f: f64 = @floatFromInt(rows);
+
+        if (self.prev_rows > 0 and self.prev_rows != rows and self.prev_step_ms > 0.0) {
+            const dr: f64 = @floatFromInt(@as(i64, rows) - @as(i64, self.prev_rows));
+            const raw_slope = (step_ms - self.prev_step_ms) / dr;
+            if (std.math.isFinite(raw_slope) and raw_slope >= 0.0) {
+                const max_slope = step_ms / r_f;
+                const slope = @min(raw_slope, max_slope);
+                const raw_base = @max(0.0, step_ms - slope * r_f);
+                if (!self.has_slope) {
+                    self.row_ms = slope;
+                    self.base_step_ms = raw_base;
+                    self.has_slope = true;
+                } else {
+                    self.row_ms = (1.0 - a) * self.row_ms + a * slope;
+                    self.base_step_ms = (1.0 - a) * self.base_step_ms + a * raw_base;
+                }
+            }
+        }
+        self.prev_rows = rows;
+        self.prev_step_ms = step_ms;
+
+        const mpr = @as(f64, @floatFromInt(cold_misses)) / r_f;
+        if (self.observations == 0) {
+            self.miss_per_row = mpr;
+        } else {
+            self.miss_per_row = (1.0 - a) * self.miss_per_row + a * mpr;
+        }
+
+        if (cold_misses > 0 and std.math.isFinite(h2d_ms) and h2d_ms > 0.0) {
+            const per_miss = h2d_ms / @as(f64, @floatFromInt(cold_misses));
+            if (self.miss_ms <= 0.0) {
+                self.miss_ms = per_miss;
+            } else {
+                self.miss_ms = (1.0 - a) * self.miss_ms + a * per_miss;
+            }
+        }
+
+        self.observations +|= 1;
+    }
+
+    /// Expected step wall time (ms) for `k` drafted tokens (`r = 1 + k` verified rows).
+    /// When `cold_pool_n > 0` and cold-miss DMA has been observed, models distinct
+    /// cold expert misses with occupancy concavity `N * (1 - (1 - p)^r)`.
+    /// Returns `null` while uncalibrated.
+    pub fn expectedStepMs(self: *const ColdCostEstimator, k: u32, cold_pool_n: u32) ?f64 {
+        if (!self.isCalibrated()) return null;
+        const r: f64 = @floatFromInt(@as(u64, k) + 1);
+        const total = if (cold_pool_n > 0 and self.miss_ms > 0.0 and self.miss_per_row > 0.0) blk: {
+            const pool_f: f64 = @floatFromInt(cold_pool_n);
+            const p_cold = std.math.clamp(self.miss_per_row / pool_f, 0.0, 1.0);
+            const e_cold = pool_f * (1.0 - std.math.pow(f64, 1.0 - p_cold, r));
+            const compute_row_ms = @max(0.0, self.row_ms - self.miss_per_row * self.miss_ms);
+            break :blk self.base_step_ms + r * compute_row_ms + e_cold * self.miss_ms;
+        } else self.base_step_ms + r * self.row_ms;
+        return @max(total, 1.0e-6);
+    }
+};
+
+pub const ColdCapConfig = struct {
+    min_k: u32 = 1,
+    max_k: u32 = 7,
+    /// Number of cold experts in the offloaded pool per rank/layer (`0` = linear miss cost).
+    cold_pool_n: u32 = 0,
+    /// Weight assigned to empirical acceptance prior when shrinking shortlist `q_j`.
+    /// `0.0` trusts `q_j` directly; positive values shrink toward `(emp_first, emp_rest)`.
+    prior_weight: f64 = 0.0,
+    /// Prefer the smallest `k` within this relative tolerance of the optimum rate.
+    k_tolerance: f64 = 0.005,
+};
+
+/// Beta-conjugate posterior mean combining a quantized shortlist confidence `raw_q16`
+/// (`0..65535`) with an online empirical acceptance probability `emp`.
+/// Invalid sentinel values (`> 65535`) return `0.0`.
+pub fn calibratedAcceptProb(raw_q16: u32, emp: f64, prior_weight: f64) f64 {
+    if (raw_q16 > 65535) return 0.0;
+    const q: f64 = @as(f64, @floatFromInt(raw_q16)) / 65535.0;
+    const pw = if (std.math.isFinite(prior_weight) and prior_weight > 0.0) prior_weight else 0.0;
+    if (pw == 0.0) return q;
+    const p = if (std.math.isFinite(emp)) std.math.clamp(emp, 0.0, 1.0) else q;
+    return std.math.clamp((pw * p + q) / (pw + 1.0), 0.0, 1.0);
+}
+
+/// Select the lossless speculative continuation cap `k*` in `[min_k..max_k]`
+/// maximizing `E[committed_tokens(k)] / E[step_ms(k)]` using online probed step
+/// costs and per-position Bayesian-calibrated acceptance probabilities.
+///
+/// Only ever chooses how many draft tokens to verify; the target model still
+/// validates every emitted token identically.
+pub fn selectColdCostCap(
+    est: *const ColdCostEstimator,
+    probs_q16: []const u32,
+    emp_first: f64,
+    emp_rest: f64,
+    cfg: ColdCapConfig,
+) u32 {
+    const hi_bound = @min(cfg.max_k, @as(u32, @intCast(probs_q16.len + 1)));
+    const lo = @min(cfg.min_k, hi_bound);
+    if (lo == 0 and hi_bound == 0) return 0;
+    if (hi_bound <= lo) return lo;
+    if (!est.isCalibrated()) return hi_bound;
+
+    // Position 0 (first draft token) is always included when lo >= 1.
+    var exp_toks: f64 = 1.0;
+    var survive: f64 = 1.0;
+    var best_k: u32 = lo;
+    var best_rate: f64 = -1.0;
+    var rates_buf: [16]f64 = @splat(0.0);
+    const bounded_hi = @min(hi_bound, 15);
+
+    var k: u32 = 1;
+    while (k <= bounded_hi) : (k += 1) {
+        const p_step: f64 = if (k == 1)
+            if (std.math.isFinite(emp_first)) std.math.clamp(emp_first, 0.0, 1.0) else 1.0
+        else
+            calibratedAcceptProb(probs_q16[k - 2], emp_rest, cfg.prior_weight);
+        survive *= p_step;
+        exp_toks += survive;
+        if (k < lo) continue;
+        const step_ms = est.expectedStepMs(k, cfg.cold_pool_n) orelse return hi_bound;
+        const rate = exp_toks / step_ms;
+        rates_buf[k] = rate;
+        if (rate > best_rate) {
+            best_rate = rate;
+            best_k = k;
+        }
+    }
+
+    const tol = if (std.math.isFinite(cfg.k_tolerance) and cfg.k_tolerance >= 0.0) cfg.k_tolerance else 0.0;
+    const thresh = best_rate * (1.0 - tol);
+    var cand: u32 = lo;
+    while (cand < best_k) : (cand += 1) {
+        if (rates_buf[cand] >= thresh) return cand;
+    }
+    return best_k;
+}
+
+test "ColdCostEstimator stays neutral until calibrated and ignores invalid samples" {
+    var est: ColdCostEstimator = .{};
+    const probs = [_]u32{ 10000, 10000, 10000, 10000, 10000, 10000 };
+    try std.testing.expect(!est.isCalibrated());
+    try std.testing.expect(est.expectedStepMs(4, 0) == null);
+    // Uncalibrated estimator returns max_k without assuming any hardware curve.
+    try std.testing.expectEqual(@as(u32, 7), selectColdCostCap(&est, &probs, 0.5, 0.5, .{ .min_k = 1, .max_k = 7 }));
+
+    // Invalid inputs never poison calibration.
+    est.observeStep(0, 10.0, 0, 0.0);
+    est.observeStep(4, std.math.nan(f64), 2, 1.0);
+    est.observeStep(4, -5.0, 2, 1.0);
+    try std.testing.expect(!est.isCalibrated());
+
+    // Two distinct valid row counts calibrate base + marginal row slope.
+    est.observeStep(2, 12.0, 2, 4.0);
+    est.observeStep(6, 20.0, 6, 12.0);
+    try std.testing.expect(est.isCalibrated());
+    try std.testing.expectApproxEqAbs(@as(f64, 8.0), est.base_step_ms, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), est.row_ms, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), est.miss_ms, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), est.miss_per_row, 1e-6);
+}
+
+test "selectColdCostCap shortens weak speculative tails under high cold DMA and respects min_k" {
+    // High per-row cold DMA cost: base=2ms, marginal=6ms/row (all DMA).
+    var cold_est: ColdCostEstimator = .{ .ewma_alpha = 1.0 };
+    cold_est.observeStep(1, 8.0, 1, 6.0);
+    cold_est.observeStep(5, 32.0, 5, 30.0);
+
+    // High confidence first 2 corrected drafts, sharp drop at slot 3.
+    const probs = [_]u32{ 62000, 60000, 6000, 50000, 50000, 50000 };
+    const cold_cap = selectColdCostCap(&cold_est, &probs, 0.90, 0.80, .{ .min_k = 1, .max_k = 7 });
+    try std.testing.expect(cold_cap <= 3);
+    try std.testing.expect(cold_cap >= 1);
+
+    // Low marginal cost (warm cache): base=10ms, marginal=0.2ms/row keeps deeper drafts.
+    var warm_est: ColdCostEstimator = .{ .ewma_alpha = 1.0 };
+    warm_est.observeStep(1, 10.2, 0, 0.0);
+    warm_est.observeStep(5, 11.0, 0, 0.0);
+    const strong = [_]u32{ 62000, 60000, 58000, 55000, 52000, 50000 };
+    const warm_cap = selectColdCostCap(&warm_est, &strong, 0.95, 0.85, .{ .min_k = 1, .max_k = 7 });
+    try std.testing.expect(warm_cap > cold_cap);
+    try std.testing.expectEqual(@as(u32, 7), warm_cap);
+
+    // Invalid sentinel probability (> 65535) forces zero acceptance at that slot.
+    try std.testing.expectEqual(@as(f64, 0.0), calibratedAcceptProb(65536, 0.9, 4.0));
+    const sentinel = [_]u32{ 65535, 65536, 65535, 65535, 65535, 65535 };
+    try std.testing.expectEqual(@as(u32, 2), selectColdCostCap(&warm_est, &sentinel, 0.95, 0.95, .{ .min_k = 1, .max_k = 7 }));
+
+    // Occupancy concavity gives strictly lower expected step time than linear cold cost at large k.
+    const lin_ms = cold_est.expectedStepMs(6, 0).?;
+    const occ_ms = cold_est.expectedStepMs(6, 16).?;
+    try std.testing.expect(occ_ms < lin_ms);
+    try std.testing.expect(occ_ms >= cold_est.expectedStepMs(0, 16).?);
+}

@@ -84,6 +84,15 @@ pub fn scoreDraft(ordered: bool, available: bool, floor: u8) bool {
     return ordered and available and floor > 0 and floor <= 100;
 }
 
+/// Strictly lossless continuation length cap: only ever shortens verification
+/// within `[1..MAX_DRAFT_TOKENS]`, leaving all drafted token IDs untouched.
+/// Pairs with `src/spec/adaptive_cost.zig`'s `selectColdCostCap`.
+pub fn capDraftLen(len: usize, cost_cap: usize) usize {
+    if (cost_cap == 0) return 1;
+    const bounded = @min(len, @min(cost_cap, MAX_DRAFT_TOKENS));
+    return @max(@as(usize, 1), bounded);
+}
+
 pub const Packet = extern struct {
     ids: [MAX_DRAFT_TOKENS]u32,
     probabilities: [MAX_DRAFT_TOKENS - 1]u32,
@@ -91,7 +100,34 @@ pub const Packet = extern struct {
     pub fn draft(self: *const Packet, scored: bool, floor: u8) Draft {
         return .{ .ids = self.ids, .len = if (scored) confidentPrefix(self.probabilities, floor) else MAX_DRAFT_TOKENS };
     }
+
+    pub fn draftWithCostCap(self: *const Packet, scored: bool, floor: u8, cost_cap: usize) Draft {
+        const base = self.draft(scored, floor);
+        return .{ .ids = base.ids, .len = capDraftLen(base.len, cost_cap) };
+    }
 };
+
+test "D7 cost cap only shortens drafts and preserves all token IDs" {
+    const expect = std.testing.expect;
+    var packet = Packet{
+        .ids = .{ 11, 22, 33, 44, 55, 66, 77 },
+        .probabilities = .{ 65535, 65535, 65535, 9000, 50000, 40000 },
+    };
+    try expect(capDraftLen(7, 0) == 1);
+    try expect(capDraftLen(7, 4) == 4);
+    try expect(capDraftLen(3, 7) == 3);
+    try expect(capDraftLen(7, 99) == MAX_DRAFT_TOKENS);
+    // Floor cuts at 4; cost_cap=2 tightens to 2; IDs remain identical.
+    const tighter = packet.draftWithCostCap(true, 20, 2);
+    try expect(tighter.len == 2);
+    try std.testing.expectEqualSlices(u32, &packet.ids, &tighter.ids);
+    // Cost cap looser than floor never extends past the floor.
+    const floor_bound = packet.draftWithCostCap(true, 20, 7);
+    try expect(floor_bound.len == 4);
+    try std.testing.expectEqualSlices(u32, &packet.ids, &floor_bound.ids);
+    // Unscored draft keeps full 7 when cost_cap >= 7.
+    try expect(packet.draftWithCostCap(false, 0, 7).len == 7);
+}
 
 test "D7 optional scored pick preserves fixed drafts and the first seven words" {
     const expect = std.testing.expect;

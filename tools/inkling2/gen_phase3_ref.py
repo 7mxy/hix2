@@ -43,8 +43,6 @@ from gen_phase2_ref import (
     HASH_MUL,
     INTER,
     KV_CH,
-    LOG_ALPHA,
-    LOG_N_FLOOR,
     LOOP_END,
     LOOP_PASSES,
     LOOP_START,

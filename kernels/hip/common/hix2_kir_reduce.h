@@ -181,18 +181,20 @@ __device__ __forceinline__ float wave_sum_f32_dpp(float v) {
     //   3) row_half_mirror     -> 8-lane sum
     //   4) row_mirror          -> 16-lane sum
     //   5) v_permlanex16_b32   -> 32-lane sum on all lanes
+    // Pass old=0 so LLVM natively folds update_dpp into v_add_f32_dpp (bound_ctrl:1)
+    // instead of v_mov_b32 + v_mov_b32_dpp + v_add_f32, without blocking regalloc.
     int b = __builtin_bit_cast(int, v);
     v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-        b, b, dpp_ctrl::kQuadPerm1032, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false));
+        0, b, dpp_ctrl::kQuadPerm1032, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false));
     b = __builtin_bit_cast(int, v);
     v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-        b, b, dpp_ctrl::kQuadPerm2301, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false));
+        0, b, dpp_ctrl::kQuadPerm2301, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false));
     b = __builtin_bit_cast(int, v);
     v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-        b, b, dpp_ctrl::kRowHalfMirror, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false));
+        0, b, dpp_ctrl::kRowHalfMirror, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false));
     b = __builtin_bit_cast(int, v);
     v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-        b, b, dpp_ctrl::kRowMirror, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false));
+        0, b, dpp_ctrl::kRowMirror, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false));
     v += shfl_xor16_f32_permlane(v);
     return v;
 #else
@@ -222,14 +224,15 @@ template <bool UseDpp = true>
 __device__ __forceinline__ int32_t wave_sum_i32(int32_t v) {
 #if defined(HIX2_RDNA)
     if constexpr (UseDpp) {
+        // Pass old=0 so LLVM natively folds update_dpp into v_add_nc_u32_dpp (bound_ctrl:1).
         v += __builtin_amdgcn_update_dpp(
-            v, v, dpp_ctrl::kQuadPerm1032, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false);
+            0, v, dpp_ctrl::kQuadPerm1032, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false);
         v += __builtin_amdgcn_update_dpp(
-            v, v, dpp_ctrl::kQuadPerm2301, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false);
+            0, v, dpp_ctrl::kQuadPerm2301, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false);
         v += __builtin_amdgcn_update_dpp(
-            v, v, dpp_ctrl::kRowHalfMirror, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false);
+            0, v, dpp_ctrl::kRowHalfMirror, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false);
         v += __builtin_amdgcn_update_dpp(
-            v, v, dpp_ctrl::kRowMirror, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false);
+            0, v, dpp_ctrl::kRowMirror, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false);
         v += shfl_xor16_i32_permlane(v);
         return v;
     }
@@ -260,22 +263,37 @@ __device__ __forceinline__ float wave_max_f32_swz(float v) {
     return v;
 }
 
+__device__ __forceinline__ float wave_max_f32_dpp_asm(float v) {
+#if defined(HIX2_RDNA)
+    // Direct DPP16 ALU asm avoids clang emitting v_mov_b32_dpp + v_max_f32 v,v,v + v_max_f32
+    // for fmaxf NaN canonicalization. Use only in kernels with VGPR headroom; default
+    // wave_max_f32_dpp keeps LLVM-schedulable intrinsics to avoid blocking regalloc.
+    asm("v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "+v"(v));
+    asm("v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "+v"(v));
+    asm("v_max_f32_dpp %0, %0, %0 row_half_mirror row_mask:0xf bank_mask:0xf" : "+v"(v));
+    asm("v_max_f32_dpp %0, %0, %0 row_mirror row_mask:0xf bank_mask:0xf" : "+v"(v));
+    return fmaxf(v, shfl_xor16_f32_permlane(v));
+#else
+    return wave_max_f32_swz(v);
+#endif
+}
+
 __device__ __forceinline__ float wave_max_f32_dpp(float v) {
 #if defined(HIX2_RDNA)
+    // Pass old=0 to eliminate the redundant v_mov_b32 copy while preserving LLVM regalloc.
     int b = __builtin_bit_cast(int, v);
     v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-        b, b, dpp_ctrl::kQuadPerm1032, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false)));
+        0, b, dpp_ctrl::kQuadPerm1032, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false)));
     b = __builtin_bit_cast(int, v);
     v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-        b, b, dpp_ctrl::kQuadPerm2301, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false)));
+        0, b, dpp_ctrl::kQuadPerm2301, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false)));
     b = __builtin_bit_cast(int, v);
     v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-        b, b, dpp_ctrl::kRowHalfMirror, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false)));
+        0, b, dpp_ctrl::kRowHalfMirror, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false)));
     b = __builtin_bit_cast(int, v);
     v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-        b, b, dpp_ctrl::kRowMirror, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false)));
-    v = fmaxf(v, shfl_xor16_f32_permlane(v));
-    return v;
+        0, b, dpp_ctrl::kRowMirror, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false)));
+    return fmaxf(v, shfl_xor16_f32_permlane(v));
 #else
     return wave_max_f32_swz(v);
 #endif

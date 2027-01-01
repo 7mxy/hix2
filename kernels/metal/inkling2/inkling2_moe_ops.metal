@@ -8,6 +8,7 @@
 // - hix2_build_moe_unique_groups
 
 #include "hix2_metal_common.h"
+#include "hix2_metal_moe_sort.h"
 #include "hix2_metal_reduce.h"
 
 #ifndef HIX2_MOE_SKIP_EID
@@ -274,4 +275,14 @@ kernel void hix2_build_moe_unique_groups(
         }
     }
     if (tid == 0u) *num_uniq = (total_groups < a.max_groups) ? total_groups : a.max_groups;
+}
+
+kernel void hix2_inkling2_moe_sort_tiles_1cta(
+    constant Hix2MoeSortTilesArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint32_t w_buf[8 * 512];
+    threadgroup uint32_t s_wave_e[8];
+    threadgroup uint32_t s_wave_t[8];
+    hix2_metal_moe_sort_tiles_1cta_impl(args, bg.x, tid, w_buf, s_wave_e, s_wave_t);
 }

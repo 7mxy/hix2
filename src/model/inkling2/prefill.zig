@@ -15,6 +15,7 @@ const dense_gemm = @import("../dense_gemm.zig");
 const visit_ops = @import("visit_ops.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
 const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
+const hi2_v7_pack = @import("hi2_v7_pack.zig");
 const steer_mod = @import("steer.zig");
 
 const SEED_BASE: u64 = decode.SEED_BASE;
@@ -138,6 +139,7 @@ pub const Phase3Kernels = struct {
     fitq2: fitq_loader_common.Fitq2Kernels = .{},
     softcap_swiglu: ?hal.KernelDesc = null,
     build_moe_groups: ?hal.KernelDesc = null,
+    moe_sort_tiles_1cta: ?hal.KernelDesc = null,
     hi2_v7: ?hi2_v7_loader.Hi2V7Kernels = null,
     rkv_prefill_kv_prep: ?hal.KernelDesc = null,
     rkv_prefill_attn: [5]?hal.KernelDesc = .{ null, null, null, null, null },
@@ -185,6 +187,7 @@ pub fn loadPhase3KernelsForDev(
         return error.MissingKernelModule;
     const softcap_swiglu_k: ?hal.KernelDesc = if (moe_ops_mod) |mm| (device.getKernel(mm, "hix2_softcapped_swiglu_f16") catch null) else null;
     const build_moe_groups_k: ?hal.KernelDesc = if (moe_ops_mod) |mm| (device.getKernel(mm, "hix2_build_moe_unique_groups") catch null) else null;
+    const moe_sort_tiles_1cta_k: ?hal.KernelDesc = if (moe_ops_mod) |mm| (device.getKernel(mm, "hix2_inkling2_moe_sort_tiles_1cta") catch null) else null;
     const rkv_mod = device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "inkling2_rkv_attn.hsaco") catch null;
     const rkv_prefill_kv_prep_k: ?hal.KernelDesc = if (rkv_mod) |rm| (device.getKernel(rm, "hix2_inkling2_prefill_kv_prep_rkv") catch null) else null;
     const rkv_batched_kv_prep_k: ?hal.KernelDesc = if (rkv_mod) |rm| (device.getKernel(rm, "hix2_inkling2_batched_kv_prep_rkv") catch null) else null;
@@ -278,6 +281,7 @@ pub fn loadPhase3KernelsForDev(
         .fitq2 = fitq2_k,
         .softcap_swiglu = softcap_swiglu_k,
         .build_moe_groups = build_moe_groups_k,
+        .moe_sort_tiles_1cta = moe_sort_tiles_1cta_k,
         .hi2_v7 = if (dev_idx == 0) hi2_v7_loader.loadOptionalKernels(allocator, io, device, hsaco_dir) else null,
         .rkv_prefill_kv_prep = rkv_prefill_kv_prep_k,
         .rkv_prefill_attn = rkv_prefill_attn_k,
@@ -486,7 +490,7 @@ pub const PrefillWorkspace = struct {
             .pred_rwts_s = try arena.alloc(top_k * @sizeOf(f32), 64),
             .sorted_ids_s = try arena.alloc(pairs * @sizeOf(i32), 64),
             .cta_info_s = try arena.alloc(max_ctas * @sizeOf(abi.Hix2MoeCtaInfo), 64),
-            .num_ctas_s = try arena.alloc(@sizeOf(u32), 64),
+            .num_ctas_s = try arena.alloc(2 * @sizeOf(u32), 64),
             .x_i8_s = try arena.alloc(pairs * H, 64),
             .x_sc_s = try arena.alloc(pairs * @sizeOf(f32), 64),
             .gu_s = try arena.alloc(pairs * 2 * inter * @sizeOf(u16), 64),
@@ -1158,15 +1162,36 @@ fn submitVisitPreD1(
         .qk_clip = cfg.qk_l2_clip_threshold,
         .rms_eps = cfg.rms_norm_eps,
     };
+    const is_metal = (m.device.gfxTarget(q.dev_idx) == hal.METAL_GFX_TARGET);
+    const stage_ring_wrap = is_metal and
+        PagerMod.isHi2Kv(kv_mode) and
+        ve.window > 0 and
+        cur_m_u32 > 1 and
+        (@as(u64, pos_u32) + @as(u64, cur_m_u32) > @as(u64, ve.window)) and
+        ws.split_o_s.size >= @as(usize, cur_m_u32) * @as(usize, nkv) * 272;
     if (PagerMod.isHi2Kv(kv_mode)) {
-        const kp_rkv = abi.Hix2Inkling2PrefillKvPrepRkvArgs{
-            .base = kp,
-            .side_slot_va = m.pager.rkvSideSlotVaForSeq(v, seq_idx),
-            .side_sink_rows = PagerMod.rkvSinkRowsForVisit(v),
-            .side_win_cap = PagerMod.RKV_WIN_CAP,
-        };
         const prep_k = k.rkv_prefill_kv_prep orelse return error.MissingHi2KvKernels;
-        try m.device.submitKernelEx(q, prep_k, .{ nkv, cur_m_u32, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp_rkv), null, q_pipe);
+        if (stage_ring_wrap) {
+            // Stage chunk KV linearly into unused split_o_s so sliding-window history stays intact during attention.
+            var kp_stage = kp;
+            kp_stage.kv_pool_va = ws.split_o_s.va;
+            kp_stage.block_table_va = 0;
+            const kp_stage_rkv = abi.Hix2Inkling2PrefillKvPrepRkvArgs{
+                .base = kp_stage,
+                .side_slot_va = 0,
+                .side_sink_rows = 0,
+                .side_win_cap = 0,
+            };
+            try m.device.submitKernelEx(q, prep_k, .{ nkv, cur_m_u32, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp_stage_rkv), null, q_pipe);
+        } else {
+            const kp_rkv = abi.Hix2Inkling2PrefillKvPrepRkvArgs{
+                .base = kp,
+                .side_slot_va = m.pager.rkvSideSlotVaForSeq(v, seq_idx),
+                .side_sink_rows = PagerMod.rkvSinkRowsForVisit(v),
+                .side_win_cap = PagerMod.RKV_WIN_CAP,
+            };
+            try m.device.submitKernelEx(q, prep_k, .{ nkv, cur_m_u32, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp_rkv), null, q_pipe);
+        }
     } else {
         try m.device.submitKernelEx(q, k.kv_prep_paged, .{ nkv, cur_m_u32, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp), null, q_pipe);
     }
@@ -1181,7 +1206,9 @@ fn submitVisitPreD1(
         .head_dim = D,
         .pad = 0,
     };
-    try m.device.submitKernelEx(q, k.kv_state_commit, .{ nkv, 1, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kvc), null, q_pipe);
+    if (!stage_ring_wrap) {
+        try m.device.submitKernelEx(q, k.kv_state_commit, .{ nkv, 1, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kvc), null, q_pipe);
+    }
 
     if (ws.spotlight) |hook| {
         try hook.onVisit(hook.ctx, q, .{
@@ -1213,7 +1240,7 @@ fn submitVisitPreD1(
                 .kv_pool_va = vis.kv_pool_va,
                 .block_table_va = vis.block_table_va,
                 .out_va = ws.attn_out_s.va,
-                .split_o_va = ws.split_o_s.va,
+                .split_o_va = if (ns_rkv > 1 or stage_ring_wrap) ws.split_o_s.va else 0,
                 .split_m_va = ws.split_m_s.va,
                 .split_l_va = ws.split_l_s.va,
                 .m_tokens = cur_m_u32,
@@ -1257,6 +1284,17 @@ fn submitVisitPreD1(
         } else {
             const rkv_k = k.rkv_prefill_attn[mode_idx] orelse return error.MissingHi2KvKernels;
             try m.device.submitKernelEx(q, rkv_k, .{ nkv, cur_m_u32, ns_rkv }, .{ 96, 1, 1 }, 0, std.mem.asBytes(&rkv_sp), null, q_pipe);
+        }
+        if (stage_ring_wrap) {
+            const prep_k = k.rkv_prefill_kv_prep orelse return error.MissingHi2KvKernels;
+            const kp_commit = abi.Hix2Inkling2PrefillKvPrepRkvArgs{
+                .base = kp,
+                .side_slot_va = m.pager.rkvSideSlotVaForSeq(v, seq_idx),
+                .side_sink_rows = PagerMod.rkvSinkRowsForVisit(v),
+                .side_win_cap = PagerMod.RKV_WIN_CAP,
+            };
+            try m.device.submitKernelEx(q, prep_k, .{ nkv, cur_m_u32, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp_commit), null, q_pipe);
+            try m.device.submitKernelEx(q, k.kv_state_commit, .{ nkv, 1, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kvc), null, q_pipe);
         }
         if (ns_rkv > 1) {
             const cb_args = abi.Hix2PrefillAttnCombineArgs{
@@ -1547,6 +1585,53 @@ fn submitVisitMoEA8PrefillEx(
     if (m.expert_format == .hi2blob7_v7) {
         const H = cfg.hidden_size;
         const top_k = cfg.num_experts_per_tok;
+        const ve = PagerMod.VISIT_TABLE[v];
+        const ln2_off_va = ws.ln2_s.va + @as(u64, row_offset) * H * @sizeOf(u16);
+        const exp_out_off_va = ws.expert_outs_s.va + @as(u64, row_offset) * top_k * H * @sizeOf(u16);
+        if (m.hi2_v7_k) |v7k| {
+            if (k.softcap_swiglu) |sw_k| {
+                const w13_list = m.hi2_v7_w13[ve.layer_idx];
+                const w2_list = m.hi2_v7_w2[ve.layer_idx];
+                const tbl13_va = m.hi2_v7_w13_tbl_va[ve.layer_idx];
+                const tbl2_va = m.hi2_v7_w2_tbl_va[ve.layer_idx];
+                if (hi2_v7_pack.canUseGroupedMoeV7Metal(v7k, w13_list, w2_list, tbl13_va, tbl2_va, H, m.inter_local)) {
+                    const rids_off_va = ws.router_ids_s.va + @as(u64, row_offset) * top_k * @sizeOf(u32);
+                    try hi2_v7_pack.dispatchMoeExpertsV7GroupedMetal(
+                        m.device,
+                        q,
+                        v7k,
+                        sw_k,
+                        k.moe_sort_tiles_1cta,
+                        w13_list,
+                        w2_list,
+                        tbl13_va,
+                        tbl2_va,
+                        @intCast(count),
+                        top_k,
+                        H,
+                        m.inter_local,
+                        cfg.mlp_gate_softcap,
+                        cfg.mlp_up_softcap,
+                        ln2_off_va,
+                        ws.gu_s.va,
+                        exp_out_off_va,
+                        .{
+                            .rids_va = rids_off_va,
+                            .x_i8_va = ws.x_i8_s.va,
+                            .x_sc_va = ws.x_sc_s.va,
+                            .swiglu_f16_va = ws.moe_x_f16_s.va,
+                            .sorted_ids_va = ws.sorted_ids_s.va,
+                            .cta_info_va = ws.cta_info_s.va,
+                            .num_ctas_va = ws.num_ctas_s.va,
+                            .sorted_ids_bytes = ws.sorted_ids_s.size,
+                            .cta_info_bytes = ws.cta_info_s.size,
+                        },
+                        first_opts,
+                    );
+                    return;
+                }
+            }
+        }
         const tk_usize: usize = @intCast(top_k);
         const rids_len = count * tk_usize;
         const rids_buf = if (rids_len <= m.host_rids.len) m.host_rids[0..rids_len] else try m.allocator.alloc(u32, rids_len);
@@ -1555,9 +1640,6 @@ fn submitVisitMoEA8PrefillEx(
         try m.device.waitSignal(q, sig, 10_000_000_000);
         const byte_off = ws.router_ids_s.offset + row_offset * tk_usize * @sizeOf(u32);
         try m.device.copyD2H(std.mem.sliceAsBytes(rids_buf), ws.arena.buf, byte_off);
-        const ve = PagerMod.VISIT_TABLE[v];
-        const ln2_off_va = ws.ln2_s.va + @as(u64, row_offset) * H * @sizeOf(u16);
-        const exp_out_off_va = ws.expert_outs_s.va + @as(u64, row_offset) * top_k * H * @sizeOf(u16);
         try m.dispatchMoeLayerV7(q, ve.layer_idx, rids_buf, ln2_off_va, ws.gu_s.va, exp_out_off_va, first_opts);
         return;
     }
@@ -4186,6 +4268,7 @@ pub fn runRaggedStep48VisitTp(
                     null;
                 if (tiled_kp_opt) |tkp| {
                     var psp_pf = psp_rkv;
+                    if (ns_rkv <= 1) psp_pf.base.split_o_va = 0;
                     // Tiled prefill reads rotated quantized KV rows directly (S4+W32 FP16 side-slot is decode-only).
                     psp_pf.side_slot_va = 0;
                     psp_pf.side_sink_rows = 0;
@@ -4194,7 +4277,9 @@ pub fn runRaggedStep48VisitTp(
                     try m.device.submitKernelEx(queues[r], tkp, .{ q_tiles_rkv_p, nkv, ns_rkv }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&psp_pf), null, q_par);
                 } else {
                     const rattn_p = k.rkv_prefill_attn[mode_idx_p] orelse return error.MissingHi2KvKernels;
-                    try m.device.submitKernelEx(queues[r], rattn_p, .{ nkv, P_u32, ns_rkv }, .{ 96, 1, 1 }, 0, std.mem.asBytes(&psp_rkv), null, q_par);
+                    var psp_ut = psp_rkv;
+                    if (ns_rkv <= 1) psp_ut.base.split_o_va = 0;
+                    try m.device.submitKernelEx(queues[r], rattn_p, .{ nkv, P_u32, ns_rkv }, .{ 96, 1, 1 }, 0, std.mem.asBytes(&psp_ut), null, q_par);
                 }
             } else if (l3_cfg.num_splits == 1) {
                 const at_args = abi.Hix2PrefillAttnArgs{

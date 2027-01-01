@@ -305,6 +305,8 @@ pub const BatchedDecodeWorkspace = struct {
     fitq2_swiglu_s: ?ArenaMod.VramSlice = null,
     fitq2_groups_s: ?ArenaMod.VramSlice = null,
     fitq2_num_uniq_s: ?ArenaMod.VramSlice = null,
+    v7_x_i8_s: ?ArenaMod.VramSlice = null,
+    v7_x_sc_s: ?ArenaMod.VramSlice = null,
     tp_logits_stage: ?hal.GpuBuf = null,
     host_full_logits: ?[]f32 = null,
     host_logits_alloc: ?std.mem.Allocator = null,
@@ -337,6 +339,10 @@ pub const BatchedDecodeWorkspace = struct {
             (max_pairs * max_rot_cols + max_pairs * fitq2_k_blk * @sizeOf(f32) * 2 + max_pairs * inter * @sizeOf(u16) + fitq2_max_groups * @sizeOf(abi.Hix2MoeUniqueGroup) + 4096)
         else
             0;
+        const v7_scratch_bytes: usize = if (m.expert_format == .hi2blob7_v7)
+            (max_pairs * max_rot_cols + max_pairs * @sizeOf(f32) + 256)
+        else
+            0;
         const meta_stride_bytes: usize = std.mem.alignForward(usize, B * @sizeOf(u32), 64);
         const meta_stride_u32: usize = meta_stride_bytes / @sizeOf(u32);
 
@@ -360,6 +366,7 @@ pub const BatchedDecodeWorkspace = struct {
             (emod * 2 + 16) * @sizeOf(u32) +
             lm_B * v_size * @sizeOf(f32) +
             fitq2_scratch_bytes +
+            v7_scratch_bytes +
             4 * 1024 * 1024;
         var arena = try ArenaMod.VramArena.init(device, m.dev_idx, exact_bytes, kind);
         errdefer arena.deinit(device);
@@ -440,6 +447,8 @@ pub const BatchedDecodeWorkspace = struct {
             .fitq2_swiglu_s = if (m.source_format == .fitq2_dir) try arena.alloc(max_pairs * inter * @sizeOf(u16), 64) else null,
             .fitq2_groups_s = if (m.source_format == .fitq2_dir) try arena.alloc(fitq2_max_groups * @sizeOf(abi.Hix2MoeUniqueGroup), 64) else null,
             .fitq2_num_uniq_s = if (m.source_format == .fitq2_dir) try arena.alloc(@sizeOf(u32), 64) else null,
+            .v7_x_i8_s = if (m.expert_format == .hi2blob7_v7) try arena.alloc(max_pairs * max_rot_cols, 64) else null,
+            .v7_x_sc_s = if (m.expert_format == .hi2blob7_v7) try arena.alloc(max_pairs * @sizeOf(f32), 64) else null,
         };
     }
 
@@ -1528,6 +1537,48 @@ fn submitVisitD2ToMoE(
     const emod = lay.expert_mod;
 
     if (m.expert_format == .hi2blob7_v7) {
+        if (m.hi2_v7_k) |v7k| {
+            if (k.softcap_swiglu) |sw_k| {
+                if (ws.v7_x_i8_s) |xi8| {
+                    if (ws.v7_x_sc_s) |xsc| {
+                        const w13_list = m.hi2_v7_w13[ve.layer_idx];
+                        const w2_list = m.hi2_v7_w2[ve.layer_idx];
+                        const tbl13_va = m.hi2_v7_w13_tbl_va[ve.layer_idx];
+                        const tbl2_va = m.hi2_v7_w2_tbl_va[ve.layer_idx];
+                        if (hi2_v7_pack.canUseGroupedMoeV7Metal(v7k, w13_list, w2_list, tbl13_va, tbl2_va, cfg.hidden_size, m.inter_local)) {
+                            try hi2_v7_pack.dispatchMoeExpertsV7GroupedMetal(
+                                m.device,
+                                q,
+                                v7k,
+                                sw_k,
+                                null,
+                                w13_list,
+                                w2_list,
+                                tbl13_va,
+                                tbl2_va,
+                                B,
+                                top_k,
+                                cfg.hidden_size,
+                                m.inter_local,
+                                cfg.mlp_gate_softcap,
+                                cfg.mlp_up_softcap,
+                                ws.ln2_s.va,
+                                ws.gu_s.va,
+                                ws.expert_outs_s.va,
+                                .{
+                                    .rids_va = ws.router_ids_s.va,
+                                    .x_i8_va = xi8.va,
+                                    .x_sc_va = xsc.va,
+                                    .swiglu_f16_va = ws.x_rot_s.va,
+                                },
+                                .{ .barrier = true },
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         const b_usize: usize = @intCast(B);
         const tk_usize: usize = @intCast(top_k);
         const rids_len = b_usize * tk_usize;

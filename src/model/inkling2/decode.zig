@@ -355,6 +355,8 @@ pub const MegaModel = struct {
     hi2_v7_k: ?hi2_v7_loader.Hi2V7Kernels = null,
     hi2_v7_w13: [cfg.num_hidden_layers][]hi2_v7_loader.Hi2V7Mat = @splat(&.{}),
     hi2_v7_w2: [cfg.num_hidden_layers][]hi2_v7_loader.Hi2V7Mat = @splat(&.{}),
+    hi2_v7_w13_tbl_va: [cfg.num_hidden_layers]u64 = @splat(0),
+    hi2_v7_w2_tbl_va: [cfg.num_hidden_layers]u64 = @splat(0),
     hi2_v7_x_i8_va: u64 = 0,
     hi2_v7_x_sc_va: u64 = 0,
     hi2_v7_f32_scratch_va: u64 = 0,
@@ -1634,6 +1636,7 @@ pub const MegaModel = struct {
             std.mem.alignForward(usize, @max(@as(usize, cfg.hidden_size), inter_glob), 64) +
                 64 +
                 std.mem.alignForward(usize, @max(2 * inter_glob, @as(usize, cfg.hidden_size)) * @sizeOf(f32), 64) +
+                cfg.num_hidden_layers * 2 * (std.mem.alignForward(usize, n_exp * @sizeOf(abi.Hix2Hi2V7MoeExpertEntry), 64) + 64) +
                 256
         else
             0;
@@ -2589,8 +2592,30 @@ pub const MegaModel = struct {
                         inter,
                     )) orelse return error.MissingEntry;
                 }
+                const tbl13 = try allocator.alloc(abi.Hix2Hi2V7MoeExpertEntry, n_exp);
+                defer allocator.free(tbl13);
+                const tbl2 = try allocator.alloc(abi.Hix2Hi2V7MoeExpertEntry, n_exp);
+                defer allocator.free(tbl2);
+                for (0..n_exp) |e| {
+                    tbl13[e] = .{
+                        .desc_va = list13[e].desc_va,
+                        .inv_col_scale_va = list13[e].inv_col_scale_va,
+                        .post_unrot_scale_va = list13[e].post_unrot_scale_va,
+                        .pad0 = 0,
+                    };
+                    tbl2[e] = .{
+                        .desc_va = list2[e].desc_va,
+                        .inv_col_scale_va = list2[e].inv_col_scale_va,
+                        .post_unrot_scale_va = list2[e].post_unrot_scale_va,
+                        .pad0 = 0,
+                    };
+                }
+                const tbl13_va = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(tbl13), 64)).va;
+                const tbl2_va = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(tbl2), 64)).va;
                 self.hi2_v7_w13[l] = list13;
                 self.hi2_v7_w2[l] = list2;
+                self.hi2_v7_w13_tbl_va[l] = tbl13_va;
+                self.hi2_v7_w2_tbl_va[l] = tbl2_va;
                 w1_descs_va = list13[0].desc_va;
                 w2_descs_va = list2[0].desc_va;
                 w3_descs_va = 0;

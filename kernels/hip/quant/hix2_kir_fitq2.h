@@ -3209,6 +3209,173 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                     ? fitq2_make_lane_plan<IsSpec ? SpecCode : HIX2_FITQ_CODE_FQ3>(dec_r, dec_half)
                     : dec_plan;
 
+                auto issue_kb_v4lo = [&](uint32_t kb_i, uint4& ox0, uint4& ox1,
+                                         Fitq2LoWords& ow00, Fitq2LoWords& ow01,
+                                         Fitq2LoWords& ow10, Fitq2LoWords& ow11) __attribute__((always_inline)) {
+                    const uint32_t ktb = kb_i * 8u;
+                    const uint32_t kte = ((ktb + 8u) < k_tiles) ? (ktb + 8u) : k_tiles;
+                    const uint32_t nkw = (kte - ktb) * 4u;
+                    const uint32_t t0 = rt * 8u + hw_tile_loc;
+                    const uint32_t t1 = t0 + 4u;
+                    const uint32_t kt0 = ktb + kt_loc_thr;
+                    const uint32_t kt1 = kt0 + 4u;
+                    const bool okt0 = (kt0 < kte);
+                    const bool okt1 = (kt1 < kte);
+                    const bool r0_ok = (t0 < n_rt_16);
+                    const bool r1_ok = (t1 < n_rt_16);
+                    G_CPTR(uint32_t) p00 = qdata_u32 + (static_cast<uint64_t>(kt0) * n_rt_16 + t0) * W_d;
+                    G_CPTR(uint32_t) p01 = p00 + 4u * W_d;
+                    G_CPTR(uint32_t) p10 = p00 + static_cast<uint64_t>(4u * n_rt_16) * W_d;
+                    G_CPTR(uint32_t) p11 = p10 + 4u * W_d;
+                    const uint32_t x_sr = (x_tm < count) ? src_row_lds[x_tm] : 0u;
+                    G_CPTR(uint32_t) x_row_p = xi_base + static_cast<uint64_t>(x_sr) * k_words +
+                        static_cast<uint64_t>(ktb) * 4u + x_kw4;
+                    ox0 = make_uint4(0u, 0u, 0u, 0u);
+                    ox1 = make_uint4(0u, 0u, 0u, 0u);
+                    if (x_tm < count) {
+                        if (x_kw4 < nkw) ox0 = *reinterpret_cast<G_CPTR(uint4)>(x_row_p);
+                        if (16u + x_kw4 < nkw) ox1 = *reinterpret_cast<G_CPTR(uint4)>(x_row_p + 16u);
+                    }
+                    ow00 = {}; ow01 = {}; ow10 = {}; ow11 = {};
+                    if (okt0 && r0_ok) ow00 = fitq2_next_lo<SpecCode>(p00, dec_r, dyn);
+                    if (okt0 && r1_ok) ow01 = fitq2_next_lo<SpecCode>(p01, dec_r, dyn);
+                    if (okt1 && r0_ok) ow10 = fitq2_next_lo<SpecCode>(p10, dec_r, dyn);
+                    if (okt1 && r1_ok) ow11 = fitq2_next_lo<SpecCode>(p11, dec_r, dyn);
+                };
+
+                auto stage_kb_v4lo = [&](uint32_t kb_i, const uint4& xv0, const uint4& xv1,
+                                         const Fitq2LoWords& w00, const Fitq2LoWords& w01,
+                                         const Fitq2LoWords& w10, const Fitq2LoWords& w11) __attribute__((always_inline)) {
+                    const uint32_t ktb = kb_i * 8u;
+                    const uint32_t kte = ((ktb + 8u) < k_tiles) ? (ktb + 8u) : k_tiles;
+                    const uint32_t t0 = rt * 8u + hw_tile_loc;
+                    const uint32_t t1 = t0 + 4u;
+                    const uint32_t kt0 = ktb + kt_loc_thr;
+                    const uint32_t kt1 = kt0 + 4u;
+                    const bool okt0 = (kt0 < kte);
+                    const bool okt1 = (kt1 < kte);
+                    const bool r0_ok = (t0 < n_rt_16);
+                    const bool r1_ok = (t1 < n_rt_16);
+                    *reinterpret_cast<uint4*>(&smem_bn128.pipe.s_a[x_tm][x_kw4]) = xv0;
+                    if (ktb + 4u < kte) {
+                        *reinterpret_cast<uint4*>(&smem_bn128.pipe.s_a[x_tm][16u + x_kw4]) = xv1;
+                    }
+                    const uint32_t c0 = hw_tile_loc * 16u + dec_r;
+                    const uint32_t c1 = (4u + hw_tile_loc) * 16u + dec_r;
+                    uint32_t q[4] = {0u, 0u, 0u, 0u};
+                    if constexpr (IsSpec) {
+                        if (okt0 && r0_ok) fitq2_decode_v4_lo_a16_preloaded<SpecCode>(w00.coarse0, w00.fine, dec_r, dec_half, plan_eff, q);
+                    } else if constexpr (CodeId == kFitq2V4LoId) {
+                        if (okt0 && r0_ok) fitq2_decode_tile_row_v4<CodeId, false, false, true, true>(qdata_u32, t0, n_rt_16, kt0, dec_r, dec_half, plan_eff, dyn, 0u, q, w00);
+                    }
+                    smem_bn128.pipe.lds_w[dec_kw0 + 0u][c0] = q[0];
+                    smem_bn128.pipe.lds_w[dec_kw0 + 1u][c0] = q[1];
+                    smem_bn128.pipe.lds_w[dec_kw0 + 2u][c0] = q[2];
+                    smem_bn128.pipe.lds_w[dec_kw0 + 3u][c0] = q[3];
+                    q[0] = q[1] = q[2] = q[3] = 0u;
+                    if constexpr (IsSpec) {
+                        if (okt0 && r1_ok) fitq2_decode_v4_lo_a16_preloaded<SpecCode>(w01.coarse0, w01.fine, dec_r, dec_half, plan_eff, q);
+                    } else if constexpr (CodeId == kFitq2V4LoId) {
+                        if (okt0 && r1_ok) fitq2_decode_tile_row_v4<CodeId, false, false, true, true>(qdata_u32, t1, n_rt_16, kt0, dec_r, dec_half, plan_eff, dyn, 0u, q, w01);
+                    }
+                    smem_bn128.pipe.lds_w[dec_kw0 + 0u][c1] = q[0];
+                    smem_bn128.pipe.lds_w[dec_kw0 + 1u][c1] = q[1];
+                    smem_bn128.pipe.lds_w[dec_kw0 + 2u][c1] = q[2];
+                    smem_bn128.pipe.lds_w[dec_kw0 + 3u][c1] = q[3];
+                    if (ktb + 4u < kte) {
+                        q[0] = q[1] = q[2] = q[3] = 0u;
+                        if constexpr (IsSpec) {
+                            if (okt1 && r0_ok) fitq2_decode_v4_lo_a16_preloaded<SpecCode>(w10.coarse0, w10.fine, dec_r, dec_half, plan_eff, q);
+                        } else if constexpr (CodeId == kFitq2V4LoId) {
+                            if (okt1 && r0_ok) fitq2_decode_tile_row_v4<CodeId, false, false, true, true>(qdata_u32, t0, n_rt_16, kt1, dec_r, dec_half, plan_eff, dyn, 0u, q, w10);
+                        }
+                        smem_bn128.pipe.lds_w[16u + dec_kw0 + 0u][c0] = q[0];
+                        smem_bn128.pipe.lds_w[16u + dec_kw0 + 1u][c0] = q[1];
+                        smem_bn128.pipe.lds_w[16u + dec_kw0 + 2u][c0] = q[2];
+                        smem_bn128.pipe.lds_w[16u + dec_kw0 + 3u][c0] = q[3];
+                        q[0] = q[1] = q[2] = q[3] = 0u;
+                        if constexpr (IsSpec) {
+                            if (okt1 && r1_ok) fitq2_decode_v4_lo_a16_preloaded<SpecCode>(w11.coarse0, w11.fine, dec_r, dec_half, plan_eff, q);
+                        } else if constexpr (CodeId == kFitq2V4LoId) {
+                            if (okt1 && r1_ok) fitq2_decode_tile_row_v4<CodeId, false, false, true, true>(qdata_u32, t1, n_rt_16, kt1, dec_r, dec_half, plan_eff, dyn, 0u, q, w11);
+                        }
+                        smem_bn128.pipe.lds_w[16u + dec_kw0 + 0u][c1] = q[0];
+                        smem_bn128.pipe.lds_w[16u + dec_kw0 + 1u][c1] = q[1];
+                        smem_bn128.pipe.lds_w[16u + dec_kw0 + 2u][c1] = q[2];
+                        smem_bn128.pipe.lds_w[16u + dec_kw0 + 3u][c1] = q[3];
+                    }
+                };
+
+                auto issue_kb_p8 = [&](uint32_t kb_i, uint4& ox0, uint4& ox1,
+                                       uint4& ow00, uint4& ow01, uint4& ow10, uint4& ow11) __attribute__((always_inline)) {
+                    const uint32_t ktb = kb_i * 8u;
+                    const uint32_t kte = ((ktb + 8u) < k_tiles) ? (ktb + 8u) : k_tiles;
+                    const uint32_t nkw = (kte - ktb) * 4u;
+                    const uint32_t x_sr = (x_tm < count) ? src_row_lds[x_tm] : 0u;
+                    G_CPTR(uint32_t) x_row_p = xi_base + static_cast<uint64_t>(x_sr) * k_words +
+                        static_cast<uint64_t>(ktb) * 4u + x_kw4;
+                    ox0 = make_uint4(0u, 0u, 0u, 0u);
+                    ox1 = make_uint4(0u, 0u, 0u, 0u);
+                    if (x_tm < count) {
+                        if (x_kw4 < nkw) ox0 = *reinterpret_cast<G_CPTR(uint4)>(x_row_p);
+                        if (16u + x_kw4 < nkw) ox1 = *reinterpret_cast<G_CPTR(uint4)>(x_row_p + 16u);
+                    }
+                    const uint32_t r0 = rt * 128u + p8_rr0;
+                    const uint32_t r1 = r0 + 64u;
+                    const bool ok0 = (r0 < desc->r_total);
+                    const bool ok1 = (r1 < desc->r_total);
+                    G_CPTR(uint32_t) wp0 = qdata_u32 + static_cast<uint64_t>(r0) * k_words + static_cast<uint64_t>(ktb) * 4u + p8_kw4;
+                    G_CPTR(uint32_t) wp1 = qdata_u32 + static_cast<uint64_t>(r1) * k_words + static_cast<uint64_t>(ktb) * 4u + p8_kw4;
+                    ow00 = make_uint4(0u, 0u, 0u, 0u); ow01 = make_uint4(0u, 0u, 0u, 0u);
+                    ow10 = make_uint4(0u, 0u, 0u, 0u); ow11 = make_uint4(0u, 0u, 0u, 0u);
+                    if (p8_kw4 < nkw) {
+                        if (ok0) ow00 = *reinterpret_cast<G_CPTR(uint4)>(wp0);
+                        if (ok1) ow01 = *reinterpret_cast<G_CPTR(uint4)>(wp1);
+                    }
+                    if (16u + p8_kw4 < nkw) {
+                        if (ok0) ow10 = *reinterpret_cast<G_CPTR(uint4)>(wp0 + 16u);
+                        if (ok1) ow11 = *reinterpret_cast<G_CPTR(uint4)>(wp1 + 16u);
+                    }
+                };
+
+                auto stage_kb_p8 = [&](uint32_t kb_i, const uint4& xv0, const uint4& xv1,
+                                       const uint4& w00, const uint4& w01, const uint4& w10, const uint4& w11) __attribute__((always_inline)) {
+                    const uint32_t ktb = kb_i * 8u;
+                    const uint32_t kte = ((ktb + 8u) < k_tiles) ? (ktb + 8u) : k_tiles;
+                    *reinterpret_cast<uint4*>(&smem_bn128.pipe.s_a[x_tm][x_kw4]) = xv0;
+                    smem_bn128.pipe.lds_w[p8_kw4 + 0u][p8_rr0] = w00.x ^ 0x80808080u;
+                    smem_bn128.pipe.lds_w[p8_kw4 + 1u][p8_rr0] = w00.y ^ 0x80808080u;
+                    smem_bn128.pipe.lds_w[p8_kw4 + 2u][p8_rr0] = w00.z ^ 0x80808080u;
+                    smem_bn128.pipe.lds_w[p8_kw4 + 3u][p8_rr0] = w00.w ^ 0x80808080u;
+                    smem_bn128.pipe.lds_w[p8_kw4 + 0u][p8_rr0 + 64u] = w01.x ^ 0x80808080u;
+                    smem_bn128.pipe.lds_w[p8_kw4 + 1u][p8_rr0 + 64u] = w01.y ^ 0x80808080u;
+                    smem_bn128.pipe.lds_w[p8_kw4 + 2u][p8_rr0 + 64u] = w01.z ^ 0x80808080u;
+                    smem_bn128.pipe.lds_w[p8_kw4 + 3u][p8_rr0 + 64u] = w01.w ^ 0x80808080u;
+                    if (ktb + 4u < kte) {
+                        *reinterpret_cast<uint4*>(&smem_bn128.pipe.s_a[x_tm][16u + x_kw4]) = xv1;
+                        smem_bn128.pipe.lds_w[16u + p8_kw4 + 0u][p8_rr0] = w10.x ^ 0x80808080u;
+                        smem_bn128.pipe.lds_w[16u + p8_kw4 + 1u][p8_rr0] = w10.y ^ 0x80808080u;
+                        smem_bn128.pipe.lds_w[16u + p8_kw4 + 2u][p8_rr0] = w10.z ^ 0x80808080u;
+                        smem_bn128.pipe.lds_w[16u + p8_kw4 + 3u][p8_rr0] = w10.w ^ 0x80808080u;
+                        smem_bn128.pipe.lds_w[16u + p8_kw4 + 0u][p8_rr0 + 64u] = w11.x ^ 0x80808080u;
+                        smem_bn128.pipe.lds_w[16u + p8_kw4 + 1u][p8_rr0 + 64u] = w11.y ^ 0x80808080u;
+                        smem_bn128.pipe.lds_w[16u + p8_kw4 + 2u][p8_rr0 + 64u] = w11.z ^ 0x80808080u;
+                        smem_bn128.pipe.lds_w[16u + p8_kw4 + 3u][p8_rr0 + 64u] = w11.w ^ 0x80808080u;
+                    }
+                };
+
+                constexpr bool UseSwPipe = !SplitK && kTargetArch.has_dot4_i8 && (CodeId == kFitq2V4LoId || IsSpec || M::isPlain8);
+                uint4 pf_x0 = make_uint4(0u, 0u, 0u, 0u), pf_x1 = make_uint4(0u, 0u, 0u, 0u);
+                Fitq2LoWords pf_w00 = {}, pf_w01 = {}, pf_w10 = {}, pf_w11 = {};
+                uint4 pf_pw00 = make_uint4(0u, 0u, 0u, 0u), pf_pw01 = make_uint4(0u, 0u, 0u, 0u);
+                uint4 pf_pw10 = make_uint4(0u, 0u, 0u, 0u), pf_pw11 = make_uint4(0u, 0u, 0u, 0u);
+                if constexpr (UseSwPipe) {
+                    if (kb_begin < kb_end) {
+                        if constexpr (M::isPlain8) issue_kb_p8(kb_begin, pf_x0, pf_x1, pf_pw00, pf_pw01, pf_pw10, pf_pw11);
+                        else issue_kb_v4lo(kb_begin, pf_x0, pf_x1, pf_w00, pf_w01, pf_w10, pf_w11);
+                    }
+                }
+
                 for (uint32_t kb = kb_begin; kb < kb_end; ++kb) {
                     if (tid < 64u) {
                         if (tid < count) {
@@ -3225,81 +3392,13 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                     const uint32_t n_kw_kb = (kt_e - kt_b) * 4u;
 
                     {
-                        if constexpr (CodeId == kFitq2V4LoId || IsSpec) {
-                            const uint32_t t0 = rt * 8u + hw_tile_loc;
-                            const uint32_t t1 = t0 + 4u;
-                            const uint32_t kt0 = kt_b + kt_loc_thr;
-                            const uint32_t kt1 = kt0 + 4u;
-                            const bool okt0 = (kt0 < kt_e);
-                            const bool okt1 = (kt1 < kt_e);
-                            const bool r0_ok = (t0 < n_rt_16);
-                            const bool r1_ok = (t1 < n_rt_16);
-                            G_CPTR(uint32_t) p00 = qdata_u32 + (static_cast<uint64_t>(kt0) * n_rt_16 + t0) * W_d;
-                            G_CPTR(uint32_t) p01 = p00 + 4u * W_d;
-                            G_CPTR(uint32_t) p10 = p00 + static_cast<uint64_t>(4u * n_rt_16) * W_d;
-                            G_CPTR(uint32_t) p11 = p10 + 4u * W_d;
-                            const uint32_t x_sr = (x_tm < count) ? src_row_lds[x_tm] : 0u;
-                            G_CPTR(uint32_t) x_row_p = xi_base + static_cast<uint64_t>(x_sr) * k_words +
-                                static_cast<uint64_t>(kt_b) * 4u + x_kw4;
-                            uint4 xv0 = make_uint4(0u, 0u, 0u, 0u);
-                            uint4 xv1 = make_uint4(0u, 0u, 0u, 0u);
-                            if (x_tm < count) {
-                                if (x_kw4 < n_kw_kb) xv0 = *reinterpret_cast<G_CPTR(uint4)>(x_row_p);
-                                if (16u + x_kw4 < n_kw_kb) xv1 = *reinterpret_cast<G_CPTR(uint4)>(x_row_p + 16u);
-                            }
-                            Fitq2LoWords w00 = {}, w01 = {}, w10 = {}, w11 = {};
-                            if (okt0 && r0_ok) w00 = fitq2_next_lo<SpecCode>(p00, dec_r, dyn);
-                            if (okt0 && r1_ok) w01 = fitq2_next_lo<SpecCode>(p01, dec_r, dyn);
-                            if (okt1 && r0_ok) w10 = fitq2_next_lo<SpecCode>(p10, dec_r, dyn);
-                            if (okt1 && r1_ok) w11 = fitq2_next_lo<SpecCode>(p11, dec_r, dyn);
-                            *reinterpret_cast<uint4*>(&smem_bn128.pipe.s_a[x_tm][x_kw4]) = xv0;
-                            if (kt_b + 4u < kt_e) {
-                                *reinterpret_cast<uint4*>(&smem_bn128.pipe.s_a[x_tm][16u + x_kw4]) = xv1;
-                            }
-                            const uint32_t c0 = hw_tile_loc * 16u + dec_r;
-                            const uint32_t c1 = (4u + hw_tile_loc) * 16u + dec_r;
-                            uint32_t q[4] = {0u, 0u, 0u, 0u};
-                            if constexpr (IsSpec) {
-                                if (okt0 && r0_ok) fitq2_decode_v4_lo_a16_preloaded<SpecCode>(w00.coarse0, w00.fine, dec_r, dec_half, plan_eff, q);
-                            } else {
-                                if (okt0 && r0_ok) fitq2_decode_tile_row_v4<CodeId, false, false, true, true>(qdata_u32, t0, n_rt_16, kt0, dec_r, dec_half, plan_eff, dyn, 0u, q, w00);
-                            }
-                            smem_bn128.pipe.lds_w[dec_kw0 + 0u][c0] = q[0];
-                            smem_bn128.pipe.lds_w[dec_kw0 + 1u][c0] = q[1];
-                            smem_bn128.pipe.lds_w[dec_kw0 + 2u][c0] = q[2];
-                            smem_bn128.pipe.lds_w[dec_kw0 + 3u][c0] = q[3];
-                            q[0] = q[1] = q[2] = q[3] = 0u;
-                            if constexpr (IsSpec) {
-                                if (okt0 && r1_ok) fitq2_decode_v4_lo_a16_preloaded<SpecCode>(w01.coarse0, w01.fine, dec_r, dec_half, plan_eff, q);
-                            } else {
-                                if (okt0 && r1_ok) fitq2_decode_tile_row_v4<CodeId, false, false, true, true>(qdata_u32, t1, n_rt_16, kt0, dec_r, dec_half, plan_eff, dyn, 0u, q, w01);
-                            }
-                            smem_bn128.pipe.lds_w[dec_kw0 + 0u][c1] = q[0];
-                            smem_bn128.pipe.lds_w[dec_kw0 + 1u][c1] = q[1];
-                            smem_bn128.pipe.lds_w[dec_kw0 + 2u][c1] = q[2];
-                            smem_bn128.pipe.lds_w[dec_kw0 + 3u][c1] = q[3];
-                            if (kt_b + 4u < kt_e) {
-                                q[0] = q[1] = q[2] = q[3] = 0u;
-                                if constexpr (IsSpec) {
-                                    if (okt1 && r0_ok) fitq2_decode_v4_lo_a16_preloaded<SpecCode>(w10.coarse0, w10.fine, dec_r, dec_half, plan_eff, q);
-                                } else {
-                                    if (okt1 && r0_ok) fitq2_decode_tile_row_v4<CodeId, false, false, true, true>(qdata_u32, t0, n_rt_16, kt1, dec_r, dec_half, plan_eff, dyn, 0u, q, w10);
-                                }
-                                smem_bn128.pipe.lds_w[16u + dec_kw0 + 0u][c0] = q[0];
-                                smem_bn128.pipe.lds_w[16u + dec_kw0 + 1u][c0] = q[1];
-                                smem_bn128.pipe.lds_w[16u + dec_kw0 + 2u][c0] = q[2];
-                                smem_bn128.pipe.lds_w[16u + dec_kw0 + 3u][c0] = q[3];
-                                q[0] = q[1] = q[2] = q[3] = 0u;
-                                if constexpr (IsSpec) {
-                                    if (okt1 && r1_ok) fitq2_decode_v4_lo_a16_preloaded<SpecCode>(w11.coarse0, w11.fine, dec_r, dec_half, plan_eff, q);
-                                } else {
-                                    if (okt1 && r1_ok) fitq2_decode_tile_row_v4<CodeId, false, false, true, true>(qdata_u32, t1, n_rt_16, kt1, dec_r, dec_half, plan_eff, dyn, 0u, q, w11);
-                                }
-                                smem_bn128.pipe.lds_w[16u + dec_kw0 + 0u][c1] = q[0];
-                                smem_bn128.pipe.lds_w[16u + dec_kw0 + 1u][c1] = q[1];
-                                smem_bn128.pipe.lds_w[16u + dec_kw0 + 2u][c1] = q[2];
-                                smem_bn128.pipe.lds_w[16u + dec_kw0 + 3u][c1] = q[3];
-                            }
+                        if constexpr (UseSwPipe) {
+                            if constexpr (M::isPlain8) stage_kb_p8(kb, pf_x0, pf_x1, pf_pw00, pf_pw01, pf_pw10, pf_pw11);
+                            else stage_kb_v4lo(kb, pf_x0, pf_x1, pf_w00, pf_w01, pf_w10, pf_w11);
+                        } else if constexpr (CodeId == kFitq2V4LoId || IsSpec) {
+                            uint4 x0, x1; Fitq2LoWords w00, w01, w10, w11;
+                            issue_kb_v4lo(kb, x0, x1, w00, w01, w10, w11);
+                            stage_kb_v4lo(kb, x0, x1, w00, w01, w10, w11);
                         } else
                         #pragma unroll 1
                         for (uint32_t kh = 0u; kh < 2u; ++kh) {
@@ -3358,6 +3457,14 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                             }
                         }
                         hix2_kir::kir_lds_barrier();
+                    }
+
+                    // Issue kb+1 global loads BEFORE sdot4 so HBM/L2 latency overlaps 160 dot4 + 30 ds_read.
+                    if constexpr (UseSwPipe) {
+                        if (kb + 1u < kb_end) {
+                            if constexpr (M::isPlain8) issue_kb_p8(kb + 1u, pf_x0, pf_x1, pf_pw00, pf_pw01, pf_pw10, pf_pw11);
+                            else issue_kb_v4lo(kb + 1u, pf_x0, pf_x1, pf_w00, pf_w01, pf_w10, pf_w11);
+                        }
                     }
 
                     auto run_sdot_half = [&](auto mi_half_tag) __attribute__((always_inline)) {

@@ -441,13 +441,23 @@ pub const TpShardPlan = struct {
     // The equal 1152-column halves have no remainder blocks to rotate.
     // Treat them as fixed for bank sizing only. Weight slicing stays unchanged.
     pub fn fitq2PairBankEligible(self: TpShardPlan, pack_loan: bool) bool {
-        if (self.tp_world != 4 or self.moe_tp_world != 2 or self.tp_rank >= 4) return false;
-        if (self.fitq2_fixed_slice) return true;
-        return pack_loan and self.moe_ep_world == 2 and self.n_experts_local == 192 and
-            self.moe_tp_rank == self.tp_rank % 2 and self.moe_ep_rank == self.tp_rank / 2 and
-            self.moe_stride_align == 128 and self.moe_inter_total == 2304 and
-            self.moe_inter_min == 1152 and self.moe_inter_local == 1152 and
-            self.moe_inter_start == self.moe_tp_rank * 1152;
+        if (self.tp_world != 4 or self.tp_rank >= 4) return false;
+        if (self.moe_tp_world == 2) {
+            if (self.fitq2_fixed_slice) return true;
+            return pack_loan and self.moe_ep_world == 2 and self.n_experts_local == 192 and
+                self.moe_tp_rank == self.tp_rank % 2 and self.moe_ep_rank == self.tp_rank / 2 and
+                self.moe_stride_align == 128 and self.moe_inter_total == 2304 and
+                self.moe_inter_min == 1152 and self.moe_inter_local == 1152 and
+                self.moe_inter_start == self.moe_tp_rank * 1152;
+        }
+        if (self.moe_tp_world == 4) {
+            return self.fitq2_fixed_slice and self.moe_ep_world == 1 and
+                self.moe_tp_rank == self.tp_rank and self.n_experts_local == 384 and
+                self.moe_inter_total == 2304 and
+                self.moe_inter_local == fitq2FixedSlice(self.tp_rank).count and
+                self.moe_inter_start == fitq2FixedSlice(self.tp_rank).start;
+        }
+        return false;
     }
 };
 
@@ -2370,9 +2380,9 @@ fn twoBanks(slots: usize, page: usize) !usize {
 
 // The command line reserves the widest shard's double-buffered bank on
 // every rank. Only lend whole unused MiB to static weights, and only for
-// fixed TP2 shards on TP4. Metadata, scratch and other ranks stay separate.
+// fixed TP2 or TP4 shards on TP4. Metadata, scratch and other ranks stay separate.
 fn localExpertBudget(tp: u32, shard: u32, fixed: bool, budget_mb: usize, reserved: usize, slots: usize, page: usize) !usize {
-    if (tp != 4 or shard != 2 or !fixed or budget_mb == 0 or reserved == 0) return budget_mb;
+    if (tp != 4 or (shard != 2 and shard != 4) or !fixed or budget_mb == 0 or reserved == 0) return budget_mb;
     const needed = try twoBanks(slots, page);
     if (needed > reserved) return error.InsufficientFitq2ExpertVram;
     return std.math.add(usize, budget_mb, (reserved - needed) / (1024 * 1024));
@@ -2384,7 +2394,9 @@ test "deepseek41 FITQ2 TP4 paired staging credit stays inside both banks" {
         try std.testing.expectEqual(@as(usize, if (world == 4) 104 else 100), try localExpertBudget(world, 2, true, 100, 20 * mib + 27, 4, 2 * mib));
     }
     try std.testing.expectEqual(@as(usize, 100), try localExpertBudget(4, 2, false, 100, 20 * mib, 4, 2 * mib));
-    try std.testing.expectEqual(@as(usize, 100), try localExpertBudget(4, 4, true, 100, 20 * mib, 4, 2 * mib));
+    try std.testing.expectEqual(@as(usize, 104), try localExpertBudget(4, 4, true, 100, 20 * mib, 4, 2 * mib));
+    try std.testing.expectEqual(@as(usize, 100), try localExpertBudget(4, 4, false, 100, 20 * mib, 4, 2 * mib));
+    try std.testing.expectEqual(@as(usize, 100), try localExpertBudget(4, 1, true, 100, 20 * mib, 4, 2 * mib));
     try std.testing.expectEqual(@as(usize, 100), try localExpertBudget(4, 2, true, 100, 0, 4, 2 * mib));
     try std.testing.expectEqual(@as(usize, 100), try localExpertBudget(4, 2, true, 100, 16 * mib, 4, 2 * mib));
     try std.testing.expectError(error.InsufficientFitq2ExpertVram, localExpertBudget(4, 2, true, 100, 16 * mib - 1, 4, 2 * mib));
@@ -6073,7 +6085,11 @@ test "FITQ2 paired bank credit requires fixed or explicitly packed equal TP4 sha
         const full = try planWithTopology(&mc, 4, rank, .padded, false, true);
         try t.expectEqual(@as(u32, 2), asymmetric.moe_ep_world);
         try t.expectEqual(@as(u32, 2), equal.moe_ep_world);
-        try t.expect(!full.fitq2PairBankEligible(true));
+        try t.expect(full.fitq2PairBankEligible(false));
+        try t.expect(full.fitq2PairBankEligible(true));
+        var unfixed4 = full;
+        unfixed4.fitq2_fixed_slice = false;
+        try t.expect(!unfixed4.fitq2PairBankEligible(true));
         try t.expect(asymmetric.fitq2PairBankEligible(false));
         try t.expect(asymmetric.fitq2PairBankEligible(true));
         try t.expect(!equal.fitq2PairBankEligible(false));
@@ -6087,6 +6103,12 @@ test "FITQ2 paired bank credit requires fixed or explicitly packed equal TP4 sha
         wrong = equal;
         wrong.moe_inter_min -= 128;
         try t.expect(!wrong.fitq2PairBankEligible(true));
+        var wrong4 = full;
+        wrong4.moe_inter_local -= 128;
+        try t.expect(!wrong4.fitq2PairBankEligible(true));
+        wrong4 = full;
+        wrong4.n_experts_local = 192;
+        try t.expect(!wrong4.fitq2PairBankEligible(true));
     }
 }
 

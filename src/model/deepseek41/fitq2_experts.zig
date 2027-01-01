@@ -431,7 +431,7 @@ pub fn alternatePrefillSdmaLanes() bool {
 /// `stage_slots + sum(hot_slots) <= 2 * slots` so `c=4` never wipes LoanCache.
 pub const PackedLoan = struct {
     pub fn untouched(item: PackedLoan, bank_stride: usize, experts: usize) bool {
-        if (experts != 192 or item.slots <= experts or item.slots >= 488 or
+        if ((experts != 192 and experts != 384) or item.slots <= experts or item.slots >= 488 or
             item.stride == 0 or item.stride > bank_stride or item.offset >= item.stride or
             bank_stride > std.math.maxInt(u32) or item.base < DecodeStage.default_single_slots) return false;
         const start = @as(u64, item.offset) + @as(u64, item.base) * item.stride;
@@ -462,7 +462,7 @@ pub const PackedLoan = struct {
     }
 
     pub fn plan(world: u32, shards: u32, fixed: bool, pages: []const usize, cold: usize, stage: usize, hot: usize, out: []PackedLoan) !?usize {
-        if (world != 4 or shards != 2 or !fixed or pages.len != 40 or !validWidth(hot) or stage != DecodeStage.default_single_slots) return null;
+        if (world != 4 or (shards != 2 and shards != 4) or !fixed or pages.len != 40 or !validWidth(hot) or stage != DecodeStage.default_single_slots) return null;
         if (pages.len != out.len) return error.InvalidFitq2ExpertPlacement;
         const largest = std.mem.max(usize, pages);
         if (largest > std.math.maxInt(u32)) return error.InvalidFitq2ExpertPlacement;
@@ -728,7 +728,24 @@ test "deepseek41 FITQ2 TP4 packed bank never overlaps transient writes or preced
         }
     }
     for ([_]u32{ 1, 2, 8 }) |world| try std.testing.expect(try PackedLoan.plan(world, 2, true, &pages, 192, 16, 24, &layout) == null);
-    try std.testing.expect(try PackedLoan.plan(4, 4, true, &pages, 192, 16, 24, &layout) == null);
+    for ([_]u32{ 1, 3, 8 }) |shards| try std.testing.expect(try PackedLoan.plan(4, shards, true, &pages, 384, 16, 24, &layout) == null);
+    {
+        // EXPERT_TP4=1 (shards=4, n_experts_local=384) packs cleanly inside 384 slots/bank
+        // (reclaiming 488 -> 384 slots/bank) and leaves untouched() false since slots == experts.
+        const tp4_largest: usize = 4_328_192;
+        for (&pages, 0..) |*p, i| p.* = if (i == 0) tp4_largest else 256 * (4800 + (i * 197) % 4500);
+        const slots4 = (try PackedLoan.plan(4, 4, true, &pages, 384, 16, 24, &layout)).?;
+        try std.testing.expect(slots4 >= 384 and slots4 < 488);
+        var cursor4 = 17 * tp4_largest;
+        for (layout, pages) |item, stride| {
+            try std.testing.expectEqual(slots4, item.slots);
+            try std.testing.expect(item.offset % 256 == 0 and item.offset + 16 * stride <= 17 * tp4_largest);
+            try std.testing.expectEqual(cursor4, item.offset + item.base * stride);
+            if (slots4 == 384) try std.testing.expect(!item.untouched(tp4_largest, 384));
+            cursor4 += 24 * stride;
+        }
+        try std.testing.expect(2 * slots4 * tp4_largest >= cursor4);
+    }
     try std.testing.expect(try PackedLoan.plan(4, 2, false, &pages, 192, 16, 24, &layout) == null);
     try std.testing.expect(try PackedLoan.plan(4, 2, true, &pages, 192, 16, 11, &layout) == null);
     pages[0] = 0;
@@ -2799,6 +2816,16 @@ test "deepseek41 FITQ2 packed hot pages exclude both prefill regions and boundar
     item.base = 621;
     try std.testing.expect(item.untouched(512, 192));
     try std.testing.expect(!item.untouched(256, 192));
+    var item4 = PackedLoan{ .slots = 450, .stride = 512, .offset = 0, .base = 384 };
+    try std.testing.expect(item4.untouched(512, 384));
+    item4.base = 383;
+    try std.testing.expect(!item4.untouched(512, 384));
+    item4.base = 427;
+    try std.testing.expect(!item4.untouched(512, 384));
+    item4.base = 834;
+    try std.testing.expect(item4.untouched(512, 384));
+    item4.slots = 384;
+    try std.testing.expect(!item4.untouched(512, 384));
 }
 
 test "deepseek41 FITQ2 packed widths isolate live slots and both prefill overwrite regions" {

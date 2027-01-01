@@ -2348,6 +2348,23 @@ static inline void hix2_v7_gemv_dot_for_desc_sk_lut(
     apply_row_scale = true;
 }
 
+static inline bool hix2_v7_col_in_outliers(
+    uint32_t col,
+    uint32_t k_out,
+    threadgroup const uint16_t* s_out_idx,
+    device const uint16_t* g_out_idx) {
+    if (k_out <= 16u) {
+        for (uint32_t j = 0u; j < k_out; ++j) {
+            if (static_cast<uint32_t>(s_out_idx[j]) == col) return true;
+        }
+        return false;
+    }
+    for (uint32_t j = 0u; j < k_out; ++j) {
+        if (static_cast<uint32_t>(g_out_idx[j]) == col) return true;
+    }
+    return false;
+}
+
 // Grid: (pairs, 1, 1), Threadgroup: (256, 1, 1)
 kernel void hix2_qwen4_hi2v7_moe_fwht_i8(
     constant Hix2Qwen4Hi2V7MoeFwhtArgs& args [[buffer(0)]],
@@ -2386,6 +2403,14 @@ kernel void hix2_qwen4_hi2v7_moe_fwht_i8(
 
     threadgroup float s_red[8];
     threadgroup float s_rot512[512];
+    threadgroup uint16_t s_out_idx[16];
+    const uint32_t k_out = (!shared_plain && swiglu_eff == 0u) ? static_cast<uint32_t>(desc->k_out) : 0u;
+    device const uint16_t* g_out_idx = reinterpret_cast<device const uint16_t*>(desc->out_idx_va);
+    const bool has_strip = (k_out > 0u && g_out_idx != nullptr);
+    if (has_strip && k_out <= 16u) {
+        if (tid < k_out) s_out_idx[tid] = g_out_idx[tid];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const hix2_metal::KirMetalStView<float, 1, 512> rot_tile(s_rot512);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -2418,6 +2443,12 @@ kernel void hix2_qwen4_hi2v7_moe_fwht_i8(
             f1 = hix2_v7_load_moe_act_elem(x_gl, xrow, col0 + 1u, k_cols, swiglu_eff, ics);
             f2 = hix2_v7_load_moe_act_elem(x_gl, xrow, col0 + 2u, k_cols, swiglu_eff, ics);
             f3 = hix2_v7_load_moe_act_elem(x_gl, xrow, col0 + 3u, k_cols, swiglu_eff, ics);
+        }
+        if (has_strip) {
+            if (hix2_v7_col_in_outliers(col0 + 0u, k_out, s_out_idx, g_out_idx)) f0 = 0.0f;
+            if (hix2_v7_col_in_outliers(col0 + 1u, k_out, s_out_idx, g_out_idx)) f1 = 0.0f;
+            if (hix2_v7_col_in_outliers(col0 + 2u, k_out, s_out_idx, g_out_idx)) f2 = 0.0f;
+            if (hix2_v7_col_in_outliers(col0 + 3u, k_out, s_out_idx, g_out_idx)) f3 = 0.0f;
         }
         f0 *= hix2_metal::kir_metal_pw_sign_f32(col0 + 0u, seed);
         f1 *= hix2_metal::kir_metal_pw_sign_f32(col0 + 1u, seed);
@@ -2464,6 +2495,12 @@ kernel void hix2_qwen4_hi2v7_moe_fwht_i8(
                 f2 = hix2_v7_load_moe_act_elem(x_gl, xrow, col0 + 2u, k_cols, swiglu_eff, ics);
                 f3 = hix2_v7_load_moe_act_elem(x_gl, xrow, col0 + 3u, k_cols, swiglu_eff, ics);
             }
+            if (has_strip) {
+                if (hix2_v7_col_in_outliers(col0 + 0u, k_out, s_out_idx, g_out_idx)) f0 = 0.0f;
+                if (hix2_v7_col_in_outliers(col0 + 1u, k_out, s_out_idx, g_out_idx)) f1 = 0.0f;
+                if (hix2_v7_col_in_outliers(col0 + 2u, k_out, s_out_idx, g_out_idx)) f2 = 0.0f;
+                if (hix2_v7_col_in_outliers(col0 + 3u, k_out, s_out_idx, g_out_idx)) f3 = 0.0f;
+            }
             f0 *= hix2_metal::kir_metal_pw_sign_f32(col0 + 0u, seed);
             f1 *= hix2_metal::kir_metal_pw_sign_f32(col0 + 1u, seed);
             f2 *= hix2_metal::kir_metal_pw_sign_f32(col0 + 2u, seed);
@@ -2503,6 +2540,12 @@ kernel void hix2_qwen4_hi2v7_moe_fwht_i8(
                 f2 = hix2_v7_load_moe_act_elem(x_gl, xrow, col0 + 2u, k_cols, args.swiglu_mode, ics);
                 f3 = hix2_v7_load_moe_act_elem(x_gl, xrow, col0 + 3u, k_cols, args.swiglu_mode, ics);
             }
+            if (has_strip) {
+                if (hix2_v7_col_in_outliers(col0 + 0u, k_out, s_out_idx, g_out_idx)) f0 = 0.0f;
+                if (hix2_v7_col_in_outliers(col0 + 1u, k_out, s_out_idx, g_out_idx)) f1 = 0.0f;
+                if (hix2_v7_col_in_outliers(col0 + 2u, k_out, s_out_idx, g_out_idx)) f2 = 0.0f;
+                if (hix2_v7_col_in_outliers(col0 + 3u, k_out, s_out_idx, g_out_idx)) f3 = 0.0f;
+            }
             f0 *= hix2_metal::kir_metal_pw_sign_f32(col0 + 0u, seed);
             f1 *= hix2_metal::kir_metal_pw_sign_f32(col0 + 1u, seed);
             f2 *= hix2_metal::kir_metal_pw_sign_f32(col0 + 2u, seed);
@@ -2515,7 +2558,9 @@ kernel void hix2_qwen4_hi2v7_moe_fwht_i8(
         for (uint32_t blk = 0u; blk < k_cols; blk += rot_in) {
             for (uint32_t i = tid; i < rot_in; i += 256u) {
                 const uint32_t col = blk + i;
-                const float v = hix2_v7_load_moe_act_elem(x_gl, xrow, col, k_cols, args.swiglu_mode, ics);
+                const float v = (has_strip && hix2_v7_col_in_outliers(col, k_out, s_out_idx, g_out_idx))
+                    ? 0.0f
+                    : hix2_v7_load_moe_act_elem(x_gl, xrow, col, k_cols, args.swiglu_mode, ics);
                 rot_tile.store_elem(0, int(i), v * hix2_metal::kir_metal_pw_sign_f32(col, seed));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2545,6 +2590,12 @@ kernel void hix2_qwen4_hi2v7_moe_fwht_i8(
                 f2 = hix2_v7_load_moe_act_elem(x_gl, xrow, col0 + 2u, k_cols, args.swiglu_mode, ics);
                 f3 = hix2_v7_load_moe_act_elem(x_gl, xrow, col0 + 3u, k_cols, args.swiglu_mode, ics);
             }
+            if (has_strip) {
+                if (hix2_v7_col_in_outliers(col0 + 0u, k_out, s_out_idx, g_out_idx)) f0 = 0.0f;
+                if (hix2_v7_col_in_outliers(col0 + 1u, k_out, s_out_idx, g_out_idx)) f1 = 0.0f;
+                if (hix2_v7_col_in_outliers(col0 + 2u, k_out, s_out_idx, g_out_idx)) f2 = 0.0f;
+                if (hix2_v7_col_in_outliers(col0 + 3u, k_out, s_out_idx, g_out_idx)) f3 = 0.0f;
+            }
             f0 *= hix2_metal::kir_metal_pw_sign_f32(col0 + 0u, seed);
             f1 *= hix2_metal::kir_metal_pw_sign_f32(col0 + 1u, seed);
             f2 *= hix2_metal::kir_metal_pw_sign_f32(col0 + 2u, seed);
@@ -2562,7 +2613,9 @@ kernel void hix2_qwen4_hi2v7_moe_fwht_i8(
         for (uint32_t blk = 0u; blk < k_cols; blk += rot_in) {
             for (uint32_t i = tid; i < rot_in; i += 256u) {
                 const uint32_t col = blk + i;
-                const float v = hix2_v7_load_moe_act_elem(x_gl, xrow, col, k_cols, args.swiglu_mode, ics);
+                const float v = (has_strip && hix2_v7_col_in_outliers(col, k_out, s_out_idx, g_out_idx))
+                    ? 0.0f
+                    : hix2_v7_load_moe_act_elem(x_gl, xrow, col, k_cols, args.swiglu_mode, ics);
                 rot_tile.store_elem(0, int(i), v * hix2_metal::kir_metal_pw_sign_f32(col, seed));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);

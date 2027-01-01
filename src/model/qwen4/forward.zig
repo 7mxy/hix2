@@ -3415,6 +3415,31 @@ pub fn canUseGroupedHi2V7Moe(
     return true;
 }
 
+fn moeSortedW13Flags(ep_bits: u32, w13_has_k_out: bool, top_k: u32) u32 {
+    if (!w13_has_k_out or top_k <= 1) return ep_bits;
+    std.debug.assert(top_k <= abi.HIX2_HI2V7_X_RAW_DIV_MASK);
+    return ep_bits | (top_k << abi.HIX2_HI2V7_X_RAW_DIV_SHIFT);
+}
+
+fn canDedupHi2V7W13(
+    is_metal: bool,
+    top_k: u32,
+    pairs: u32,
+    n_exp: u32,
+    v7_w13: ?[]const hi2_v7_loader.Hi2V7Mat,
+) bool {
+    if (!is_metal or top_k <= 1 or pairs % top_k != 0 or n_exp == 0) return false;
+    const e13_list = v7_w13 orelse return false;
+    const seed0 = e13_list[0].col_seed;
+    const rot0 = e13_list[0].rot_in;
+    for (e13_list) |m13| {
+        if (m13.k_out > 0 or m13.col_seed != seed0 or m13.rot_in != rot0 or m13.inv_col_scale_va != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 fn submitRoutedMoeHi2V7Grouped(
     self: anytype,
     rk: Qwen4RankView,
@@ -3461,10 +3486,12 @@ fn submitRoutedMoeHi2V7Grouped(
         var ref_col_seed: u32 = 0;
         var ref_col_off: u32 = 0;
         var has_ref = false;
+        var w13_has_k_out = false;
         if (lw.moe.v7_w13) |e13_list| {
             const e2_list = lw.moe.v7_w2.?;
             for (e13_list) |m13| {
                 if (m13.desc_va == 0) continue;
+                if (m13.k_out > 0) w13_has_k_out = true;
                 if (m13.uniform_cid == hi2_v7_loader.hi2_v7.V7_DRAFT_U2_CODE_ID or (m13.blk_k != 0 and m13.exp_u4_va != 0)) {
                     sorted_ok = false;
                     break;
@@ -3510,8 +3537,10 @@ fn submitRoutedMoeHi2V7Grouped(
             ref_col_seed = pg.w13_col_seed;
             ref_col_off = pg.w13_col_off;
             has_ref = (pg.w13_rot_in > 0);
+            w13_has_k_out = pg.has_w13_k_out;
         }
-        if (sorted_ok and uniform_w13_fwht and has_ref and ref_rot_in > 0 and (H % ref_rot_in) == 0) {
+        const sorted_k_out_ok = !w13_has_k_out or top_k <= abi.HIX2_HI2V7_X_RAW_DIV_MASK;
+        if (sorted_ok and uniform_w13_fwht and has_ref and ref_rot_in > 0 and (H % ref_rot_in) == 0 and sorted_k_out_ok) {
             const can_bm128 = (want_sorted_wmma and bm128_codecs_ok and pairs >= 24576 and kv7.moe_gemm_sorted_wmma_bm128 != null and kv7.moe_gemm_sorted_wmma_bm128_unrot128 != null);
             const can_sdot4_bm64 = (!want_sorted_wmma and p3tri_w13_ok and p3tri_w2_ok and n_exp > 0 and
                 @as(u64, pairs) >= @as(u64, n_exp) * 24 and
@@ -3550,21 +3579,38 @@ fn submitRoutedMoeHi2V7Grouped(
             try self.device.submitKernelEx(rk.q, rk.k.moe_sort_hist, .{ g_sort_par, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, q_pipe);
             try self.device.submitKernelEx(rk.q, rk.k.moe_sort_scatter, .{ g_sort_par, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, q_pipe);
 
-            try hi2_v7_loader.launchFwhtQuantI8WithColOff(
-                self.device,
-                rk.q,
-                kv7,
-                blk_in_va,
-                0,
-                rk.scratch.x_i8.va,
-                rk.scratch.x_sc.va,
-                m_tokens,
-                H,
-                ref_rot_in,
-                ref_col_off,
-                ref_col_seed,
-                q_par,
-            );
+            if (w13_has_k_out) {
+                const fw13_sorted_args = types.hi2v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
+                    .x_va = blk_in_va,
+                    .expert_tbl_va = lw.moe.v7_w13_tbl.va,
+                    .router_ids_va = rids_va,
+                    .out_i8_va = rk.scratch.x_i8.va,
+                    .out_sc_va = rk.scratch.x_sc.va,
+                    .pairs = pairs,
+                    .x_src_div = top_k,
+                    .x_stride = H,
+                    .k_cols = H,
+                    .expert_mod = n_exp,
+                    .swiglu_mode = 0,
+                };
+                try self.device.submitKernelEx(rk.q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13_sorted_args), null, q_par);
+            } else {
+                try hi2_v7_loader.launchFwhtQuantI8WithColOff(
+                    self.device,
+                    rk.q,
+                    kv7,
+                    blk_in_va,
+                    0,
+                    rk.scratch.x_i8.va,
+                    rk.scratch.x_sc.va,
+                    m_tokens,
+                    H,
+                    ref_rot_in,
+                    ref_col_off,
+                    ref_col_seed,
+                    q_par,
+                );
+            }
 
             const eff_exp: u32 = if (is_ep) rk.w.sh.n_routed_experts_local else n_exp;
             const moe_grid_y: u32 = types.moeMaxCtas(pairs, eff_exp, tile_bm);
@@ -3588,12 +3634,12 @@ fn submitRoutedMoeHi2V7Grouped(
                 .num_ctas_va = rk.scratch.ncta.va,
                 .out_va = rk.scratch.gu.va,
                 .pairs = pairs,
-                .x_src_div = top_k,
+                .x_src_div = if (w13_has_k_out) 1 else top_k,
                 .out_stride = 2 * inter,
                 .x_stride = H,
                 .x_raw_stride = H,
                 .expert_mod = n_exp,
-                .flags = ep_bits,
+                .flags = moeSortedW13Flags(ep_bits, w13_has_k_out, top_k),
                 .r_total = 2 * inter,
             };
             try self.device.submitKernelEx(rk.q, k_w13_sorted, .{ (2 * inter) / 128, moe_grid_y, 1 }, .{ moe_block_t_w13, 1, 1 }, 0, std.mem.asBytes(&w13_mm), null, q_pipe);
@@ -3644,17 +3690,8 @@ fn submitRoutedMoeHi2V7Grouped(
         }
     }
     // Deduplicate w13 FWHT+int8 quant (8x less work & DRAM traffic!) on Metal when all routed
-    // experts share the same col_seed and rot_in with no inv_col_scale.
-    const can_dedup_w13: bool = blk: {
-        if (!rk.k.is_metal or top_k <= 1 or pairs % top_k != 0 or n_exp == 0) break :blk false;
-        const e13_list = lw.moe.v7_w13 orelse break :blk false;
-        const seed0 = e13_list[0].col_seed;
-        const rot0 = e13_list[0].rot_in;
-        for (e13_list) |m13| {
-            if (m13.col_seed != seed0 or m13.rot_in != rot0 or m13.inv_col_scale_va != 0) break :blk false;
-        }
-        break :blk true;
-    };
+    // experts share the same col_seed and rot_in with no inv_col_scale and no per-expert outliers.
+    const can_dedup_w13: bool = canDedupHi2V7W13(rk.k.is_metal, top_k, pairs, n_exp, lw.moe.v7_w13);
     const w13_dedup_flag: u32 = if (can_dedup_w13) abi.HIX2_HI2V7_X_DEDUP_BIT else 0;
 
     // 1. Batched w13 FWHT + int8 quantization across unique tokens (dedup) or active pairs.
@@ -15546,4 +15583,53 @@ test "Qwen4 shouldUseMoeLookaheadForStep allows single-seq decode and MTP verify
     try std.testing.expect(!shouldUseMoeLookaheadForStep(true, false, 1, 64, 0, 40));
     try std.testing.expect(!shouldUseMoeLookaheadForStep(true, false, 1, 1, 39, 40));
     try std.testing.expect(!shouldUseMoeLookaheadForStep(false, true, 1, 2, 0, 40));
+}
+
+test "Qwen4 HI2 v7 w13 outlier strip disables Metal dedup and packs x_raw_div cleanly" {
+    var m13 = [_]hi2_v7_loader.Hi2V7Mat{
+        .{
+            .desc_va = 0x100,
+            .codes_va = 0x200,
+            .row_scale_va = 0x300,
+            .rows = 1024,
+            .cols = 2048,
+            .n_words = 28,
+            .flags = 0,
+            .blk_k = 0,
+            .rot_in = 128,
+            .rot_out = 1,
+            .k_out = 0,
+            .uniform_cid = 38,
+            .col_seed = 0x12345678,
+            .row_seed = 0x9E3779B9,
+        },
+        .{
+            .desc_va = 0x400,
+            .codes_va = 0x500,
+            .row_scale_va = 0x600,
+            .rows = 1024,
+            .cols = 2048,
+            .n_words = 28,
+            .flags = 0,
+            .blk_k = 0,
+            .rot_in = 128,
+            .rot_out = 1,
+            .k_out = 0,
+            .uniform_cid = 38,
+            .col_seed = 0x12345678,
+            .row_seed = 0x9E3779B9,
+        },
+    };
+    try std.testing.expect(canDedupHi2V7W13(true, 8, 64, 2, &m13));
+    try std.testing.expect(!canDedupHi2V7W13(false, 8, 64, 2, &m13));
+
+    m13[1].k_out = 4;
+    try std.testing.expect(!canDedupHi2V7W13(true, 8, 64, 2, &m13));
+
+    const ep_bits: u32 = (4 << 8) | (2 << 16);
+    try std.testing.expectEqual(ep_bits, moeSortedW13Flags(ep_bits, false, 8));
+    const packed_flags = moeSortedW13Flags(ep_bits, true, 8);
+    try std.testing.expectEqual(@as(u32, 4), (packed_flags >> 8) & 0xFF);
+    try std.testing.expectEqual(@as(u32, 2), (packed_flags >> 16) & 0xFF);
+    try std.testing.expectEqual(@as(u32, 8), (packed_flags >> abi.HIX2_HI2V7_X_RAW_DIV_SHIFT) & abi.HIX2_HI2V7_X_RAW_DIV_MASK);
 }

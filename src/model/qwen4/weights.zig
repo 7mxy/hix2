@@ -4525,9 +4525,11 @@ pub const Qwen4Weights = struct {
                 var ref_col_seed: u32 = 0;
                 var ref_col_off: u32 = 0;
                 var has_w2_col_off = false;
+                var has_w13_k_out = false;
                 for (layouts, 0..) |ex, e| {
                     const m13 = ex.w13;
                     const m2 = ex.w2;
+                    if (m13.k_out > 0) has_w13_k_out = true;
                     if (m2.col_off != 0) has_w2_col_off = true;
                     if (!hi2_v7_loader.isGpuDirectCodec(m13.uniform_cid) or !hi2_v7_loader.isGpuDirectCodec(m2.uniform_cid) or
                         (m13.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0 or (m2.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0 or
@@ -4603,6 +4605,7 @@ pub const Qwen4Weights = struct {
                         .w13_col_seed = ref_col_seed,
                         .w13_col_off = ref_col_off,
                         .has_w2_col_off = has_w2_col_off,
+                        .has_w13_k_out = has_w13_k_out,
                     };
                 }
 

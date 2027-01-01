@@ -1337,6 +1337,23 @@ __device__ __forceinline__ void v7_moe_gemv_dot_for_desc(
 
 } // namespace
 
+__device__ __forceinline__ bool v7_col_in_outliers(
+    uint32_t col,
+    uint32_t k_out,
+    const uint16_t* s_out_idx,
+    G_CPTR(uint16_t) g_out_idx) {
+    if (k_out <= 16u) {
+        for (uint32_t j = 0u; j < k_out; ++j) {
+            if (static_cast<uint32_t>(s_out_idx[j]) == col) return true;
+        }
+        return false;
+    }
+    for (uint32_t j = 0u; j < k_out; ++j) {
+        if (static_cast<uint32_t>(g_out_idx[j]) == col) return true;
+    }
+    return false;
+}
+
 // Grid: (pairs, 1, 1), Block: (256, 1, 1) (8 Wave32 waves)
 extern "C" __global__ __launch_bounds__(256) void hix2_qwen4_hi2v7_moe_fwht_i8(
     Hix2Qwen4Hi2V7MoeFwhtArgs args) {
@@ -1366,6 +1383,14 @@ extern "C" __global__ __launch_bounds__(256) void hix2_qwen4_hi2v7_moe_fwht_i8(
 
     __shared__ float s_red[8];
     __shared__ float s_rot512[512];
+    __shared__ uint16_t s_out_idx[16];
+    const uint32_t k_out = (args.swiglu_mode == 0u) ? static_cast<uint32_t>(desc->k_out) : 0u;
+    G_CPTR(uint16_t) g_out_idx = reinterpret_cast<G_CPTR(uint16_t)>(desc->out_idx_va);
+    const bool has_strip = (k_out > 0u && g_out_idx != nullptr);
+    if (has_strip && k_out <= 16u) {
+        if (tid < k_out) s_out_idx[tid] = g_out_idx[tid];
+        hix2_kir::kir_lds_barrier();
+    }
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint32_t tiles = k_cols >> 7;
@@ -1422,6 +1447,14 @@ extern "C" __global__ __launch_bounds__(256) void hix2_qwen4_hi2v7_moe_fwht_i8(
                 f[2] = v7_load_moe_act_elem(x_ptr, xrow, x_stride, col0 + 2u, k_cols, args.swiglu_mode, ics);
                 f[3] = v7_load_moe_act_elem(x_ptr, xrow, x_stride, col0 + 3u, k_cols, args.swiglu_mode, ics);
             }
+            if (has_strip) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if (v7_col_in_outliers(col0 + static_cast<uint32_t>(i), k_out, s_out_idx, g_out_idx)) {
+                        f[i] = 0.0f;
+                    }
+                }
+            }
             f[0] *= hix2_rademacher_sign(seed, col_off + col0 + 0u);
             f[1] *= hix2_rademacher_sign(seed, col_off + col0 + 1u);
             f[2] *= hix2_rademacher_sign(seed, col_off + col0 + 2u);
@@ -1460,6 +1493,14 @@ extern "C" __global__ __launch_bounds__(256) void hix2_qwen4_hi2v7_moe_fwht_i8(
                 f[2] = v7_load_moe_act_elem(x_ptr, xrow, x_stride, col0 + 2u, k_cols, args.swiglu_mode, ics);
                 f[3] = v7_load_moe_act_elem(x_ptr, xrow, x_stride, col0 + 3u, k_cols, args.swiglu_mode, ics);
             }
+            if (has_strip) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if (v7_col_in_outliers(col0 + static_cast<uint32_t>(i), k_out, s_out_idx, g_out_idx)) {
+                        f[i] = 0.0f;
+                    }
+                }
+            }
             f[0] *= hix2_rademacher_sign(seed, col_off + col0 + 0u);
             f[1] *= hix2_rademacher_sign(seed, col_off + col0 + 1u);
             f[2] *= hix2_rademacher_sign(seed, col_off + col0 + 2u);
@@ -1471,7 +1512,9 @@ extern "C" __global__ __launch_bounds__(256) void hix2_qwen4_hi2v7_moe_fwht_i8(
         for (uint32_t blk = 0u; blk < k_cols; blk += rot_in) {
             for (uint32_t i = tid; i < rot_in; i += 256u) {
                 const uint32_t col = blk + i;
-                const float v = v7_load_moe_act_elem(x_ptr, xrow, x_stride, col, k_cols, args.swiglu_mode, ics);
+                const float v = (has_strip && v7_col_in_outliers(col, k_out, s_out_idx, g_out_idx))
+                    ? 0.0f
+                    : v7_load_moe_act_elem(x_ptr, xrow, x_stride, col, k_cols, args.swiglu_mode, ics);
                 s_rot512[i] = v * hix2_rademacher_sign(seed, col_off + col);
             }
             hix2_lds_fwht_chunk(s_rot512, rot_in, rot_in, tid);
@@ -1500,6 +1543,14 @@ extern "C" __global__ __launch_bounds__(256) void hix2_qwen4_hi2v7_moe_fwht_i8(
                 f[2] = v7_load_moe_act_elem(x_ptr, xrow, x_stride, col0 + 2u, k_cols, args.swiglu_mode, ics);
                 f[3] = v7_load_moe_act_elem(x_ptr, xrow, x_stride, col0 + 3u, k_cols, args.swiglu_mode, ics);
             }
+            if (has_strip) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if (v7_col_in_outliers(col0 + static_cast<uint32_t>(i), k_out, s_out_idx, g_out_idx)) {
+                        f[i] = 0.0f;
+                    }
+                }
+            }
             f[0] *= hix2_rademacher_sign(seed, col_off + col0 + 0u);
             f[1] *= hix2_rademacher_sign(seed, col_off + col0 + 1u);
             f[2] *= hix2_rademacher_sign(seed, col_off + col0 + 2u);
@@ -1511,7 +1562,9 @@ extern "C" __global__ __launch_bounds__(256) void hix2_qwen4_hi2v7_moe_fwht_i8(
         for (uint32_t blk = 0u; blk < k_cols; blk += rot_in) {
             for (uint32_t i = tid; i < rot_in; i += 256u) {
                 const uint32_t col = blk + i;
-                const float v = v7_load_moe_act_elem(x_ptr, xrow, x_stride, col, k_cols, args.swiglu_mode, ics);
+                const float v = (has_strip && v7_col_in_outliers(col, k_out, s_out_idx, g_out_idx))
+                    ? 0.0f
+                    : v7_load_moe_act_elem(x_ptr, xrow, x_stride, col, k_cols, args.swiglu_mode, ics);
                 s_rot512[i] = v * hix2_rademacher_sign(seed, col_off + col);
             }
             hix2_lds_fwht_chunk(s_rot512, rot_in, rot_in, tid);
@@ -3614,6 +3667,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
     }
 
     if constexpr (!FusedUnrot128) {
+        const uint32_t raw_div = (args.flags >> HIX2_HI2V7_X_RAW_DIV_SHIFT) & HIX2_HI2V7_X_RAW_DIV_MASK;
         const uint32_t k_out = hix2_readfirst_u32(static_cast<uint32_t>(desc->k_out));
         const bool has_out = (k_out != 0u && args.x_raw_va != 0ull && desc->out_idx_va != 0ull &&
                               desc->out_w_va != 0ull && desc->out_scale_va != 0ull);
@@ -3645,11 +3699,12 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                     const uint32_t pid_u = s_pid[m_loc];
                     if (pid_u == 0xFFFFFFFFu) continue;
                     const uint32_t xrow = s_xrow[m_loc];
+                    const uint32_t x_raw_row = (raw_div > 1u) ? (pid_u / raw_div) : xrow;
                     const float xs = s_xsc[m_loc];
-                    const float xr0 = v7_load_x_raw_elem(args.x_raw_va, xrow, x_raw_stride, c0, x_raw_f32);
-                    const float xr1 = v7_load_x_raw_elem(args.x_raw_va, xrow, x_raw_stride, c1, x_raw_f32);
-                    const float xr2 = v7_load_x_raw_elem(args.x_raw_va, xrow, x_raw_stride, c2, x_raw_f32);
-                    const float xr3 = v7_load_x_raw_elem(args.x_raw_va, xrow, x_raw_stride, c3, x_raw_f32);
+                    const float xr0 = v7_load_x_raw_elem(args.x_raw_va, x_raw_row, x_raw_stride, c0, x_raw_f32);
+                    const float xr1 = v7_load_x_raw_elem(args.x_raw_va, x_raw_row, x_raw_stride, c1, x_raw_f32);
+                    const float xr2 = v7_load_x_raw_elem(args.x_raw_va, x_raw_row, x_raw_stride, c2, x_raw_f32);
+                    const float xr3 = v7_load_x_raw_elem(args.x_raw_va, x_raw_row, x_raw_stride, c3, x_raw_f32);
                     #pragma unroll
                     for (int ni = 0; ni < 4; ++ni) {
                         const uint32_t r = n0 + tx + static_cast<uint32_t>(ni);
@@ -3675,13 +3730,14 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                     const uint32_t pid_u = s_pid[m_loc];
                     if (pid_u == 0xFFFFFFFFu) continue;
                     const uint32_t xrow = s_xrow[m_loc];
+                    const uint32_t x_raw_row = (raw_div > 1u) ? (pid_u / raw_div) : xrow;
                     const float xs = s_xsc[m_loc];
                     #pragma unroll
                     for (int ni = 0; ni < 4; ++ni) {
                         const uint32_t r = n0 + tx + static_cast<uint32_t>(ni);
                         if (r >= r_total) continue;
                         float val = static_cast<float>(a_tile[mi][ni]) * (xs * rscales[ni]);
-                        if (has_out) val += v7_outlier_dot_f32(desc, args.x_raw_va, xrow, r, x_raw_stride, x_raw_f32);
+                        if (has_out) val += v7_outlier_dot_f32(desc, args.x_raw_va, x_raw_row, r, x_raw_stride, x_raw_f32);
                         v7_store_out_elem(args.out_va, static_cast<size_t>(pid_u) * out_stride + r, val, out_f32);
                     }
                 }
@@ -4164,13 +4220,15 @@ __device__ __forceinline__ void v7_wmma_i8_dense_or_grouped_run(
                 x_row = (x_src_div > 1u) ? (out_row / x_src_div) : out_row;
             }
             const float xs = x_sc[x_row];
+            const uint32_t raw_div = (flags >> HIX2_HI2V7_X_RAW_DIV_SHIFT) & HIX2_HI2V7_X_RAW_DIV_MASK;
+            const uint32_t x_raw_row = (is_routed && raw_div > 1u) ? (out_row / raw_div) : x_row;
             #pragma unroll
             for (int ni = 0; ni < WN; ++ni) {
                 const uint32_t r = ((rt0 + wn * WN + static_cast<uint32_t>(ni)) << 4) + l16;
                 if (r >= r_total) continue;
                 const float raw_dot = HasExp ? acc_f[mi][ni][e] : static_cast<float>(acc_i[mi][ni][e]);
                 float val = raw_dot * (xs * rscales[ni]);
-                val += v7_outlier_dot_f32(desc, x_raw_va, x_row, r, eff_x_raw_stride, x_raw_f32);
+                val += v7_outlier_dot_f32(desc, x_raw_va, x_raw_row, r, eff_x_raw_stride, x_raw_f32);
                 v7_store_out_elem(out_va, static_cast<size_t>(out_row) * eff_out_stride + r, val, out_f32);
             }
         }
@@ -5092,6 +5150,7 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm64_512t_run(Hix2Qwen4Hi2V7M
 
     if constexpr (!FusedUnrot128) {
         if (r_cur >= r_total) return;
+        const uint32_t raw_div = (args.flags >> HIX2_HI2V7_X_RAW_DIV_SHIFT) & HIX2_HI2V7_X_RAW_DIV_MASK;
         const float rscale = ((row_sc != nullptr) ? row_sc[r_cur] : 1.0f) * v7_qad_scale_mult(desc, r_cur);
         #pragma unroll
         for (int mi = 0; mi < 2; ++mi) {
@@ -5105,8 +5164,9 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm64_512t_run(Hix2Qwen4Hi2V7M
                 if (pid < 0 || static_cast<uint32_t>(pid) >= args.pairs) continue;
                 const uint32_t out_row = static_cast<uint32_t>(pid);
                 const uint32_t x_row = (args.x_src_div > 1u) ? (out_row / args.x_src_div) : out_row;
+                const uint32_t x_raw_row = (raw_div > 1u) ? (out_row / raw_div) : x_row;
                 float val = static_cast<float>(acc[e]) * (x_sc[x_row] * rscale);
-                val += v7_outlier_dot_f32(desc, args.x_raw_va, x_row, r_cur, eff_x_raw_stride, x_raw_f32);
+                val += v7_outlier_dot_f32(desc, args.x_raw_va, x_raw_row, r_cur, eff_x_raw_stride, x_raw_f32);
                 v7_store_out_elem(args.out_va, static_cast<size_t>(out_row) * eff_out_stride + r_cur, val, out_f32);
             }
         }
@@ -5374,6 +5434,7 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm128_512t_run(Hix2Qwen4Hi2V7
 
     if constexpr (!FusedUnrot128) {
         if (r_cur >= r_total) return;
+        const uint32_t raw_div = (args.flags >> HIX2_HI2V7_X_RAW_DIV_SHIFT) & HIX2_HI2V7_X_RAW_DIV_MASK;
         const float rscale = ((row_sc != nullptr) ? row_sc[r_cur] : 1.0f) * v7_qad_scale_mult(desc, r_cur);
         #pragma unroll
         for (int mi = 0; mi < 4; ++mi) {
@@ -5387,8 +5448,9 @@ __device__ __forceinline__ void v7_moe_sorted_wmma_bm128_512t_run(Hix2Qwen4Hi2V7
                 if (pid < 0 || static_cast<uint32_t>(pid) >= args.pairs) continue;
                 const uint32_t out_row = static_cast<uint32_t>(pid);
                 const uint32_t x_row = (args.x_src_div > 1u) ? (out_row / args.x_src_div) : out_row;
+                const uint32_t x_raw_row = (raw_div > 1u) ? (out_row / raw_div) : x_row;
                 float val = static_cast<float>(acc[mi][e]) * (x_sc[x_row] * rscale);
-                val += v7_outlier_dot_f32(desc, args.x_raw_va, x_row, r_cur, eff_x_raw_stride, x_raw_f32);
+                val += v7_outlier_dot_f32(desc, args.x_raw_va, x_raw_row, r_cur, eff_x_raw_stride, x_raw_f32);
                 v7_store_out_elem(args.out_va, static_cast<size_t>(out_row) * eff_out_stride + r_cur, val, out_f32);
             }
         }

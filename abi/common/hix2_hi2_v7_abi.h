@@ -60,6 +60,11 @@ extern "C" {
 #define HIX2_HI2V7_OUT_F32_BIT        (1u << 1)
 #define HIX2_HI2V7_X_RAW_F32_BIT      (1u << 2)
 #define HIX2_HI2V7_X_DEDUP_BIT        (1u << 3)
+/* Optional raw activation row divisor packed into Hix2Qwen4Hi2V7MoeGemmArgs.flags[31:24].
+ * When 0, x_raw uses the same row index as x_i8 (derived from x_src_div).
+ * When > 1, x_i8/x_sc use pid (x_src_div == 1) while x_raw uses pid / raw_div. */
+#define HIX2_HI2V7_X_RAW_DIV_SHIFT    24u
+#define HIX2_HI2V7_X_RAW_DIV_MASK     0xFFu
 
 struct Hix2Hi2V7Desc {
     uint64_t codes_va;          /* input_major: SoA [n_kt, n_words, n_rt] or AoS [n_kt, n_rt, n_words] */

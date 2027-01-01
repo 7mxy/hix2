@@ -72,12 +72,9 @@ __device__ __forceinline__ float rkv_wave_max_f32(float v) {
 }
 
 __device__ __forceinline__ float rkv_wave_sum_asc_f32(float v) {
-    v += shfl_xor_f32<1>(v);
-    v += shfl_xor_f32<2>(v);
-    v += shfl_xor_f32<4>(v);
-    v += shfl_xor_f32<8>(v);
-    v += shfl_xor_f32<16>(v);
-    return v;
+    // Same <1,2,4,8,16> reduction order as the shuffle ladder above (bit-exact),
+    // lowered via direct DPP16 ALU ops + v_permlanex16_b32 (zero LDS).
+    return hix2_wave_sum_f32(v);
 }
 
 __device__ __forceinline__ uint32_t rkv_hi2_byte(uint32_t e) {

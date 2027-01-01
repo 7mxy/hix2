@@ -25,12 +25,19 @@ constexpr uint32_t kRkvTileKeys = 8u;
 constexpr uint32_t kRkvMaxSinkRows = 4u;
 constexpr uint32_t kRkvF16RowU32 = 256u; // 1024 B/row for Phase 1 SWA (head_dim <= 512)
 
-__device__ __forceinline__ float rkv_exp_f32(float x) {
+constexpr float kRkvLog2e = 1.4426950408889634f;
+constexpr float kRkvLn2 = 0.6931471805599453f;
+
+__device__ __forceinline__ float rkv_exp2_f32(float x) {
 #if defined(__HIP_DEVICE_COMPILE__)
-    return __builtin_amdgcn_exp2f(x * 1.4426950408889634f);
+    return __builtin_amdgcn_exp2f(x);
 #else
-    return exp2f(x * 1.4426950408889634f);
+    return exp2f(x);
 #endif
+}
+
+__device__ __forceinline__ float rkv_exp_f32(float x) {
+    return rkv_exp2_f32(x * kRkvLog2e);
 }
 
 __device__ __forceinline__ uint32_t rkv_mla_k_pe_off(uint32_t kv_mode, uint32_t c_dim) {
@@ -1417,7 +1424,7 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
         : nullptr;
     rkv_phase1b_attend_sinks(sel_lo, sel_hi, a.sink_rows, sel_ptr, sink_kv_ptr, s_sink_cnt, active, lane, a.scale, qp, acc, high, denom);
 
-    // Phase 2: INT8-P sdot4 Q.K + direct u8 P.V with deferred zp_acc[4] (<= 64 VGPRs -> 16w/SIMD).
+    // Phase 2: INT8-P sdot4 Q.K + signed int8 nozp P.V + hoisted log2e (<= 64 VGPRs -> 16w/SIMD).
     if (sel_lo < sel_hi && a.main_kv_va != 0ull && sel_ptr != nullptr) {
         if (active) {
             #pragma unroll
@@ -1437,7 +1444,6 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
         const uint2 qp_pe = qp[3];
         int32_t q_i8[4] = { 0, 0, 0, 0 };
         float q_sc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        float zp_acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         if (active) {
             #pragma unroll
             for (int b = 0; b < 4; ++b) {
@@ -1448,7 +1454,7 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
                     hix2_unpack_h2_word(qp[b].y, q2, q3);
                     float fsum_unused = 0.0f;
                     const float amax = __builtin_bit_cast(float, hix2_group8_absmax_and_sum(q0, q1, q2, q3, fsum_unused));
-                    q_sc[b] = amax * (1.0f / 127.0f) * a.scale;
+                    q_sc[b] = amax * (1.0f / 127.0f) * a.scale * kRkvLog2e;
                     const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
                     q_i8[b] = static_cast<int32_t>(hix2_pack_i8x4_from_f(q0, q1, q2, q3, inv));
                 }
@@ -1456,6 +1462,8 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
         }
 
         G_CPTR(uint8_t) main_ptr = reinterpret_cast<G_CPTR(uint8_t)>(a.main_kv_va);
+        const float scale_l2 = a.scale * kRkvLog2e;
+        high *= kRkvLog2e;
         const uint32_t skip_sink = (sink_kv_ptr != nullptr) ? a.sink_rows : 0u;
 
         auto prefetch_direct = [&](uint32_t buf, uint32_t s_idx) __attribute__((always_inline)) {
@@ -1484,6 +1492,7 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
         prefetch_direct(0u, sel_lo + wave);
         hix2_kir::kir_lds_barrier();
 
+        constexpr int kPfUnroll = hix2_kir::kTargetArch.has_dot4_i8 ? 4 : 1;
         uint32_t cur_buf = 0u;
         for (uint32_t s_base = sel_lo; s_base < sel_hi; s_base += kRkvTileKeys) {
             const uint32_t nxt_buf = cur_buf ^ 1u;
@@ -1493,82 +1502,77 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
             if (active) {
                 const uint32_t rem = sel_hi - s_base;
                 const uint32_t n_kt = (rem < kRkvTileKeys) ? rem : kRkvTileKeys;
+                #pragma unroll kPfUnroll
                 for (uint32_t kt = 0u; kt < n_kt; ++kt) {
                     if (s_valid[cur_buf][kt] == 0u) continue;
-                    const uint8_t* rec = reinterpret_cast<const uint8_t*>(&s_m.p2.k_rkv[cur_buf][kt][0]);
-                    const uint16_t* pe_ptr = reinterpret_cast<const uint16_t*>(rec + kPeOff);
-                    float d_acc = 0.0f;
+                    const uint32_t* rw = s_m.p2.k_rkv[cur_buf][kt];
+                    const float* ks = s_m.p2.k_sc[cur_buf][kt];
+                    const uint32_t g0 = g_in_b, g1 = 4u + g_in_b, g2 = 8u + g_in_b, g3 = 12u + g_in_b;
+                    float d_acc = fmaf(ks[g0] * q_sc[0], static_cast<float>(hix2_kir::kir_dot4_i8(q_i8[0], static_cast<int32_t>(rw[g0 * 8u + t]), 0)), 0.0f);
+                    d_acc = fmaf(ks[g1] * q_sc[1], static_cast<float>(hix2_kir::kir_dot4_i8(q_i8[1], static_cast<int32_t>(rw[g1 * 8u + t]), 0)), d_acc);
+                    d_acc = fmaf(ks[g2] * q_sc[2], static_cast<float>(hix2_kir::kir_dot4_i8(q_i8[2], static_cast<int32_t>(rw[g2 * 8u + t]), 0)), d_acc);
                     float d_pe = 0.0f;
-                    #pragma unroll
-                    for (int b = 0; b < 4; ++b) {
-                        const uint32_t g = static_cast<uint32_t>(b) * 4u + g_in_b;
-                        if (g < kCGrp) {
-                            const uint32_t kw = *reinterpret_cast<const uint32_t*>(rec + g * 32u + t * 4u);
-                            const float k_sc = s_m.p2.k_sc[cur_buf][kt][g];
-                            const int32_t gd = hix2_kir::kir_dot4_i8(q_i8[b], static_cast<int32_t>(kw), 0);
-                            d_acc = fmaf(k_sc * q_sc[b], static_cast<float>(gd), d_acc);
-                        } else {
-                            const uint32_t pe_d = (g - kCGrp) * 32u + t * 4u;
-                            const uint2 kpe = *reinterpret_cast<const uint2*>(pe_ptr + pe_d);
-                            d_pe = rkv_dot2_h2(qp_pe.x, kpe.x, d_pe);
-                            d_pe = rkv_dot2_h2(qp_pe.y, kpe.y, d_pe);
-                        }
+                    if (g3 < kCGrp) {
+                        d_acc = fmaf(ks[g3] * q_sc[3], static_cast<float>(hix2_kir::kir_dot4_i8(q_i8[3], static_cast<int32_t>(rw[g3 * 8u + t]), 0)), d_acc);
+                    } else {
+                        const uint2 kpe = *reinterpret_cast<const uint2*>(
+                            reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(rw) + kPeOff) + (g3 - kCGrp) * 32u + t * 4u);
+                        d_pe = rkv_dot2_h2(qp_pe.x, kpe.x, d_pe);
+                        d_pe = rkv_dot2_h2(qp_pe.y, kpe.y, d_pe);
                     }
-                    const float score = hix2_kir::rkv_wave_sum_asc_f32(fmaf(d_pe, a.scale, d_acc));
+                    const float score = hix2_kir::rkv_wave_sum_asc_f32(fmaf(d_pe, scale_l2, d_acc));
                     float p;
                     if (score > high) {
-                        const float corr = rkv_exp_f32(high - score);
+                        const float corr = rkv_exp2_f32(high - score);
                         denom *= corr;
                         #pragma unroll
                         for (int i = 0; i < 16; ++i) acc[i] *= corr;
-                        #pragma unroll
-                        for (int b = 0; b < 4; ++b) zp_acc[b] *= corr;
                         high = score;
                         p = 1.0f;
                     } else {
-                        p = rkv_exp_f32(score - high);
+                        p = rkv_exp2_f32(score - high);
                     }
                     denom += p;
                     #pragma unroll
-                    for (int b = 0; b < 4; ++b) {
+                    for (int b = 0; b < 3; ++b) {
                         const uint32_t g = static_cast<uint32_t>(b) * 4u + g_in_b;
-                        if (g < kCGrp) {
-                            const uint32_t kw = *reinterpret_cast<const uint32_t*>(rec + g * 32u + t * 4u);
-                            const float p_sc = p * s_m.p2.k_sc[cur_buf][kt][g];
-                            zp_acc[b] = fmaf(p_sc, -128.0f, zp_acc[b]);
-                            const uint32_t kwu = kw ^ 0x80808080u;
-                            acc[b * 4 + 0] = fmaf(p_sc, static_cast<float>(kwu & 0xFFu), acc[b * 4 + 0]);
-                            acc[b * 4 + 1] = fmaf(p_sc, static_cast<float>((kwu >> 8) & 0xFFu), acc[b * 4 + 1]);
-                            acc[b * 4 + 2] = fmaf(p_sc, static_cast<float>((kwu >> 16) & 0xFFu), acc[b * 4 + 2]);
-                            acc[b * 4 + 3] = fmaf(p_sc, static_cast<float>(kwu >> 24), acc[b * 4 + 3]);
-                        } else {
-                            const uint32_t pe_d = (g - kCGrp) * 32u + t * 4u;
-                            const uint2 kpe = *reinterpret_cast<const uint2*>(pe_ptr + pe_d);
-                            float k0, k1, k2, k3;
-                            hix2_unpack_h2_word(kpe.x, k0, k1);
-                            hix2_unpack_h2_word(kpe.y, k2, k3);
-                            acc[b * 4 + 0] = fmaf(p, k0, acc[b * 4 + 0]);
-                            acc[b * 4 + 1] = fmaf(p, k1, acc[b * 4 + 1]);
-                            acc[b * 4 + 2] = fmaf(p, k2, acc[b * 4 + 2]);
-                            acc[b * 4 + 3] = fmaf(p, k3, acc[b * 4 + 3]);
-                        }
+                        const uint32_t kw = rw[g * 8u + t];
+                        const float p_sc = p * ks[g];
+                        acc[b * 4 + 0] = fmaf(p_sc, static_cast<float>(static_cast<int8_t>(kw)), acc[b * 4 + 0]);
+                        acc[b * 4 + 1] = fmaf(p_sc, static_cast<float>(static_cast<int8_t>(kw >> 8)), acc[b * 4 + 1]);
+                        acc[b * 4 + 2] = fmaf(p_sc, static_cast<float>(static_cast<int8_t>(kw >> 16)), acc[b * 4 + 2]);
+                        acc[b * 4 + 3] = fmaf(p_sc, static_cast<float>(static_cast<int8_t>(kw >> 24)), acc[b * 4 + 3]);
+                    }
+                    if (g3 < kCGrp) {
+                        const uint32_t kw = rw[g3 * 8u + t];
+                        const float p_sc = p * ks[g3];
+                        acc[12] = fmaf(p_sc, static_cast<float>(static_cast<int8_t>(kw)), acc[12]);
+                        acc[13] = fmaf(p_sc, static_cast<float>(static_cast<int8_t>(kw >> 8)), acc[13]);
+                        acc[14] = fmaf(p_sc, static_cast<float>(static_cast<int8_t>(kw >> 16)), acc[14]);
+                        acc[15] = fmaf(p_sc, static_cast<float>(static_cast<int8_t>(kw >> 24)), acc[15]);
+                    } else {
+                        const uint2 kpe = *reinterpret_cast<const uint2*>(
+                            reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(rw) + kPeOff) + (g3 - kCGrp) * 32u + t * 4u);
+                        float k0, k1, k2, k3;
+                        hix2_unpack_h2_word(kpe.x, k0, k1);
+                        hix2_unpack_h2_word(kpe.y, k2, k3);
+                        acc[12] = fmaf(p, k0, acc[12]);
+                        acc[13] = fmaf(p, k1, acc[13]);
+                        acc[14] = fmaf(p, k2, acc[14]);
+                        acc[15] = fmaf(p, k3, acc[15]);
                     }
                 }
             }
             if (has_next) hix2_kir::kir_lds_barrier();
             cur_buf = nxt_buf;
         }
+        high *= kRkvLn2;
 
         if (active) {
             #pragma unroll
             for (int b = 0; b < 4; ++b) {
                 const uint32_t g = static_cast<uint32_t>(b) * 4u + g_in_b;
                 if (g < kCGrp) {
-                    const float zb = zp_acc[b];
-                    acc[b * 4 + 0] += zb;
-                    acc[b * 4 + 1] += zb;
-                    acc[b * 4 + 2] += zb;
-                    acc[b * 4 + 3] += zb;
                     rkv_fwht32_inv_b4(acc[b * 4 + 0], acc[b * 4 + 1], acc[b * 4 + 2], acc[b * 4 + 3], g, lane);
                 }
             }

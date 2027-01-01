@@ -3140,7 +3140,13 @@ pub const DeepSeek41Engine = struct {
 
         var requested: usize = 0;
         for (segs[0..n]) |seg| {
-            if (self.slots[seg.idx].sampling.hix2_d7_ordered_pairs) requested += 1;
+            const sl = &self.slots[seg.idx];
+            if (sl.sampling.hix2_d7_ordered_pairs) {
+                // Ordered solo verification also supports other KV modes.
+                // The shared split and eight-row budget here are FP16 only.
+                if (sl.kv.kv_mode != .fp16 or sl.kv.kv_ring_active) return false;
+                requested += 1;
+            }
         }
         const plan = d7mod.batchPlan(n, requested, self.rn.fitq2_greedy_order and !self.rn.is_metal, self.rn.verify_logits_cap) orelse return false;
         const cover_remaining = d7mod.followUpPair(self.last_step_was_prefill, n, plan);

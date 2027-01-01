@@ -555,7 +555,7 @@ pub fn loadKernelsFull(
     out.dense_gemm = try dense_gemm.Kernels.load(device, dgemm_mod);
     out.fitq = if (load_fitq) try FitqKernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{};
     out.fitq2 = if (load_fitq2) try Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{};
-    out.hi2_v7 = if (load_hi2v7) try hi2_v7_loader.Hi2V7Kernels.load(allocator, io, device, hsaco_dir) else null;
+    out.hi2_v7 = if (load_hi2v7) try hi2_v7_loader.Hi2V7Kernels.loadOnDevice(allocator, io, device, dev_idx, hsaco_dir) else null;
     out.ggml = if (load_ggml) try GgmlKernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{};
     out.dflash2 = if (load_dflash2) try DFlash2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{};
     out.solospec = if (load_solospec) try SoloSpecKernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{};
@@ -721,6 +721,94 @@ pub const EngineConfig = struct {
     kfd_safety_reserve_bytes: u64 = 512 * 1024 * 1024,
     /// Optional contiguous pipeline-parallel stage slice (`null` => full model).
     stage: ?pp_plan.StageSlice = null,
+    /// Tensor-parallel group size (`1` => single rank) and rank within the group.
+    tp_world: u32 = 1,
+    tp_rank: u32 = 0,
+};
+
+/// Generic tensor-parallel sharding plan for Muse-Glimmer-1.5.
+/// - `tp_world <= num_key_value_heads`: shards KV heads cleanly with zero duplication (e.g. TP=2: 16Q/1KV).
+/// - `tp_world > num_key_value_heads`: replicates each KV head across `tp_world / num_key_value_heads` ranks
+///   so each rank still owns exactly 1 KV head (e.g. TP=4 on 32Q/2KV: 8Q/1KV, pairs (0,1)->KV0 and (2,3)->KV1).
+pub const GlimmerTpPlan = struct {
+    tp_world: u32 = 1,
+    tp_rank: u32 = 0,
+    q_heads_loc: u32,
+    q_head_start: u32,
+    kv_heads_loc: u32,
+    kv_head_start: u32,
+    kv_replicated: bool,
+    inter_loc: u32,
+    inter_start: u32,
+    vocab_loc: u32,
+    vocab_start: u32,
+
+    pub fn initSingle(mc: *const model_config.ModelConfig) GlimmerTpPlan {
+        return .{
+            .tp_world = 1,
+            .tp_rank = 0,
+            .q_heads_loc = mc.num_attention_heads,
+            .q_head_start = 0,
+            .kv_heads_loc = mc.num_key_value_heads,
+            .kv_head_start = 0,
+            .kv_replicated = false,
+            .inter_loc = mc.intermediate_size,
+            .inter_start = 0,
+            .vocab_loc = mc.vocab_size,
+            .vocab_start = 0,
+        };
+    }
+
+    pub fn init(mc: *const model_config.ModelConfig, tp_world: u32, tp_rank: u32) !GlimmerTpPlan {
+        if (tp_world == 0 or tp_rank >= tp_world or tp_world > abi.HIX2_TP_MAX_WORLD) {
+            return error.InvalidTpWorld;
+        }
+        if (tp_world == 1) return initSingle(mc);
+        if ((mc.num_attention_heads % tp_world) != 0) return error.InvalidTpWorld;
+        if ((mc.intermediate_size % tp_world) != 0) return error.InvalidTpWorld;
+        if ((mc.vocab_size % tp_world) != 0) return error.InvalidTpWorld;
+        const inter_loc = mc.intermediate_size / tp_world;
+        const vocab_loc = mc.vocab_size / tp_world;
+        if ((inter_loc % 16) != 0 or (vocab_loc % 16) != 0) return error.InvalidTpWorld;
+
+        const q_heads_loc = mc.num_attention_heads / tp_world;
+        const kv_replicated = (mc.num_key_value_heads < tp_world);
+        var kv_heads_loc: u32 = undefined;
+        var kv_head_start: u32 = undefined;
+        if (!kv_replicated) {
+            if ((mc.num_key_value_heads % tp_world) != 0) return error.InvalidTpWorld;
+            kv_heads_loc = mc.num_key_value_heads / tp_world;
+            kv_head_start = tp_rank * kv_heads_loc;
+        } else {
+            if (mc.num_key_value_heads == 0 or (tp_world % mc.num_key_value_heads) != 0) return error.InvalidTpWorld;
+            const ranks_per_kv = tp_world / mc.num_key_value_heads;
+            kv_heads_loc = 1;
+            kv_head_start = tp_rank / ranks_per_kv;
+        }
+        return .{
+            .tp_world = tp_world,
+            .tp_rank = tp_rank,
+            .q_heads_loc = q_heads_loc,
+            .q_head_start = tp_rank * q_heads_loc,
+            .kv_heads_loc = kv_heads_loc,
+            .kv_head_start = kv_head_start,
+            .kv_replicated = kv_replicated,
+            .inter_loc = inter_loc,
+            .inter_start = tp_rank * inter_loc,
+            .vocab_loc = vocab_loc,
+            .vocab_start = tp_rank * vocab_loc,
+        };
+    }
+
+    /// Returns a view of `mc` with per-rank tensor dimensions for reusing single-GPU VRAM helpers.
+    pub fn localModelConfig(self: GlimmerTpPlan, mc: *const model_config.ModelConfig) model_config.ModelConfig {
+        var out = mc.*;
+        out.num_attention_heads = self.q_heads_loc;
+        out.num_key_value_heads = self.kv_heads_loc;
+        out.intermediate_size = self.inter_loc;
+        out.vocab_size = self.vocab_loc;
+        return out;
+    }
 };
 
 pub const VramEstimate = struct {
@@ -947,10 +1035,12 @@ pub fn estimateVramBreakdown(
     df2_bytes: u64,
     ecfg: EngineConfig,
 ) VramEstimate {
+    const tp = GlimmerTpPlan.init(mc, ecfg.tp_world, ecfg.tp_rank) catch GlimmerTpPlan.initSingle(mc);
+    const local_mc = tp.localModelConfig(mc);
     const st = ecfg.stage orelse pp_plan.StageSlice.fullModel(mc.num_hidden_layers);
-    const w_bytes = weights_bytes_override orelse estimateWeightsVramBytesForStage(mc, ecfg.stage, host_embed);
-    const s_bytes = estimateScratchVramBytes(mc, ecfg.max_chunk);
-    const kv = estimateKvBytesWithO1ForStage(mc, ecfg.stage, ecfg.kv_mode, ecfg.max_seq_len, ecfg.max_active_seqs, ecfg.kv_o1, ecfg.max_chunk);
+    const w_bytes = weights_bytes_override orelse estimateWeightsVramBytesForStage(&local_mc, ecfg.stage, host_embed);
+    const s_bytes = estimateScratchVramBytes(&local_mc, ecfg.max_chunk);
+    const kv = estimateKvBytesWithO1ForStage(&local_mc, ecfg.stage, ecfg.kv_mode, ecfg.max_seq_len, ecfg.max_active_seqs, ecfg.kv_o1, ecfg.max_chunk);
     const steer_bytes: u64 = if (ecfg.steer_file == null)
         0
     else if (ecfg.steer_vram_bytes > 0)
@@ -965,9 +1055,9 @@ pub fn estimateVramBreakdown(
         break :blk_o1 kv_o1_mod.estimateDeviceBytes(
             ko.withMinDeltaTokens(ecfg.max_chunk),
             n_global,
-            mc.num_key_value_heads,
-            mc.head_dim,
-            mc.head_dim,
+            local_mc.num_key_value_heads,
+            local_mc.head_dim,
+            local_mc.head_dim,
             ecfg.max_active_seqs,
         ) catch 0;
     } else 0;
@@ -1188,6 +1278,38 @@ test "estimateVramBreakdown prices KirKvO1 strictly on global layers and O(1) ac
     });
     try std.testing.expectEqual(off_est.kv_global_blocks, est_sh.kv_global_blocks);
     try std.testing.expectEqual(off_est.kv_global_bytes, est_sh.kv_global_bytes);
+}
+
+test "GlimmerTpPlan handles TP=1, zero-dup KV TP=2, and pair-shared 1KV TP=4" {
+    const mc = model_config.defaultsForArch(.muse_glimmer);
+    const tp1 = try GlimmerTpPlan.init(&mc, 1, 0);
+    try std.testing.expectEqual(@as(u32, 32), tp1.q_heads_loc);
+    try std.testing.expectEqual(@as(u32, 2), tp1.kv_heads_loc);
+    try std.testing.expect(!tp1.kv_replicated);
+
+    const tp2_r1 = try GlimmerTpPlan.init(&mc, 2, 1);
+    try std.testing.expectEqual(@as(u32, 16), tp2_r1.q_heads_loc);
+    try std.testing.expectEqual(@as(u32, 16), tp2_r1.q_head_start);
+    try std.testing.expectEqual(@as(u32, 1), tp2_r1.kv_heads_loc);
+    try std.testing.expectEqual(@as(u32, 1), tp2_r1.kv_head_start);
+    try std.testing.expect(!tp2_r1.kv_replicated);
+    try std.testing.expectEqual(@as(u32, 9984), tp2_r1.inter_loc);
+    try std.testing.expectEqual(@as(u32, 101024), tp2_r1.vocab_loc);
+
+    const tp4_pairs = [_]u32{ 0, 0, 1, 1 };
+    for (tp4_pairs, 0..) |want_kv, r| {
+        const tp4 = try GlimmerTpPlan.init(&mc, 4, @intCast(r));
+        try std.testing.expectEqual(@as(u32, 8), tp4.q_heads_loc);
+        try std.testing.expectEqual(@as(u32, @intCast(r * 8)), tp4.q_head_start);
+        try std.testing.expectEqual(@as(u32, 1), tp4.kv_heads_loc);
+        try std.testing.expectEqual(want_kv, tp4.kv_head_start);
+        try std.testing.expect(tp4.kv_replicated);
+        try std.testing.expectEqual(@as(u32, 4992), tp4.inter_loc);
+        try std.testing.expectEqual(@as(u32, 50512), tp4.vocab_loc);
+    }
+
+    try std.testing.expectError(error.InvalidTpWorld, GlimmerTpPlan.init(&mc, 3, 0));
+    try std.testing.expectError(error.InvalidTpWorld, GlimmerTpPlan.init(&mc, 4, 4));
 }
 
 test "Muse-Glimmer-1.5 PP stage slicing partitions KV specs and weights cleanly" {

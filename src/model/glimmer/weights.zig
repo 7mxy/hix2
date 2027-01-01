@@ -78,6 +78,19 @@ pub const Weights = struct {
     has_hi2v7: bool = false,
     has_ggml: bool,
     stage: pp_plan.StageSlice = pp_plan.StageSlice.fullModel(1),
+    tp: types.GlimmerTpPlan = .{
+        .tp_world = 1,
+        .tp_rank = 0,
+        .q_heads_loc = 0,
+        .q_head_start = 0,
+        .kv_heads_loc = 0,
+        .kv_head_start = 0,
+        .kv_replicated = false,
+        .inter_loc = 0,
+        .inter_start = 0,
+        .vocab_loc = 0,
+        .vocab_start = 0,
+    },
     host_backing: HostBacking,
 
     pub fn deinit(self: *Weights) void {
@@ -105,13 +118,31 @@ pub const Weights = struct {
         host_embed_opt: ?bool,
         stage_opt: ?pp_plan.StageSlice,
     ) !Weights {
+        return loadFromSpecForTpStage(allocator, io, device, arena, spec_path, host_embed_opt, 1, 0, stage_opt);
+    }
+
+    pub fn loadFromSpecForTpStage(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: hal.DeviceHAL,
+        arena: *Arena,
+        spec_path: []const u8,
+        host_embed_opt: ?bool,
+        tp_world: u32,
+        tp_rank: u32,
+        stage_opt: ?pp_plan.StageSlice,
+    ) !Weights {
         const is_metal = (device.gfxTarget(0) == hal.METAL_GFX_TARGET);
-        return switch (detectSpecFormatInIo(io, spec_path)) {
-            .fitq_file => if (is_metal) error.UnsupportedFormatOnMetal else try loadFromFitq(allocator, io, device, arena, spec_path, host_embed_opt, stage_opt),
+        const fmt = detectSpecFormatInIo(io, spec_path);
+        if (tp_world > 1 and fmt != .safetensors_dir) return error.UnsupportedTpFormat;
+        var w = switch (fmt) {
+            .fitq_file => if (is_metal) return error.UnsupportedFormatOnMetal else try loadFromFitq(allocator, io, device, arena, spec_path, host_embed_opt, stage_opt),
             .fitq2_dir => try loadFromFitq2(allocator, io, device, arena, spec_path, host_embed_opt, stage_opt),
-            .gguf_file => if (is_metal) error.UnsupportedFormatOnMetal else try loadFromGguf(allocator, io, device, arena, spec_path, host_embed_opt, stage_opt),
-            .safetensors_dir => try loadFromSafetensorsDir(allocator, io, device, arena, spec_path, host_embed_opt, stage_opt),
+            .gguf_file => if (is_metal) return error.UnsupportedFormatOnMetal else try loadFromGguf(allocator, io, device, arena, spec_path, host_embed_opt, stage_opt),
+            .safetensors_dir => try loadFromSafetensorsDirForTp(allocator, io, device, arena, spec_path, host_embed_opt, tp_world, tp_rank, stage_opt),
         };
+        if (tp_world == 1) w.tp = types.GlimmerTpPlan.initSingle(&w.mc);
+        return w;
     }
 };
 
@@ -258,15 +289,27 @@ pub fn readVramInfoForStage(
     spec_path: []const u8,
     stage_opt: ?pp_plan.StageSlice,
 ) !SpecVramInfo {
+    return readVramInfoForTpStage(allocator, io, spec_path, 1, 0, stage_opt);
+}
+
+pub fn readVramInfoForTpStage(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    spec_path: []const u8,
+    tp_world: u32,
+    tp_rank: u32,
+    stage_opt: ?pp_plan.StageSlice,
+) !SpecVramInfo {
     const fmt = detectSpecFormatInIo(io, spec_path);
     switch (fmt) {
         .safetensors_dir => {
             var mc = try loadDirModelConfig(allocator, io, spec_path);
             const stage = stage_opt orelse pp_plan.StageSlice.fullModel(mc.num_hidden_layers);
             try stage.validate(mc.num_hidden_layers);
+            const tp = try types.GlimmerTpPlan.init(&mc, tp_world, tp_rank);
             var sd = try SafetensorsDir.open(allocator, spec_path);
             defer sd.deinit();
-            const est = try estimateSafetensorsDirVramForStage(&sd, &mc, stage);
+            const est = try estimateSafetensorsDirVramForTpStage(&sd, &mc, tp, stage);
             if (est.has_fq4 and !mc.quant_format.isFractionalQ4()) {
                 mc.quant_format = .fractional_q4;
             }
@@ -464,7 +507,14 @@ fn readOptionalDirTyped(
     return out;
 }
 
-/// Loads `<prefix>.hi2v7blob` and optional sibling overlays from a multi-shard `SafetensorsDir`.
+const Hi2V7ShardSpec = union(enum) {
+    none,
+    row: struct { row_off: u32, row_count: u32 },
+    col: struct { col_off: u32, col_count: u32 },
+};
+
+/// Loads `<prefix>.hi2v7blob` and optional sibling overlays from a multi-shard `SafetensorsDir`,
+/// optionally slicing rows or K-columns on the fly for tensor-parallel ranks.
 /// Returns `null` when `<prefix>.hi2v7blob` is absent.
 fn loadHi2V7FromSafetensorsDir(
     allocator: std.mem.Allocator,
@@ -474,15 +524,40 @@ fn loadHi2V7FromSafetensorsDir(
     prefix: []const u8,
     exp_rows: u32,
     exp_cols: u32,
+    shard: Hi2V7ShardSpec,
 ) !?hi2_v7_loader.Hi2V7Mat {
     var nb: [320]u8 = undefined;
     const blob_name = try std.fmt.bufPrint(&nb, "{s}.hi2v7blob", .{prefix});
     const res = (try sd.getTensor(blob_name)) orelse return null;
     if (res.meta.dtype != .u8 and res.meta.dtype != .i8) return error.UnexpectedDType;
 
-    const blob_buf = try allocator.alignedAlloc(u8, .fromByteUnits(64), res.bytes.len);
-    defer allocator.free(blob_buf);
-    @memcpy(blob_buf, res.bytes);
+    const raw_blob_buf = try allocator.alignedAlloc(u8, .fromByteUnits(64), res.bytes.len);
+    defer allocator.free(raw_blob_buf);
+    @memcpy(raw_blob_buf, res.bytes);
+
+    var sliced_blob_opt: ?[]align(64) u8 = null;
+    defer if (sliced_blob_opt) |b| allocator.free(b);
+    const blob_buf: []const u8 = switch (shard) {
+        .none => raw_blob_buf,
+        .row => |rs| blk_r: {
+            const s = try hi2_v7.sliceHi2V7BlobRowSharded(allocator, raw_blob_buf, rs.row_off, rs.row_count);
+            sliced_blob_opt = s;
+            break :blk_r s;
+        },
+        .col => |cs| blk_c: {
+            const s = try hi2_v7.sliceHi2V7BlobKShardPadded(allocator, raw_blob_buf, cs.col_off, cs.col_count);
+            sliced_blob_opt = s;
+            break :blk_c s;
+        },
+    };
+    const out_rows: u32 = switch (shard) {
+        .row => |rs| rs.row_count,
+        else => exp_rows,
+    };
+    const out_cols: u32 = switch (shard) {
+        .col => |cs| cs.col_count,
+        else => exp_cols,
+    };
 
     const sm_name = try std.fmt.bufPrint(&nb, "{s}.hi2v7_scale_mult", .{prefix});
     const sm_buf = try readOptionalDirTyped(f32, allocator, sd, sm_name, .f32);
@@ -500,12 +575,48 @@ fn loadHi2V7FromSafetensorsDir(
     const ics_buf = try readOptionalDirTyped(u16, allocator, sd, ics_name, .f16);
     defer if (ics_buf) |b| allocator.free(b);
 
-    return try hi2_v7_loader.uploadHi2V7Blob(device, arena, blob_buf, .{
-        .qad_scale_mult = sm_buf,
-        .draft_scale = ds_buf,
-        .draft_zp = dz_buf,
-        .inv_col_scale = ics_buf,
-    }, exp_rows, exp_cols);
+    var sm_slice: ?[]const f32 = sm_buf;
+    var ics_slice: ?[]const u16 = ics_buf;
+    var ds_owned: ?[]u16 = null;
+    defer if (ds_owned) |b| allocator.free(b);
+    var dz_owned: ?[]u16 = null;
+    defer if (dz_owned) |b| allocator.free(b);
+    var ds_slice: ?[]const u16 = ds_buf;
+    var dz_slice: ?[]const u16 = dz_buf;
+    switch (shard) {
+        .none => {},
+        .row => |rs| {
+            if (sm_buf) |b| sm_slice = b[rs.row_off..][0..rs.row_count];
+            const n_grp: usize = exp_cols / hi2_v7.DRAFT_U2_GROUP_SIZE;
+            if (ds_buf) |b| ds_slice = b[@as(usize, rs.row_off) * n_grp ..][0 .. @as(usize, rs.row_count) * n_grp];
+            if (dz_buf) |b| dz_slice = b[@as(usize, rs.row_off) * n_grp ..][0 .. @as(usize, rs.row_count) * n_grp];
+        },
+        .col => |cs| {
+            if (ics_buf) |b| ics_slice = b[cs.col_off..][0..cs.col_count];
+            const g_src: usize = exp_cols / hi2_v7.DRAFT_U2_GROUP_SIZE;
+            const g_off: usize = cs.col_off / hi2_v7.DRAFT_U2_GROUP_SIZE;
+            const g_dst: usize = cs.col_count / hi2_v7.DRAFT_U2_GROUP_SIZE;
+            if (ds_buf) |b| {
+                const tmp = try allocator.alloc(u16, @as(usize, exp_rows) * g_dst);
+                for (0..exp_rows) |r| @memcpy(tmp[r * g_dst ..][0..g_dst], b[r * g_src + g_off ..][0..g_dst]);
+                ds_owned = tmp;
+                ds_slice = tmp;
+            }
+            if (dz_buf) |b| {
+                const tmp = try allocator.alloc(u16, @as(usize, exp_rows) * g_dst);
+                for (0..exp_rows) |r| @memcpy(tmp[r * g_dst ..][0..g_dst], b[r * g_src + g_off ..][0..g_dst]);
+                dz_owned = tmp;
+                dz_slice = tmp;
+            }
+        },
+    }
+
+    return try hi2_v7_loader.uploadHi2V7BlobEx(device, arena, blob_buf, .{
+        .qad_scale_mult = sm_slice,
+        .draft_scale = ds_slice,
+        .draft_zp = dz_slice,
+        .inv_col_scale = ics_slice,
+    }, out_rows, out_cols, shard == .col);
 }
 
 fn loadStMat(
@@ -517,10 +628,12 @@ fn loadStMat(
     exp_rows: u32,
     exp_cols: u32,
     group_size: u32,
+    shard: Hi2V7ShardSpec,
 ) !types.Mat {
-    if (try loadHi2V7FromSafetensorsDir(allocator, device, arena, sd, prefix, exp_rows, exp_cols)) |v7| {
+    if (try loadHi2V7FromSafetensorsDir(allocator, device, arena, sd, prefix, exp_rows, exp_cols, shard)) |v7| {
         return .{ .hi2v7 = v7 };
     }
+    if (shard != .none) return error.UnsupportedTpFormat;
     var nb: [256]u8 = undefined;
     const packed_name = try std.fmt.bufPrint(&nb, "{s}.weight_packed", .{prefix});
     if (try sd.getTensor(packed_name)) |pk| {
@@ -575,18 +688,21 @@ fn findStPrefix(sd: *SafetensorsDir, candidates: []const []const u8) ![]const u8
     return error.MissingTensor;
 }
 
-fn loadFromSafetensorsDir(
+fn loadFromSafetensorsDirForTp(
     allocator: std.mem.Allocator,
     io: std.Io,
     device: hal.DeviceHAL,
     arena: *Arena,
     dir_path: []const u8,
     host_embed_opt: ?bool,
+    tp_world: u32,
+    tp_rank: u32,
     stage_opt: ?pp_plan.StageSlice,
 ) !Weights {
     var mc = try loadDirModelConfig(allocator, io, dir_path);
     const stage = stage_opt orelse pp_plan.StageSlice.fullModel(mc.num_hidden_layers);
     try stage.validate(mc.num_hidden_layers);
+    const tp = try types.GlimmerTpPlan.init(&mc, tp_world, tp_rank);
     var sd = try SafetensorsDir.open(allocator, dir_path);
     var transferred_sd = false;
     errdefer if (!transferred_sd) sd.deinit();
@@ -706,8 +822,20 @@ fn loadFromSafetensorsDir(
         "model.language_model.lm_head"
     else
         emb_prefix;
+    const is_tp = tp.tp_world > 1;
+    const hd = mc.head_dim;
     const lm_head: types.Mat = if (stage.has_head)
-        try loadStMat(allocator, device, arena, &sd, head_prefix, V, H, gs)
+        try loadStMat(
+            allocator,
+            device,
+            arena,
+            &sd,
+            head_prefix,
+            V,
+            H,
+            gs,
+            if (is_tp) .{ .row = .{ .row_off = tp.vocab_start, .row_count = tp.vocab_loc } } else .none,
+        )
     else
         .{ .f16 = .{ .va = 0, .rows = 0, .cols = 0 } };
 
@@ -737,14 +865,20 @@ fn loadFromSafetensorsDir(
         const qn_opt = try sd.getTensor(try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.q_norm.weight", .{ layer_prefix, li }));
         const kn_opt = try sd.getTensor(try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.k_norm.weight", .{ layer_prefix, li }));
 
-        const q_proj = try loadStMat(allocator, device, arena, &sd, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.q_proj", .{ layer_prefix, li }), Q_rows, H, gs);
-        const k_proj = try loadStMat(allocator, device, arena, &sd, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.k_proj", .{ layer_prefix, li }), KV_rows, H, gs);
-        const v_proj = try loadStMat(allocator, device, arena, &sd, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.v_proj", .{ layer_prefix, li }), KV_rows, H, gs);
-        const gate_proj = try loadStMat(allocator, device, arena, &sd, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.gate_proj", .{ layer_prefix, li }), Q_rows, H, gs);
-        const o_proj = try loadStMat(allocator, device, arena, &sd, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.o_proj", .{ layer_prefix, li }), H, Q_rows, gs);
-        const mlp_gate = try loadStMat(allocator, device, arena, &sd, try std.fmt.bufPrint(&nb, "{s}{d}.mlp.gate_proj", .{ layer_prefix, li }), I, H, gs);
-        const mlp_up = try loadStMat(allocator, device, arena, &sd, try std.fmt.bufPrint(&nb, "{s}{d}.mlp.up_proj", .{ layer_prefix, li }), I, H, gs);
-        const mlp_down = try loadStMat(allocator, device, arena, &sd, try std.fmt.bufPrint(&nb, "{s}{d}.mlp.down_proj", .{ layer_prefix, li }), H, I, gs);
+        const q_shard: Hi2V7ShardSpec = if (is_tp) .{ .row = .{ .row_off = tp.q_head_start * hd, .row_count = tp.q_heads_loc * hd } } else .none;
+        const kv_shard: Hi2V7ShardSpec = if (is_tp) .{ .row = .{ .row_off = tp.kv_head_start * hd, .row_count = tp.kv_heads_loc * hd } } else .none;
+        const o_shard: Hi2V7ShardSpec = if (is_tp) .{ .col = .{ .col_off = tp.q_head_start * hd, .col_count = tp.q_heads_loc * hd } } else .none;
+        const i_row_shard: Hi2V7ShardSpec = if (is_tp) .{ .row = .{ .row_off = tp.inter_start, .row_count = tp.inter_loc } } else .none;
+        const i_col_shard: Hi2V7ShardSpec = if (is_tp) .{ .col = .{ .col_off = tp.inter_start, .col_count = tp.inter_loc } } else .none;
+
+        const q_proj = try loadStMat(allocator, device, arena, &sd, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.q_proj", .{ layer_prefix, li }), Q_rows, H, gs, q_shard);
+        const k_proj = try loadStMat(allocator, device, arena, &sd, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.k_proj", .{ layer_prefix, li }), KV_rows, H, gs, kv_shard);
+        const v_proj = try loadStMat(allocator, device, arena, &sd, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.v_proj", .{ layer_prefix, li }), KV_rows, H, gs, kv_shard);
+        const gate_proj = try loadStMat(allocator, device, arena, &sd, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.gate_proj", .{ layer_prefix, li }), Q_rows, H, gs, q_shard);
+        const o_proj = try loadStMat(allocator, device, arena, &sd, try std.fmt.bufPrint(&nb, "{s}{d}.self_attn.o_proj", .{ layer_prefix, li }), H, Q_rows, gs, o_shard);
+        const mlp_gate = try loadStMat(allocator, device, arena, &sd, try std.fmt.bufPrint(&nb, "{s}{d}.mlp.gate_proj", .{ layer_prefix, li }), I, H, gs, i_row_shard);
+        const mlp_up = try loadStMat(allocator, device, arena, &sd, try std.fmt.bufPrint(&nb, "{s}{d}.mlp.up_proj", .{ layer_prefix, li }), I, H, gs, i_row_shard);
+        const mlp_down = try loadStMat(allocator, device, arena, &sd, try std.fmt.bufPrint(&nb, "{s}{d}.mlp.down_proj", .{ layer_prefix, li }), H, I, gs, i_col_shard);
 
         for ([_]types.Mat{ q_proj, k_proj, v_proj, gate_proj, o_proj, mlp_gate, mlp_up, mlp_down }) |m| {
             if (m == .fq4) has_fq4 = true;
@@ -796,6 +930,7 @@ fn loadFromSafetensorsDir(
         .has_hi2v7 = has_hi2v7,
         .has_ggml = false,
         .stage = stage,
+        .tp = tp,
         .host_backing = backing,
     };
 }
@@ -1156,6 +1291,7 @@ fn loadFromFitq(
         .has_hi2v7 = false,
         .has_ggml = false,
         .stage = stage,
+        .tp = types.GlimmerTpPlan.initSingle(&mc),
         .host_backing = backing,
     };
 }
@@ -1623,6 +1759,7 @@ fn loadFromFitq2(
         .has_hi2v7 = false,
         .has_ggml = false,
         .stage = stage,
+        .tp = types.GlimmerTpPlan.initSingle(&mc),
         .host_backing = backing,
     };
 }
@@ -2017,9 +2154,10 @@ fn estimateSafetensorsMatBytes(
     return rows * cols * 2 + 64;
 }
 
-fn estimateSafetensorsDirVramForStage(
+fn estimateSafetensorsDirVramForTpStage(
     sd: *SafetensorsDir,
     mc: *const model_config.ModelConfig,
+    tp: types.GlimmerTpPlan,
     stage: pp_plan.StageSlice,
 ) !StDirEst {
     const H: u64 = mc.hidden_size;
@@ -2055,21 +2193,27 @@ fn estimateSafetensorsDirVramForStage(
         try estimateSafetensorsMatBytes(sd, emb_prefix, V, H, gs, &has_fq4, &has_hi2v7)
     else
         0;
-    const head_bytes: u64 = if (stage.has_head)
+    const head_full_bytes: u64 = if (stage.has_head)
         try estimateSafetensorsMatBytes(sd, head_prefix, V, H, gs, &has_fq4, &has_hi2v7)
     else
         0;
+    const head_bytes: u64 = if (tp.tp_world > 1)
+        std.math.divCeil(u64, head_full_bytes, tp.tp_world) catch head_full_bytes
+    else
+        head_full_bytes;
 
-    const ProjSpec = struct { suffix: []const u8, rows: u64, cols: u64 };
+    const ProjSpec = struct { suffix: []const u8, rows: u64, cols: u64, div_num: u64, div_den: u64 };
+    const kv_div_num: u64 = tp.kv_heads_loc;
+    const kv_div_den: u64 = mc.num_key_value_heads;
     const projs = [_]ProjSpec{
-        .{ .suffix = "self_attn.q_proj", .rows = Q_rows, .cols = H },
-        .{ .suffix = "self_attn.k_proj", .rows = KV_rows, .cols = H },
-        .{ .suffix = "self_attn.v_proj", .rows = KV_rows, .cols = H },
-        .{ .suffix = "self_attn.gate_proj", .rows = Q_rows, .cols = H },
-        .{ .suffix = "self_attn.o_proj", .rows = H, .cols = Q_rows },
-        .{ .suffix = "mlp.gate_proj", .rows = I, .cols = H },
-        .{ .suffix = "mlp.up_proj", .rows = I, .cols = H },
-        .{ .suffix = "mlp.down_proj", .rows = H, .cols = I },
+        .{ .suffix = "self_attn.q_proj", .rows = Q_rows, .cols = H, .div_num = 1, .div_den = tp.tp_world },
+        .{ .suffix = "self_attn.k_proj", .rows = KV_rows, .cols = H, .div_num = kv_div_num, .div_den = kv_div_den },
+        .{ .suffix = "self_attn.v_proj", .rows = KV_rows, .cols = H, .div_num = kv_div_num, .div_den = kv_div_den },
+        .{ .suffix = "self_attn.gate_proj", .rows = Q_rows, .cols = H, .div_num = 1, .div_den = tp.tp_world },
+        .{ .suffix = "self_attn.o_proj", .rows = H, .cols = Q_rows, .div_num = 1, .div_den = tp.tp_world },
+        .{ .suffix = "mlp.gate_proj", .rows = I, .cols = H, .div_num = 1, .div_den = tp.tp_world },
+        .{ .suffix = "mlp.up_proj", .rows = I, .cols = H, .div_num = 1, .div_den = tp.tp_world },
+        .{ .suffix = "mlp.down_proj", .rows = H, .cols = I, .div_num = 1, .div_den = tp.tp_world },
     };
 
     var linear_bytes: u64 = 0;
@@ -2077,7 +2221,8 @@ fn estimateSafetensorsDirVramForStage(
     for (stage.layer_start..stage.layer_end) |li| {
         for (projs) |pr| {
             const pfx = try std.fmt.bufPrint(&pbuf, "{s}{d}.{s}", .{ layer_prefix, li, pr.suffix });
-            linear_bytes += try estimateSafetensorsMatBytes(sd, pfx, pr.rows, pr.cols, gs, &has_fq4, &has_hi2v7);
+            const full_b = try estimateSafetensorsMatBytes(sd, pfx, pr.rows, pr.cols, gs, &has_fq4, &has_hi2v7);
+            linear_bytes += (std.math.divCeil(u64, full_b * pr.div_num, pr.div_den) catch full_b) + 4096;
         }
     }
 

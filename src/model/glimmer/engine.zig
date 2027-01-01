@@ -309,6 +309,7 @@ pub const GlimmerEngine = struct {
 
         // Track only the global full-attention layers in RadixTree (SWA-2048 layers recompute cleanly on tail).
         const is_pp_partial = (cfg.stage != null and cfg.stage.?.pp_world > 1);
+        const is_tp = (cfg.tp_world > 1);
         var global_buf: [RadixMod.MAX_TRACKED_LAYERS]usize = undefined;
         var n_global: usize = 0;
         for (rn.w.layers, 0..) |lw, li| {
@@ -318,7 +319,7 @@ pub const GlimmerEngine = struct {
             }
         }
         const has_swa = n_global < rn.w.layers.len;
-        var radix: ?RadixMod.RadixTree = if (!is_pp_partial and n_global > 0 and !has_swa)
+        var radix: ?RadixMod.RadixTree = if (!is_pp_partial and !is_tp and n_global > 0 and !has_swa)
             RadixMod.RadixTree.initWithLayers(allocator, global_buf[0..n_global])
         else
             null;
@@ -392,6 +393,18 @@ pub const GlimmerEngine = struct {
         return backend_mod.EngineBackend.from(GlimmerEngine, self);
     }
 
+    pub fn attachTpPeers(
+        self: *GlimmerEngine,
+        io: std.Io,
+        topo: hal.TopologyInfo,
+        dev_indices: []const u32,
+        spec_path: []const u8,
+        kv_global_blocks: u32,
+    ) !void {
+        if (dev_indices.len <= 1) return;
+        try self.rn.initTpPeers(io, topo, dev_indices, spec_path, self.cfg, kv_global_blocks);
+    }
+
     pub fn setPpChannels(
         self: *GlimmerEngine,
         pp_in: ?*p2p_pp.StageChannel,
@@ -399,6 +412,14 @@ pub const GlimmerEngine = struct {
     ) void {
         self.rn.pp_in = pp_in;
         self.rn.pp_out = pp_out;
+    }
+
+    pub fn setPpChannelsTp(
+        self: *GlimmerEngine,
+        pp_ins: []const ?*p2p_pp.StageChannel,
+        pp_outs: []const ?*p2p_pp.StageChannel,
+    ) void {
+        self.rn.setPpChannelsAll(pp_ins, pp_outs);
     }
 
     fn ppStageRunStep(
@@ -414,8 +435,8 @@ pub const GlimmerEngine = struct {
         if (slot_idx >= self.slots.len) return error.InvalidSlot;
         const sl = &self.slots[slot_idx];
         if (pos_start == 0) {
-            self.rn.kv_pager.freeSequence(slot_idx);
-            self.rn.resetRkvSideSlot(slot_idx) catch {};
+            self.rn.freeSequenceAll(slot_idx);
+            self.rn.resetRkvSideSlotAll(slot_idx) catch {};
             sl.in_use = true;
             sl.processed_pos = 0;
             sl.generated_count = 0;
@@ -424,7 +445,7 @@ pub const GlimmerEngine = struct {
         }
         sl.in_use = true;
         sl.sampling = sampling;
-        self.rn.pp_seq = if (pp_seq == 0) 1 else pp_seq;
+        self.rn.setPpSeqAll(if (pp_seq == 0) 1 else pp_seq);
         const is_decode = (pos_start > 0 and tokens.len == 1 and sl.processed_pos >= pos_start);
         try self.rn.forwardSingleSeqEx(
             slot_idx,
@@ -463,8 +484,8 @@ pub const GlimmerEngine = struct {
         const self: *GlimmerEngine = @ptrCast(@alignCast(ptr));
         if (slot_idx >= self.slots.len) return;
         const sl = &self.slots[slot_idx];
-        self.rn.kv_pager.freeSequence(slot_idx);
-        self.rn.resetRkvSideSlot(slot_idx) catch {};
+        self.rn.freeSequenceAll(slot_idx);
+        self.rn.resetRkvSideSlotAll(slot_idx) catch {};
         sl.in_use = false;
         sl.processed_pos = 0;
         sl.generated_count = 0;
@@ -638,8 +659,8 @@ pub const GlimmerEngine = struct {
             }
         }
         if (self.rn.kv_o1) |*ko| ko.resetSlot(sl.slot_idx) catch {};
-        self.rn.kv_pager.freeSequence(sl.slot_idx);
-        self.rn.resetRkvSideSlot(sl.slot_idx) catch {};
+        self.rn.freeSequenceAll(sl.slot_idx);
+        self.rn.resetRkvSideSlotAll(sl.slot_idx) catch {};
         if (self.df2) |*d| d.kv_p.freeSequence(sl.slot_idx);
         if (self.solospec) |*ss| ss.resetSlot(sl.slot_idx);
         sl.in_use = false;
@@ -707,8 +728,8 @@ pub const GlimmerEngine = struct {
         for (self.slots) |*sl| {
             if (sl.in_use and sl.req_id == req_id) {
                 if (self.rn.kv_o1) |*ko| ko.resetSlot(sl.slot_idx) catch {};
-                self.rn.kv_pager.freeSequence(sl.slot_idx);
-                self.rn.resetRkvSideSlot(sl.slot_idx) catch {};
+                self.rn.freeSequenceAll(sl.slot_idx);
+                self.rn.resetRkvSideSlotAll(sl.slot_idx) catch {};
                 if (self.df2) |*d| d.kv_p.freeSequence(sl.slot_idx);
                 if (self.solospec) |*ss| ss.resetSlot(sl.slot_idx);
                 sl.in_use = false;
@@ -781,8 +802,8 @@ pub const GlimmerEngine = struct {
                 const freed = self.evictRadixLru(total_need - free_blks);
                 if (free_blks + freed < total_need) {
                     if (kept_prefix > 0) {
-                        self.rn.kv_pager.freeSequence(sl.slot_idx);
-                        self.rn.resetRkvSideSlot(sl.slot_idx) catch {};
+                        self.rn.freeSequenceAll(sl.slot_idx);
+                        self.rn.resetRkvSideSlotAll(sl.slot_idx) catch {};
                     }
                     break;
                 }
@@ -1233,8 +1254,8 @@ pub const GlimmerEngine = struct {
                         .eos_token_id = victim.eos_token_id,
                     });
                     if (self.rn.kv_o1) |*ko| ko.resetSlot(victim.slot_idx) catch {};
-                    self.rn.kv_pager.freeSequence(victim.slot_idx);
-                    self.rn.resetRkvSideSlot(victim.slot_idx) catch {};
+                    self.rn.freeSequenceAll(victim.slot_idx);
+                    self.rn.resetRkvSideSlotAll(victim.slot_idx) catch {};
                     if (self.df2) |*d| d.kv_p.freeSequence(victim.slot_idx);
                     if (self.solospec) |*ss| ss.resetSlot(victim.slot_idx);
                     victim.in_use = false;
@@ -1720,8 +1741,8 @@ pub const GlimmerEngine = struct {
         self.rn.spotlight = null;
         defer self.rn.spotlight = null;
         defer if (gpu_idle) {
-            self.rn.kv_pager.freeSequence(0);
-            self.rn.resetRkvSideSlot(0) catch {};
+            self.rn.freeSequenceAll(0);
+            self.rn.resetRkvSideSlotAll(0) catch {};
         };
         errdefer {
             if (self.device.submitBarrier(self.rn.q, &.{}, self.rn.sig)) |_| {
@@ -1758,8 +1779,8 @@ pub const GlimmerEngine = struct {
 
         for (req.queries, 0..) |q_item, qi| {
             self.rn.spotlight = null;
-            self.rn.kv_pager.freeSequence(0);
-            self.rn.resetRkvSideSlot(0) catch {};
+            self.rn.freeSequenceAll(0);
+            self.rn.resetRkvSideSlotAll(0) catch {};
             var ppos: usize = 0;
             while (ppos < prefix_len) {
                 const chunk = @min(self.rn.max_chunk, prefix_len - ppos);

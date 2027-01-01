@@ -4552,15 +4552,16 @@ fn runGlimmerPipelineServe(opts: GlimmerServeOpts, pfp: []const u8, out: anytype
     const c = opts.common;
     const pp_w = c.pp_world;
     const tp_w = c.tp_world;
-    if (tp_w != 1) {
-        try out.print("Error: muse_glimmer currently supports TP=1 per PP stage (e.g. --tp 1 --pp {d} on {d} GPUs); TP={d} is not yet implemented\n", .{ pp_w, pp_w, tp_w });
+    if (tp_w == 0 or tp_w > abi.HIX2_TP_MAX_WORLD) {
+        try out.print("Error: muse_glimmer supports TP=1..{d} per PP stage (got {d})\n", .{ abi.HIX2_TP_MAX_WORLD, tp_w });
         try out.flush();
         return error.InvalidArgs;
     }
-    if (c.topo.num_gpus < pp_w or c.gpu_ids.len < pp_w) {
-        try out.print("Error: PP={d} requires {d} initialized GPUs (got topo={d}, ids={d})\n", .{
+    if (c.topo.num_gpus < tp_w * pp_w or c.gpu_ids.len < tp_w * pp_w) {
+        try out.print("Error: TP={d} x PP={d} requires {d} initialized GPUs (got topo={d}, ids={d})\n", .{
+            tp_w,
             pp_w,
-            pp_w,
+            tp_w * pp_w,
             c.topo.num_gpus,
             c.gpu_ids.len,
         });
@@ -4602,7 +4603,7 @@ fn runGlimmerPipelineServe(opts: GlimmerServeOpts, pfp: []const u8, out: anytype
         try out.flush();
     }
 
-    const vinfo0 = try glimmer_weights.readVramInfoForStage(c.allocator, c.io, pfp, null);
+    const vinfo0 = try glimmer_weights.readVramInfoForTpStage(c.allocator, c.io, pfp, tp_w, 0, null);
     const gpu0: u32 = if (c.gpu_ids.len > 0) c.gpu_ids[0] else 0;
     const is_metal = (c.topo.backend == .metal) or (c.device.gfxTarget(gpu0) == hal.METAL_GFX_TARGET);
     if (is_metal) {
@@ -4610,7 +4611,7 @@ fn runGlimmerPipelineServe(opts: GlimmerServeOpts, pfp: []const u8, out: anytype
         try out.flush();
         return error.InvalidArgs;
     }
-    const plan = try pp_coord.validateAndPlan(vinfo0.mc.num_hidden_layers, 1, pp_w, c.gpu_ids, .{}, c.pp_splits_csv);
+    const plan = try pp_coord.validateAndPlan(vinfo0.mc.num_hidden_layers, tp_w, pp_w, c.gpu_ids, .{}, c.pp_splits_csv);
 
     const g_max_seq: u32 = @intCast(c.max_seq_len_opt orelse @min(@as(usize, 262_144), vinfo0.mc.max_position_embeddings));
     const g_chunk: u32 = if (c.prefill_chunk_opt) |pc|
@@ -4630,7 +4631,7 @@ fn runGlimmerPipelineServe(opts: GlimmerServeOpts, pfp: []const u8, out: anytype
         c.device,
         c.hsaco_dir,
         pp_w,
-        1,
+        tp_w,
         act_slot_bytes,
         .device_uncached,
         false,
@@ -4654,8 +4655,9 @@ fn runGlimmerPipelineServe(opts: GlimmerServeOpts, pfp: []const u8, out: anytype
     const g_kv_mode: glimmer_types.KvCacheMode = opts.kv_cache_mode_opt orelse blk_kv: {
         var fp16_fits_all = true;
         for (plan.slice(), 0..) |st, si| {
-            const sub_topo = try pp_coord.subTopology(c.topo, @intCast(si), 1);
-            const vinfo_s = try glimmer_weights.readVramInfoForStage(c.allocator, c.io, pfp, st);
+            const dev_base: u32 = @intCast(si * tp_w);
+            const sub_topo = try pp_coord.subTopology(c.topo, dev_base, tp_w);
+            const vinfo_s = try glimmer_weights.readVramInfoForTpStage(c.allocator, c.io, pfp, tp_w, 0, st);
             const host_emb_s = if (st.has_embed) (c.host_embed_opt orelse vinfo_s.host_embed_recommended) else false;
             const w_ov = if (host_emb_s) vinfo_s.weights_host_embed_bytes else vinfo_s.weights_dev_embed_bytes;
             const probe_cfg = glimmer_types.EngineConfig{
@@ -4673,9 +4675,11 @@ fn runGlimmerPipelineServe(opts: GlimmerServeOpts, pfp: []const u8, out: anytype
                 .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
                 .steer_vram_bytes = g_pp_steer_vram,
                 .stage = st,
+                .tp_world = tp_w,
+                .tp_rank = 0,
             };
             const fp16_br = glimmer_types.estimateVramBreakdown(&vinfo_s.mc, w_ov, host_emb_s, 0, probe_cfg);
-            const avail = computeMinAvailVram(c.io, c.allocator, sub_topo, 1, gpu_util, fp16_br.total_bytes);
+            const avail = computeMinAvailVram(c.io, c.allocator, sub_topo, @intCast(tp_w), gpu_util, fp16_br.total_bytes);
             if (fp16_br.total_bytes > avail) {
                 fp16_fits_all = false;
                 break;
@@ -4685,8 +4689,8 @@ fn runGlimmerPipelineServe(opts: GlimmerServeOpts, pfp: []const u8, out: anytype
     };
 
     try out.print(
-        "[hix2-pp] muse_glimmer topology TP=1xPP={d} transport={s} peer_mapped_all={} micro_chunk={d} slot_bytes={d} kv={s} splits=",
-        .{ pp_w, @tagName(mesh.transport_summary), mesh.peer_mapped_all, g_chunk, act_slot_bytes, @tagName(g_kv_mode) },
+        "[hix2-pp] muse_glimmer topology TP={d}xPP={d} transport={s} peer_mapped_all={} micro_chunk={d} slot_bytes={d} kv={s} splits=",
+        .{ tp_w, pp_w, @tagName(mesh.transport_summary), mesh.peer_mapped_all, g_chunk, act_slot_bytes, @tagName(g_kv_mode) },
     );
     for (plan.slice(), 0..) |st, si| {
         if (si > 0) try out.writeAll(",");
@@ -4711,8 +4715,9 @@ fn runGlimmerPipelineServe(opts: GlimmerServeOpts, pfp: []const u8, out: anytype
     }
 
     for (plan.slice(), 0..) |st, si| {
-        const sub_topo = try pp_coord.subTopology(c.topo, @intCast(si), 1);
-        const vinfo_s = try glimmer_weights.readVramInfoForStage(c.allocator, c.io, pfp, st);
+        const dev_base: u32 = @intCast(si * tp_w);
+        const sub_topo = try pp_coord.subTopology(c.topo, dev_base, tp_w);
+        const vinfo_s = try glimmer_weights.readVramInfoForTpStage(c.allocator, c.io, pfp, tp_w, 0, st);
         const host_emb_s = if (st.has_embed) (c.host_embed_opt orelse vinfo_s.host_embed_recommended) else false;
         const w_ov = if (host_emb_s) vinfo_s.weights_host_embed_bytes else vinfo_s.weights_dev_embed_bytes;
         var ecfg = glimmer_types.EngineConfig{
@@ -4730,9 +4735,11 @@ fn runGlimmerPipelineServe(opts: GlimmerServeOpts, pfp: []const u8, out: anytype
             .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
             .steer_vram_bytes = g_pp_steer_vram,
             .stage = st,
+            .tp_world = tp_w,
+            .tp_rank = 0,
         };
         const br_s = glimmer_types.estimateVramBreakdown(&vinfo_s.mc, w_ov, host_emb_s, 0, ecfg);
-        const avail_s = computeMinAvailVram(c.io, c.allocator, sub_topo, 1, gpu_util, br_s.total_bytes);
+        const avail_s = computeMinAvailVram(c.io, c.allocator, sub_topo, @intCast(tp_w), gpu_util, br_s.total_bytes);
         if (br_s.total_bytes > avail_s) {
             try out.print(
                 "Error: insufficient VRAM for muse_glimmer PP stage {d} (layers {d}..{d}): need {d} MiB, budget {d} MiB at util={d:.2}; pass smaller --max-seq-len or --max-active-seqs\n",
@@ -4756,12 +4763,12 @@ fn runGlimmerPipelineServe(opts: GlimmerServeOpts, pfp: []const u8, out: anytype
             0;
         const want_total_blks: u32 = std.math.mul(u32, br_s.kv_global_blocks, @intCast(g_max_seqs)) catch br_s.kv_global_blocks;
         const kv_global_blocks: u32 = @min(want_total_blks, br_s.kv_global_blocks +| extra_blks);
-        try out.print("[hix2-pp] muse_glimmer stage={d}/{d} layers={d}..{d} host_embed={} kv_blocks={d} est={d}MiB\n", .{
-            si, pp_w, st.layer_start, st.layer_end, host_emb_s, kv_global_blocks, br_s.total_bytes / (1024 * 1024),
+        try out.print("[hix2-pp] muse_glimmer stage={d}/{d} tp={d} layers={d}..{d} host_embed={} kv_blocks={d} est={d}MiB\n", .{
+            si, pp_w, tp_w, st.layer_start, st.layer_end, host_emb_s, kv_global_blocks, br_s.total_bytes / (1024 * 1024),
         });
         try out.flush();
 
-        stage_devs[si] = try pp_coord.StageDeviceView.init(c.device, @intCast(si), 1);
+        stage_devs[si] = try pp_coord.StageDeviceView.init(c.device, dev_base, tp_w);
         const sdev = stage_devs[si].asHal();
         const sq = try sdev.createQueue(0, .normal);
         errdefer sdev.destroyQueue(sq);
@@ -4783,7 +4790,16 @@ fn runGlimmerPipelineServe(opts: GlimmerServeOpts, pfp: []const u8, out: anytype
             ecfg,
             kv_global_blocks,
         );
-        s_eng.setPpChannels(mesh.stageInChannels(@intCast(si))[0], mesh.stageOutChannels(@intCast(si))[0]);
+        if (tp_w > 1) {
+            var local_ids: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+            for (0..tp_w) |ri| local_ids[ri] = @intCast(ri);
+            try s_eng.attachTpPeers(c.io, sub_topo, local_ids[0..tp_w], pfp, kv_global_blocks);
+            const in_ch = mesh.stageInChannels(@intCast(si));
+            const out_ch = mesh.stageOutChannels(@intCast(si));
+            s_eng.setPpChannelsTp(&in_ch, &out_ch);
+        } else {
+            s_eng.setPpChannels(mesh.stageInChannels(@intCast(si))[0], mesh.stageOutChannels(@intCast(si))[0]);
+        }
         stage_handles[si] = s_eng.asPpStage();
         stage_inited += 1;
     }
@@ -4815,8 +4831,9 @@ fn runGlimmerPipelineServe(opts: GlimmerServeOpts, pfp: []const u8, out: anytype
         struct {
             fn log(cmn: CommonServeOpts, cp: *pp_coord.PpCoordinator, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
                 try w.print(
-                    "[hix2-serve] arch=muse_glimmer tp=1 pp={d} layers={d} model={s} max_seq_len={d} chunk={d} max_seqs={d} transport={s} dflash2=false steer=off",
+                    "[hix2-serve] arch=muse_glimmer tp={d} pp={d} layers={d} model={s} max_seq_len={d} chunk={d} max_seqs={d} transport={s} dflash2=false steer=off",
                     .{
+                        cmn.tp_world,
                         cmn.pp_world,
                         cp.plan.total_layers,
                         cmn.served_model_name,
@@ -4847,8 +4864,13 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
     if (c.pp_world > 1) {
         return runGlimmerPipelineServe(opts, pfp, out);
     }
-    if (c.tp_world > 1) {
-        try out.print("Error: muse_glimmer currently supports single-GPU serving (--gpus 0 or single GPU id)\n", .{});
+    const tp_w = c.tp_world;
+    if (tp_w == 0 or tp_w > abi.HIX2_TP_MAX_WORLD) {
+        try out.print("Error: muse_glimmer supports TP=1..{d} (got {d})\n", .{ abi.HIX2_TP_MAX_WORLD, tp_w });
+        return error.InvalidArgs;
+    }
+    if (tp_w > 1 and (c.topo.num_gpus < tp_w or c.gpu_ids.len < tp_w)) {
+        try out.print("Error: TP={d} requires {d} initialized GPUs (got topo={d}, ids={d})\n", .{ tp_w, tp_w, c.topo.num_gpus, c.gpu_ids.len });
         return error.InvalidArgs;
     }
     if (c.ram_budget_mb > 0 or c.moe_offload_pct != null or c.spill_dir != null) {
@@ -4858,7 +4880,7 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
 
     const gpu0: u32 = if (c.gpu_ids.len > 0) c.gpu_ids[0] else 0;
     const is_metal = (c.topo.backend == .metal) or (c.device.gfxTarget(gpu0) == hal.METAL_GFX_TARGET);
-    const vinfo = try glimmer_weights.readVramInfo(c.allocator, c.io, pfp);
+    const vinfo = try glimmer_weights.readVramInfoForTpStage(c.allocator, c.io, pfp, tp_w, 0, null);
     if (is_metal and (vinfo.format == .fitq_file or vinfo.format == .gguf_file)) {
         try out.print("Error: muse_glimmer on Metal supports FITQ 2.0, HI2BLOB7, and dense F16/BF16 safetensors only\n", .{});
         return error.UnsupportedFormatOnMetal;
@@ -4936,6 +4958,8 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
         .steer_layers = c.steer_layers,
         .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
         .steer_vram_bytes = steer_vram,
+        .tp_world = tp_w,
+        .tp_rank = 0,
     };
 
     var ecfg = baseline_ecfg;
@@ -4990,8 +5014,8 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
                     const br_h = glimmer_types.estimateVramBreakdown(&ctx.vinfo.mc, ctx.vinfo.weights_host_embed_bytes, true, df2_est_bytes, host_ecfg);
                     break :blk_pmn @min(probe_min_need_init, glimmerMinNeed(br_h));
                 } else probe_min_need_init;
-                const avail_util = computeMinAvailVram(ctx.c.io, ctx.c.allocator, ctx.c.topo, 1, ctx.c.gpu_mem_util, probe_min_need);
-                const avail_phys = computeMinAvailVram(ctx.c.io, ctx.c.allocator, ctx.c.topo, 1, 0.98, probe_min_need);
+                const avail_util = computeMinAvailVram(ctx.c.io, ctx.c.allocator, ctx.c.topo, @intCast(ctx.c.tp_world), ctx.c.gpu_mem_util, probe_min_need);
+                const avail_phys = computeMinAvailVram(ctx.c.io, ctx.c.allocator, ctx.c.topo, @intCast(ctx.c.tp_world), 0.98, probe_min_need);
                 ctx.last_avail_phys.* = avail_phys;
                 return resolveGlimmerPlacement(
                     &ctx.vinfo.mc,
@@ -5059,6 +5083,9 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
         kv_global_blocks,
     );
     defer eng.deinit();
+    if (tp_w > 1) {
+        try eng.attachTpPeers(c.io, c.topo, c.gpu_ids[0..tp_w], pfp, kv_global_blocks);
+    }
     if (g_sh_res.path) |sh_path| {
         if (c.spotlight_head_path != null or eng.supportsSpotlight()) {
             try eng.loadSpotlightHead(c.io, sh_path);
@@ -5085,8 +5112,9 @@ pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
                     .active_fuse => "on",
                 } else "off";
                 try w.print(
-                    "[hix2-serve] arch=muse_glimmer model={s} format={s} quant={s} wmma={} host_embed={} layers={d} max_seq_len={d} chunk={d} max_seqs={d} kv={s} kv_o1={s} dflash2={} steer={s}",
+                    "[hix2-serve] arch=muse_glimmer tp={d} model={s} format={s} quant={s} wmma={} host_embed={} layers={d} max_seq_len={d} chunk={d} max_seqs={d} kv={s} kv_o1={s} dflash2={} steer={s}",
                     .{
+                        cmn.tp_world,
                         cmn.served_model_name,
                         @tagName(eng_ptr.rn.w.format),
                         @tagName(eng_ptr.rn.w.mc.quant_format),

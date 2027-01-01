@@ -7,6 +7,7 @@ const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const p2p_pp = @import("../../hal/p2p_pp.zig");
 const pp_plan = @import("../../sched/pp_plan.zig");
+const tp_group_mod = @import("../../sched/p2p_tp.zig");
 const arch_spec = @import("../../gpu/arch_spec.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
@@ -74,6 +75,43 @@ const GlimmerGraphKey = struct {
 };
 
 const GlimmerGraphCache = aql_graph.AqlGraphCache(GlimmerGraphKey, 8, 768 * 1024);
+
+const TpGraphEntry = struct {
+    key: GlimmerGraphKey,
+    graphs: [abi.HIX2_TP_MAX_WORLD]aql_graph.AqlGraph,
+    n_ranks: u32,
+    last_used: u64 = 0,
+};
+
+const MAX_TP_GRAPHS: usize = 8;
+
+/// Holds peer runners (ranks `1..tp_world-1`), shared `TpGroup`, and lockstep AQL graphs.
+/// Attached exclusively to rank 0's `Runner` when `tp_world > 1`.
+pub const TpBundle = struct {
+    allocator: std.mem.Allocator,
+    tp_world: u32,
+    tp_group: tp_group_mod.TpGroup,
+    peers: [abi.HIX2_TP_MAX_WORLD]Runner = undefined,
+    queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
+    sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined,
+    graphs: std.ArrayList(TpGraphEntry) = .empty,
+    graph_clock: u64 = 0,
+
+    fn deinit(self: *TpBundle, device: hal.DeviceHAL, rank0: *Runner) void {
+        _ = rank0;
+        for (self.graphs.items) |*ge| {
+            for (0..ge.n_ranks) |ri| ge.graphs[ri].deinit();
+        }
+        self.graphs.deinit(self.allocator);
+        self.tp_group.deinit();
+        for (1..self.tp_world) |ri| {
+            self.peers[ri].deinit();
+            device.freeSignal(self.peers[ri].dev_idx, self.sigs[ri]);
+            device.destroyQueue(self.queues[ri]);
+        }
+        self.allocator.destroy(self);
+    }
+};
 
 pub const Scratch = struct {
     tok_ids: arena_mod.VramSlice,
@@ -207,6 +245,7 @@ pub const Runner = struct {
     pp_in: ?*p2p_pp.StageChannel = null,
     pp_out: ?*p2p_pp.StageChannel = null,
     pp_seq: u32 = 1,
+    tp: ?*TpBundle = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -221,7 +260,9 @@ pub const Runner = struct {
         ecfg: types.EngineConfig,
         kv_global_blocks: u32,
     ) !Runner {
-        const info = try weights_mod.readVramInfoForStage(allocator, io, spec_path, ecfg.stage);
+        const info = try weights_mod.readVramInfoForTpStage(allocator, io, spec_path, ecfg.tp_world, ecfg.tp_rank, ecfg.stage);
+        const tp_plan = try types.GlimmerTpPlan.init(&info.mc, ecfg.tp_world, ecfg.tp_rank);
+        const local_mc = tp_plan.localModelConfig(&info.mc);
         const is_metal = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET);
         const wmma_enabled = if (is_metal) blk_m: {
             if (ecfg.wmma_mode == .on) return error.UnsupportedWmmaTarget;
@@ -234,12 +275,12 @@ pub const Runner = struct {
 
         // Precompute scratch, KV, and KirKvO1 budgets and enforce the hard KFD safety
         // watermark via VramBudgetArbiter BEFORE allocating any GPU arenas.
-        const pre_hi2v7_clean = if (info.mc.quant_format.isHi2V7()) types.hi2v7CleanScratchBytes(&info.mc, ecfg.max_chunk) else 0;
-        const pre_scratch_bytes = types.estimateScratchVramBytes(&info.mc, ecfg.max_chunk) + pre_hi2v7_clean;
+        const pre_hi2v7_clean = if (info.mc.quant_format.isHi2V7()) types.hi2v7CleanScratchBytes(&local_mc, ecfg.max_chunk) else 0;
+        const pre_scratch_bytes = types.estimateScratchVramBytes(&local_mc, ecfg.max_chunk) + pre_hi2v7_clean;
         var specs_buf: [128]kv_pager.KvLayerSpec = undefined;
-        const specs = types.buildKvLayerSpecsForStage(&info.mc, ecfg.stage, &specs_buf);
+        const specs = types.buildKvLayerSpecsForStage(&local_mc, ecfg.stage, &specs_buf);
         const is_kvo1_tier0 = types.isKvO1Tier0Active(ecfg.kv_o1);
-        const kv_est = types.estimateKvBytesWithO1ForStage(&info.mc, ecfg.stage, ecfg.kv_mode, ecfg.max_seq_len, ecfg.max_active_seqs, ecfg.kv_o1, ecfg.max_chunk);
+        const kv_est = types.estimateKvBytesWithO1ForStage(&local_mc, ecfg.stage, ecfg.kv_mode, ecfg.max_seq_len, ecfg.max_active_seqs, ecfg.kv_o1, ecfg.max_chunk);
         const eff_global_blocks: u32 = if (is_kvo1_tier0)
             kv_est.global_blocks
         else
@@ -259,13 +300,13 @@ pub const Runner = struct {
             ecfg.max_active_seqs,
             pool_sizes,
             pager_max_seq_len,
-            info.mc.num_key_value_heads,
-            info.mc.head_dim,
+            local_mc.num_key_value_heads,
+            local_mc.head_dim,
         ) + blk_side: {
             var sb: usize = 0;
             if (kv_pager.isHi2Kv(ecfg.kv_mode)) {
                 for (specs) |sp| {
-                    sb += ecfg.max_active_seqs * info.mc.num_key_value_heads * types.rkvSideSlotBytesPerKvHead(sp.window, info.mc.head_dim) + 256;
+                    sb += ecfg.max_active_seqs * local_mc.num_key_value_heads * types.rkvSideSlotBytesPerKvHead(sp.window, local_mc.head_dim) + 256;
                 }
             }
             break :blk_side sb;
@@ -279,16 +320,16 @@ pub const Runner = struct {
                 try kv_o1_mod.estimateDeviceBytes(
                     ko_opts.withMinDeltaTokens(ecfg.max_chunk),
                     n_global_pre,
-                    info.mc.num_key_value_heads,
-                    info.mc.head_dim,
-                    info.mc.head_dim,
+                    local_mc.num_key_value_heads,
+                    local_mc.head_dim,
+                    local_mc.head_dim,
                     ecfg.max_active_seqs,
                 )
             else
                 0
         else
             0;
-        const pre_aux_bytes = estimateAuxiliaryVramBytes(&info.mc, ecfg);
+        const pre_aux_bytes = estimateAuxiliaryVramBytes(&local_mc, ecfg);
         const vram_arbiter_opt: ?kv_o1_mod.vram_arbiter.VramBudgetArbiter = if (ecfg.vram_budget_bytes > 0)
             try validateGlimmerVramBudget(
                 ecfg.vram_budget_bytes,
@@ -306,19 +347,19 @@ pub const Runner = struct {
         var arena_w = try Arena.init(device, dev_idx, w_budget, mem_kind);
         errdefer if (!transferred_to_rn) arena_w.deinit(device);
 
-        var w = try weights_mod.Weights.loadFromSpecForStage(allocator, io, device, &arena_w, spec_path, ecfg.host_embed, ecfg.stage);
+        var w = try weights_mod.Weights.loadFromSpecForTpStage(allocator, io, device, &arena_w, spec_path, ecfg.host_embed, ecfg.tp_world, ecfg.tp_rank, ecfg.stage);
         errdefer if (!transferred_to_rn) w.deinit();
         if (is_metal and (w.has_fq4 or w.has_fitq or w.has_ggml)) {
             return error.UnsupportedFormatOnMetal;
         }
 
         const need_hi2v7_clean = weightsHasHi2V7Outliers(&w);
-        const scratch_bytes = types.estimateScratchVramBytes(&w.mc, ecfg.max_chunk) +
-            (if (need_hi2v7_clean) types.hi2v7CleanScratchBytes(&w.mc, ecfg.max_chunk) else 0);
+        const scratch_bytes = types.estimateScratchVramBytes(&local_mc, ecfg.max_chunk) +
+            (if (need_hi2v7_clean) types.hi2v7CleanScratchBytes(&local_mc, ecfg.max_chunk) else 0);
         var arena_scratch = try Arena.init(device, dev_idx, @intCast(scratch_bytes), mem_kind);
         errdefer if (!transferred_to_rn) arena_scratch.deinit(device);
 
-        const scratch = try Scratch.allocWithOpts(&arena_scratch, &w.mc, ecfg.max_chunk, need_hi2v7_clean);
+        const scratch = try Scratch.allocWithOpts(&arena_scratch, &local_mc, ecfg.max_chunk, need_hi2v7_clean);
         var arena_kv = try Arena.init(device, dev_idx, @intCast(eff_kv_bytes), mem_kind);
         errdefer if (!transferred_to_rn) arena_kv.deinit(device);
 
@@ -331,8 +372,8 @@ pub const Runner = struct {
             ecfg.max_active_seqs,
             pool_sizes,
             pager_max_seq_len,
-            w.mc.num_key_value_heads,
-            w.mc.head_dim,
+            local_mc.num_key_value_heads,
+            local_mc.head_dim,
             true,
         );
         errdefer if (!transferred_to_rn) pager.deinit();
@@ -358,8 +399,8 @@ pub const Runner = struct {
             if (is_kvo1_tier0 or (ecfg.kv_o1 != null and ecfg.kv_o1.?.mode != .off)) {
                 return error.UnsupportedHi2KvWithKvO1;
             }
-            const gqa_chk = w.mc.num_attention_heads / @max(@as(u32, 1), w.mc.num_key_value_heads);
-            if (w.mc.head_dim != 128 or (w.mc.num_attention_heads % w.mc.num_key_value_heads) != 0 or gqa_chk > 16) {
+            const gqa_chk = local_mc.num_attention_heads / @max(@as(u32, 1), local_mc.num_key_value_heads);
+            if (local_mc.head_dim != 128 or (local_mc.num_attention_heads % local_mc.num_key_value_heads) != 0 or gqa_chk > 16) {
                 return error.UnsupportedHi2KvGeometry;
             }
             if (k.rkv_qk_prep == null or k.rkv_attn_split[types.rkvModeIdx(ecfg.kv_mode)] == null) {
@@ -371,7 +412,7 @@ pub const Runner = struct {
             rkv_side_slices = try allocator.alloc(arena_mod.VramSlice, specs.len);
             errdefer if (!transferred_to_rn) allocator.free(rkv_side_slices);
             for (specs, 0..) |sp, li| {
-                const sb = ecfg.max_active_seqs * w.mc.num_key_value_heads * types.rkvSideSlotBytesPerKvHead(sp.window, w.mc.head_dim);
+                const sb = ecfg.max_active_seqs * local_mc.num_key_value_heads * types.rkvSideSlotBytesPerKvHead(sp.window, local_mc.head_dim);
                 rkv_side_slices[li] = try arena_kv.alloc(sb, 256);
                 try arena_kv.zeroSlice(allocator, device, rkv_side_slices[li]);
             }
@@ -431,9 +472,9 @@ pub const Runner = struct {
                         mem_kind,
                         rn.w.layers.len,
                         global_layers.items,
-                        rn.w.mc.num_key_value_heads,
-                        rn.w.mc.head_dim,
-                        rn.w.mc.head_dim,
+                        local_mc.num_key_value_heads,
+                        local_mc.head_dim,
+                        local_mc.head_dim,
                         ecfg.max_active_seqs,
                         ko_opts.withMinDeltaTokens(ecfg.max_chunk),
                     );
@@ -443,7 +484,133 @@ pub const Runner = struct {
         return rn;
     }
 
+    /// Initializes peer runners (`1..tp_world-1`) and shared `TpGroup` attached to rank 0 (`self`).
+    pub fn initTpPeers(
+        self: *Runner,
+        io: std.Io,
+        topo: hal.TopologyInfo,
+        dev_indices: []const u32,
+        spec_path: []const u8,
+        ecfg_base: types.EngineConfig,
+        kv_global_blocks: u32,
+    ) !void {
+        const tp_w: u32 = @intCast(dev_indices.len);
+        if (tp_w <= 1) return;
+        if (tp_w > abi.HIX2_TP_MAX_WORLD) return error.InvalidTpWorld;
+        if (dev_indices[0] != self.dev_idx) return error.InvalidArgs;
+
+        const bundle = try self.allocator.create(TpBundle);
+        errdefer self.allocator.destroy(bundle);
+        bundle.* = .{
+            .allocator = self.allocator,
+            .tp_world = tp_w,
+            .tp_group = undefined,
+        };
+        bundle.queues[0] = self.q;
+        bundle.sigs[0] = self.sig.*;
+
+        var inited_peers: usize = 1;
+        errdefer {
+            for (1..inited_peers) |ri| {
+                bundle.peers[ri].deinit();
+                self.device.freeSignal(bundle.peers[ri].dev_idx, bundle.sigs[ri]);
+                self.device.destroyQueue(bundle.queues[ri]);
+            }
+        }
+        for (1..tp_w) |ri| {
+            const dev_i = dev_indices[ri];
+            const pq = try self.device.createQueue(dev_i, .normal);
+            errdefer self.device.destroyQueue(pq);
+            const psig = try self.device.allocSignal(dev_i);
+            errdefer self.device.freeSignal(dev_i, psig);
+            bundle.queues[ri] = pq;
+            bundle.sigs[ri] = psig;
+            var ecfg_r = ecfg_base;
+            ecfg_r.tp_world = tp_w;
+            ecfg_r.tp_rank = @intCast(ri);
+            bundle.peers[ri] = try Runner.init(
+                self.allocator,
+                io,
+                self.device,
+                dev_i,
+                pq,
+                &bundle.sigs[ri],
+                self.hsaco_dir,
+                self.mem_kind,
+                spec_path,
+                ecfg_r,
+                kv_global_blocks,
+            );
+            inited_peers += 1;
+        }
+        // Refresh sig pointers after peers are placed in bundle storage.
+        for (1..tp_w) |ri| bundle.peers[ri].sig = &bundle.sigs[ri];
+
+        const tp_bytes = @max(@as(usize, 4 * 1024 * 1024), @as(usize, self.max_chunk) * self.w.mc.hidden_size * 4);
+        bundle.tp_group = try tp_group_mod.TpGroup.initWithOpts(
+            self.allocator,
+            io,
+            self.device,
+            self.hsaco_dir,
+            topo,
+            self.mem_kind,
+            dev_indices,
+            tp_bytes,
+            .{
+                .autotune = .{
+                    .prefill_elems = @as(usize, self.max_chunk) * self.w.mc.hidden_size,
+                    .decode_elems = self.w.mc.hidden_size,
+                },
+            },
+        );
+        self.tp = bundle;
+    }
+
+    pub fn tpWorld(self: *const Runner) u32 {
+        return if (self.tp) |b| b.tp_world else 1;
+    }
+
+    pub fn rankPtr(self: *Runner, ri: usize) *Runner {
+        return if (ri == 0) self else &self.tp.?.peers[ri];
+    }
+
+    pub fn freeSequenceAll(self: *Runner, seq_idx: usize) void {
+        self.kv_pager.freeSequence(seq_idx);
+        if (self.tp) |b| {
+            for (1..b.tp_world) |ri| b.peers[ri].kv_pager.freeSequence(seq_idx);
+        }
+    }
+
+    pub fn resetRkvSideSlotAll(self: *Runner, seq_idx: usize) !void {
+        try self.resetRkvSideSlot(seq_idx);
+        if (self.tp) |b| {
+            for (1..b.tp_world) |ri| try b.peers[ri].resetRkvSideSlot(seq_idx);
+        }
+    }
+
+    pub fn setPpChannelsAll(self: *Runner, pp_ins: []const ?*p2p_pp.StageChannel, pp_outs: []const ?*p2p_pp.StageChannel) void {
+        self.pp_in = if (pp_ins.len > 0) pp_ins[0] else null;
+        self.pp_out = if (pp_outs.len > 0) pp_outs[0] else null;
+        if (self.tp) |b| {
+            for (1..b.tp_world) |ri| {
+                b.peers[ri].pp_in = if (ri < pp_ins.len) pp_ins[ri] else null;
+                b.peers[ri].pp_out = if (ri < pp_outs.len) pp_outs[ri] else null;
+            }
+        }
+    }
+
+    pub fn setPpSeqAll(self: *Runner, pp_seq: u32) void {
+        self.pp_seq = pp_seq;
+        if (self.tp) |b| {
+            for (1..b.tp_world) |ri| b.peers[ri].pp_seq = pp_seq;
+        }
+    }
+
     pub fn deinit(self: *Runner) void {
+        if (self.tp) |b| {
+            self.tp = null;
+            b.deinit(self.device, self);
+        }
         self.graph_cache.deinit();
         if (self.kv_o1) |*ko| ko.deinit();
         if (self.steer) |*sr| sr.deinit();
@@ -1597,10 +1764,14 @@ pub const Runner = struct {
     }
 
     fn canFuseHi2V7Act(self: *const Runner, mat: types.Mat, max_cols: u32, allow_outliers: bool) bool {
+        return self.canFuseHi2V7ActEx(mat, max_cols, allow_outliers, false);
+    }
+
+    fn canFuseHi2V7ActEx(self: *const Runner, mat: types.Mat, max_cols: u32, allow_outliers: bool, allow_col_off: bool) bool {
         if (self.k.is_metal or self.k.hi2_v7 == null) return false;
         if (mat != .hi2v7) return false;
         const v7 = mat.hi2v7;
-        return v7.rot_in == 128 and v7.col_off == 0 and v7.inv_col_scale_va == 0 and
+        return v7.rot_in == 128 and (allow_col_off or v7.col_off == 0) and v7.inv_col_scale_va == 0 and
             (v7.cols & 127) == 0 and v7.cols <= max_cols and
             (allow_outliers or v7.k_out == 0);
     }
@@ -1733,17 +1904,19 @@ pub const Runner = struct {
         const arch = arch_spec.specForGfxTarget(self.device.gfxTarget(self.dev_idx));
         const cu_count = prefill_heuristics.cuCount(self.device, self.dev_idx);
         const mc = &self.w.mc;
-        const head_group: u32 = mc.num_attention_heads / @max(@as(u32, 1), mc.num_key_value_heads);
+        const q_heads = self.w.tp.q_heads_loc;
+        const kv_heads = self.w.tp.kv_heads_loc;
+        const head_group: u32 = q_heads / @max(@as(u32, 1), kv_heads);
         const use_tiled_attn: bool = (!is_batched and m_tokens > 8 and (64 % head_group) == 0);
         const br: u32 = if (use_tiled_attn) selectTiledAttnLayout(self.wmma_enabled, m_tokens, head_group).bq else 1;
         const rec_bytes: u64 = @intCast((kv_pager.headRecordBytesK(self.kv_mode, mc.head_dim) + kv_pager.headRecordBytesV(self.kv_mode, mc.head_dim)) / 2);
-        const kv_bytes_per_key: u64 = 2 * @as(u64, mc.num_key_value_heads) * rec_bytes;
+        const kv_bytes_per_key: u64 = 2 * @as(u64, kv_heads) * rec_bytes;
         return prefill_heuristics.computeAttnSplitsForArch(
             arch,
             cu_count,
             m_tokens,
             br,
-            mc.num_key_value_heads,
+            kv_heads,
             kv_len_hint,
             types.KV_BLOCK_SIZE,
             4,
@@ -1860,8 +2033,7 @@ pub const Runner = struct {
         }
     }
 
-    fn encodeForwardBody(
-        self: *Runner,
+    const ForwardStepCtx = struct {
         seq_idx: usize,
         is_batched: bool,
         batch_pos_va: u64,
@@ -1880,14 +2052,75 @@ pub const Runner = struct {
         solospec_rt: ?*const @import("solospec.zig").GlimmerSoloSpecRuntime,
         onepass_opt: ?OnePassOpts,
         kvo1_mode: kv_o1_mod.KvO1Mode,
-    ) !void {
+        kv_mode_u32: u32,
+        is_hi2_kv: bool,
+        head_group: u32,
+        is_onepass_masked: bool,
+        use_tiled_attn: bool,
+        attn_splits: u32,
+        aux_cursor: usize = 0,
+    };
+
+    fn makeForwardStepCtx(
+        self: *const Runner,
+        seq_idx: usize,
+        is_batched: bool,
+        batch_pos_va: u64,
+        pos_start: u32,
+        tier0_pos_start: u32,
+        use_tier0_pos: bool,
+        m_tokens: u32,
+        kv_len_hint: u32,
+        want_logits: bool,
+        sample_all_rows: bool,
+        steer_ctx_opt: ?glp_runtime.GlpStepCtx,
+        active_graph: ?*hal.AqlGraph,
+        capturing: bool,
+        capture_aux_vas: ?[]const u64,
+        target_layers: []const u32,
+        solospec_rt: ?*const @import("solospec.zig").GlimmerSoloSpecRuntime,
+        onepass_opt: ?OnePassOpts,
+        kvo1_mode: kv_o1_mod.KvO1Mode,
+    ) !ForwardStepCtx {
+        const is_hi2_kv: bool = kv_pager.isHi2Kv(self.kv_mode);
+        const head_group: u32 = self.w.tp.q_heads_loc / self.w.tp.kv_heads_loc;
+        const is_onepass_masked: bool = (onepass_opt != null and onepass_opt.?.draft_len > 0);
+        if (is_hi2_kv and is_onepass_masked) return error.UnsupportedHi2KvOnePass;
+        return .{
+            .seq_idx = seq_idx,
+            .is_batched = is_batched,
+            .batch_pos_va = batch_pos_va,
+            .pos_start = pos_start,
+            .tier0_pos_start = tier0_pos_start,
+            .use_tier0_pos = use_tier0_pos,
+            .m_tokens = m_tokens,
+            .kv_len_hint = kv_len_hint,
+            .want_logits = want_logits,
+            .sample_all_rows = sample_all_rows,
+            .steer_ctx_opt = steer_ctx_opt,
+            .active_graph = active_graph,
+            .capturing = capturing,
+            .capture_aux_vas = capture_aux_vas,
+            .target_layers = target_layers,
+            .solospec_rt = solospec_rt,
+            .onepass_opt = onepass_opt,
+            .kvo1_mode = kvo1_mode,
+            .kv_mode_u32 = @backingInt(self.kv_mode),
+            .is_hi2_kv = is_hi2_kv,
+            .head_group = head_group,
+            .is_onepass_masked = is_onepass_masked,
+            .use_tiled_attn = (!is_hi2_kv and !is_batched and !is_onepass_masked and m_tokens > 8 and (64 % head_group) == 0),
+            .attn_splits = if (is_onepass_masked)
+                self.computeGlimmerAttnSplits(1, kv_len_hint, true)
+            else
+                self.computeGlimmerAttnSplits(m_tokens, kv_len_hint, is_batched),
+        };
+    }
+
+    fn encodeForwardPrologue(self: *Runner, ctx: *const ForwardStepCtx) !void {
         const mc = &self.w.mc;
         const H = mc.hidden_size;
-        const Q_heads = mc.num_attention_heads;
-        const KV_heads = mc.num_key_value_heads;
-        const hd = mc.head_dim;
-        const I = mc.intermediate_size;
-        const V = mc.vocab_size;
+        const m_tokens = ctx.m_tokens;
 
         // Gather embeddings on GPU if .fq4 or .f16 (host embeds already copied into h_resid),
         // then apply MuseGlimmerTextNormedEmbedding's weightless RMSNorm in-place.
@@ -1913,20 +2146,35 @@ pub const Runner = struct {
             };
             try self.submitKernel(self.k.rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &emb_rn, .{ .barrier = true });
         }
+    }
 
-        const kv_mode_u32: u32 = @backingInt(self.kv_mode);
-        const is_hi2_kv: bool = kv_pager.isHi2Kv(self.kv_mode);
-        const head_group: u32 = Q_heads / KV_heads;
-        const is_onepass_masked: bool = (onepass_opt != null and onepass_opt.?.draft_len > 0);
-        if (is_hi2_kv and is_onepass_masked) return error.UnsupportedHi2KvOnePass;
-        const use_tiled_attn: bool = (!is_hi2_kv and !is_batched and !is_onepass_masked and m_tokens > 8 and (64 % head_group) == 0);
-        const attn_splits: u32 = if (is_onepass_masked)
-            self.computeGlimmerAttnSplits(1, kv_len_hint, true)
-        else
-            self.computeGlimmerAttnSplits(m_tokens, kv_len_hint, is_batched);
+    fn encodeLayerAttn(self: *Runner, li: usize, ctx: *const ForwardStepCtx) !void {
+        const mc = &self.w.mc;
+        const H = mc.hidden_size;
+        const Q_heads = self.w.tp.q_heads_loc;
+        const KV_heads = self.w.tp.kv_heads_loc;
+        const hd = mc.head_dim;
+        const lw = &self.w.layers[li];
+        const seq_idx = ctx.seq_idx;
+        const is_batched = ctx.is_batched;
+        const batch_pos_va = ctx.batch_pos_va;
+        const pos_start = ctx.pos_start;
+        const tier0_pos_start = ctx.tier0_pos_start;
+        const use_tier0_pos = ctx.use_tier0_pos;
+        const m_tokens = ctx.m_tokens;
+        const active_graph = ctx.active_graph;
+        const capturing = ctx.capturing;
+        const solospec_rt = ctx.solospec_rt;
+        const onepass_opt = ctx.onepass_opt;
+        const kvo1_mode = ctx.kvo1_mode;
+        const kv_mode_u32 = ctx.kv_mode_u32;
+        const is_hi2_kv = ctx.is_hi2_kv;
+        const head_group = ctx.head_group;
+        const is_onepass_masked = ctx.is_onepass_masked;
+        const use_tiled_attn = ctx.use_tiled_attn;
+        const attn_splits = ctx.attn_splits;
 
-        var aux_cursor: usize = 0;
-        for (self.w.layers, 0..) |*lw, li| {
+        {
             const layer_has_qkv_lora: bool = if (solospec_rt) |ss|
                 (onepass_opt != null and onepass_opt.?.draft_len > 0 and ss.layerHasQkvLora(li))
             else
@@ -2367,7 +2615,20 @@ pub const Runner = struct {
                     }
                 }
             }
-            try self.submitSteerSite(steer_ctx_opt, active_graph, capturing, .attn_out_pre_residual, li, m_tokens, self.scratch.ffn_out.va, .f16);
+            try self.submitSteerSite(ctx.steer_ctx_opt, active_graph, capturing, .attn_out_pre_residual, li, m_tokens, self.scratch.ffn_out.va, .f16);
+        }
+    }
+
+    fn encodeLayerMlp(self: *Runner, li: usize, ctx: *const ForwardStepCtx) !void {
+        const mc = &self.w.mc;
+        const H = mc.hidden_size;
+        const I = self.w.tp.inter_loc;
+        const lw = &self.w.layers[li];
+        const m_tokens = ctx.m_tokens;
+        const steer_ctx_opt = ctx.steer_ctx_opt;
+        const active_graph = ctx.active_graph;
+        const capturing = ctx.capturing;
+        {
 
             const ffn_all_fq4 = (lw.mlp_gate == .fq4 and lw.mlp_up == .fq4 and (H & 255) == 0);
             const fuse_fitq2_dual = self.k.fitq2.loaded and canFuseGlimmerFitq2SwigluDual(lw.mlp_gate, lw.mlp_up, lw.mlp_down, I);
@@ -2479,7 +2740,7 @@ pub const Runner = struct {
                 try self.submitKernel(self.k.swiglu_quant_fq4, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &sgq, .{ .barrier = true });
                 try self.launchMatPreQuanted(lw.mlp_down, self.scratch.mlp_hid.va, self.scratch.ffn_out.va, m_tokens, false, .{ .barrier = true });
             } else if (self.k.swiglu_strip_fwht_quant_i8 != null and
-                self.canFuseHi2V7Act(lw.mlp_down, 20480, true) and
+                self.canFuseHi2V7ActEx(lw.mlp_down, 20480, true, true) and
                 lw.mlp_down.hi2v7.k_out <= 8 and
                 (lw.mlp_down.hi2v7.k_out == 0 or (self.scratch.hi2v7_x_clean.va != 0 and lw.mlp_down.hi2v7.out_idx_va != 0)))
             {
@@ -2495,6 +2756,8 @@ pub const Runner = struct {
                     .hidden = I,
                     .k_out = down_v7.k_out,
                     .seed = down_v7.col_seed,
+                    .col_off = down_v7.col_off,
+                    .pad = 0,
                 };
                 try self.submitKernel(self.k.swiglu_strip_fwht_quant_i8.?, .{ m_tokens, 1, 1 }, .{ 1024, 1, 1 }, &sw_fwht, .{ .barrier = true });
                 try self.launchMatPreQuanted(lw.mlp_down, self.scratch.hi2v7_x_clean.va, self.scratch.ffn_out.va, m_tokens, false, .{ .barrier = true });
@@ -2510,7 +2773,20 @@ pub const Runner = struct {
                 try self.launchMatMul(lw.mlp_down, self.scratch.mlp_hid.va, self.scratch.ffn_out.va, m_tokens, false);
             }
             try self.submitSteerSite(steer_ctx_opt, active_graph, capturing, .ffn_out_pre_residual, li, m_tokens, self.scratch.ffn_out.va, .f16);
+        }
+    }
 
+    fn encodeLayerPost(self: *Runner, li: usize, ctx: *ForwardStepCtx) !void {
+        const mc = &self.w.mc;
+        const H = mc.hidden_size;
+        const lw = &self.w.layers[li];
+        const m_tokens = ctx.m_tokens;
+        const steer_ctx_opt = ctx.steer_ctx_opt;
+        const active_graph = ctx.active_graph;
+        const capturing = ctx.capturing;
+        const capture_aux_vas = ctx.capture_aux_vas;
+        const target_layers = ctx.target_layers;
+        {
             // 7) post_feedforward_layernorm + residual add -> h_resid updated in-place
             const pf_rn = abi.Hix2GlimmerRmsNormArgs{
                 .x_va = self.scratch.ffn_out.va,
@@ -2529,22 +2805,32 @@ pub const Runner = struct {
 
             // 9) Optional DFlash-2 hidden state capture after target layers
             if (capture_aux_vas) |auxs| {
-                while (aux_cursor < target_layers.len and aux_cursor < auxs.len and target_layers[aux_cursor] == @as(u32, @intCast(li))) {
+                while (ctx.aux_cursor < target_layers.len and ctx.aux_cursor < auxs.len and target_layers[ctx.aux_cursor] == @as(u32, @intCast(li))) {
                     const count_u32: u32 = @intCast((@as(usize, m_tokens) * H * 2) / 4);
                     const cp = abi.Hix2CopyBytesU32Args{
                         .src_va = self.scratch.h_resid.va,
-                        .dst_va = auxs[aux_cursor],
+                        .dst_va = auxs[ctx.aux_cursor],
                         .count_u32 = count_u32,
                         .pad = 0,
                     };
                     try self.submitKernel(self.k.copy_bytes_u32, .{ @min(@as(u32, 256), (count_u32 + 1023) / 1024), 1, 1 }, .{ 256, 1, 1 }, &cp, .{ .barrier = true });
-                    aux_cursor += 1;
+                    ctx.aux_cursor += 1;
                 }
             }
         }
+    }
 
-        // 10) Final norm + lm_head + output_multiplier * softcap + greedy argmax
-        if (want_logits) {
+    fn encodeForwardHead(self: *Runner, ctx: *const ForwardStepCtx, is_tp: bool) !void {
+        const mc = &self.w.mc;
+        const H = mc.hidden_size;
+        const V = self.w.tp.vocab_loc;
+        const m_tokens = ctx.m_tokens;
+        const sample_all_rows = ctx.sample_all_rows;
+        const seq_idx = ctx.seq_idx;
+        const is_batched = ctx.is_batched;
+        const onepass_opt = ctx.onepass_opt;
+        const kvo1_mode = ctx.kvo1_mode;
+        if (ctx.want_logits) {
             const n_rows: u32 = if (sample_all_rows) m_tokens else 1;
             const src_row: u32 = if (sample_all_rows) 0 else (m_tokens - 1);
             const src_va = self.scratch.h_resid.va + @as(u64, src_row) * H * 2;
@@ -2677,7 +2963,7 @@ pub const Runner = struct {
                     const fa = abi.Hix2SoftcapArgmaxFinalArgs{
                         .part_val_va = self.scratch.argmax_part_val.va + @as(u64, si) * 64 * 4,
                         .part_idx_va = self.scratch.argmax_part_idx.va + @as(u64, si) * 64 * 4,
-                        .out_tok_va = self.scratch.out_tok.va + @as(u64, si) * 4,
+                        .out_tok_va = if (is_tp) self.scratch.argmax_tp_idx.va + @as(u64, si) * 4 else self.scratch.out_tok.va + @as(u64, si) * 4,
                         .out_val_va = self.scratch.argmax_tp_val.va + @as(u64, si) * 4,
                         .num_parts = n_parts,
                         .pad = 0,
@@ -2686,6 +2972,383 @@ pub const Runner = struct {
                 }
             }
         }
+    }
+
+    fn encodeForwardBody(
+        self: *Runner,
+        seq_idx: usize,
+        is_batched: bool,
+        batch_pos_va: u64,
+        pos_start: u32,
+        tier0_pos_start: u32,
+        use_tier0_pos: bool,
+        m_tokens: u32,
+        kv_len_hint: u32,
+        want_logits: bool,
+        sample_all_rows: bool,
+        steer_ctx_opt: ?glp_runtime.GlpStepCtx,
+        active_graph: ?*hal.AqlGraph,
+        capturing: bool,
+        capture_aux_vas: ?[]const u64,
+        target_layers: []const u32,
+        solospec_rt: ?*const @import("solospec.zig").GlimmerSoloSpecRuntime,
+        onepass_opt: ?OnePassOpts,
+        kvo1_mode: kv_o1_mod.KvO1Mode,
+    ) !void {
+        var ctx = try self.makeForwardStepCtx(
+            seq_idx,
+            is_batched,
+            batch_pos_va,
+            pos_start,
+            tier0_pos_start,
+            use_tier0_pos,
+            m_tokens,
+            kv_len_hint,
+            want_logits,
+            sample_all_rows,
+            steer_ctx_opt,
+            active_graph,
+            capturing,
+            capture_aux_vas,
+            target_layers,
+            solospec_rt,
+            onepass_opt,
+            kvo1_mode,
+        );
+        try self.encodeForwardPrologue(&ctx);
+        for (0..self.w.layers.len) |li| {
+            try self.encodeLayerAttn(li, &ctx);
+            try self.encodeLayerMlp(li, &ctx);
+            try self.encodeLayerPost(li, &ctx);
+        }
+        try self.encodeForwardHead(&ctx, false);
+    }
+
+    fn encodeForwardBodyTp(
+        self: *Runner,
+        b: *TpBundle,
+        seq_idx: usize,
+        is_batched: bool,
+        pos_start: u32,
+        m_tokens: u32,
+        kv_len_hint: u32,
+        want_logits: bool,
+        sample_all_rows: bool,
+        active_graphs: ?*[abi.HIX2_TP_MAX_WORLD]aql_graph.AqlGraph,
+        capturing: bool,
+    ) !void {
+        const w = b.tp_world;
+        const H = self.w.mc.hidden_size;
+        var ctxs: [abi.HIX2_TP_MAX_WORLD]ForwardStepCtx = undefined;
+        var ar_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+        for (0..w) |ri| {
+            const rk = self.rankPtr(ri);
+            const g_ptr: ?*hal.AqlGraph = if (active_graphs) |ag| &ag[ri] else null;
+            ctxs[ri] = try rk.makeForwardStepCtx(
+                seq_idx,
+                is_batched,
+                if (is_batched) rk.scratch.batch_pos.va else 0,
+                pos_start,
+                pos_start,
+                false,
+                m_tokens,
+                kv_len_hint,
+                want_logits,
+                sample_all_rows,
+                null,
+                g_ptr,
+                capturing,
+                null,
+                &.{},
+                null,
+                null,
+                .off,
+            );
+            ar_vas[ri] = rk.scratch.ffn_out.va;
+            try rk.encodeForwardPrologue(&ctxs[ri]);
+        }
+
+        const n_ar_elems: usize = @as(usize, m_tokens) * H;
+        for (0..self.w.layers.len) |li| {
+            for (0..w) |ri| try self.rankPtr(ri).encodeLayerAttn(li, &ctxs[ri]);
+            try b.tp_group.allReduceF16Async(ar_vas[0..w], ar_vas[0..w], n_ar_elems, b.queues[0..w]);
+            for (0..w) |ri| try self.rankPtr(ri).encodeLayerMlp(li, &ctxs[ri]);
+            try b.tp_group.allReduceF16Async(ar_vas[0..w], ar_vas[0..w], n_ar_elems, b.queues[0..w]);
+            for (0..w) |ri| try self.rankPtr(ri).encodeLayerPost(li, &ctxs[ri]);
+        }
+
+        if (want_logits) {
+            const n_rows: u32 = if (sample_all_rows) m_tokens else 1;
+            var val_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+            var idx_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+            var out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+            var v_offs: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+            for (0..w) |ri| {
+                const rk = self.rankPtr(ri);
+                try rk.encodeForwardHead(&ctxs[ri], true);
+                val_vas[ri] = rk.scratch.argmax_tp_val.va;
+                idx_vas[ri] = rk.scratch.argmax_tp_idx.va;
+                out_vas[ri] = rk.scratch.out_tok.va;
+                v_offs[ri] = rk.w.tp.vocab_start;
+            }
+            try b.tp_group.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_vas[0..w], v_offs[0..w], n_rows, b.queues[0..w], null);
+        }
+    }
+
+    fn syncAllTpRanks(self: *Runner, b: *TpBundle) !void {
+        const w = b.tp_world;
+        for (0..w) |ri| {
+            const rk = self.rankPtr(ri);
+            try rk.syncQueue();
+        }
+    }
+
+    fn acquireTpGraph(self: *Runner, b: *TpBundle, key: GlimmerGraphKey, is_hit: *bool) !*TpGraphEntry {
+        for (b.graphs.items) |*ge| {
+            if (std.meta.eql(ge.key, key)) {
+                b.graph_clock += 1;
+                ge.last_used = b.graph_clock;
+                is_hit.* = true;
+                return ge;
+            }
+        }
+        if (b.graphs.items.len >= MAX_TP_GRAPHS) {
+            try self.syncAllTpRanks(b);
+            var victim_idx: usize = 0;
+            var min_used: u64 = std.math.maxInt(u64);
+            for (b.graphs.items, 0..) |ge, i| {
+                if (ge.last_used < min_used) {
+                    min_used = ge.last_used;
+                    victim_idx = i;
+                }
+            }
+            var victim = b.graphs.swapRemove(victim_idx);
+            for (0..victim.n_ranks) |ri| victim.graphs[ri].deinit();
+        }
+        const w = b.tp_world;
+        var entry = TpGraphEntry{
+            .key = key,
+            .graphs = undefined,
+            .n_ranks = w,
+            .last_used = 0,
+        };
+        var inited: usize = 0;
+        errdefer {
+            for (0..inited) |ri| entry.graphs[ri].deinit();
+        }
+        for (0..w) |ri| {
+            const rk = self.rankPtr(ri);
+            entry.graphs[ri] = try aql_graph.AqlGraph.init(self.allocator, self.device, rk.dev_idx, 768 * 1024);
+            inited += 1;
+        }
+        b.graph_clock += 1;
+        entry.last_used = b.graph_clock;
+        try b.graphs.append(self.allocator, entry);
+        is_hit.* = false;
+        return &b.graphs.items[b.graphs.items.len - 1];
+    }
+
+    fn forwardSingleSeqTp(
+        self: *Runner,
+        b: *TpBundle,
+        seq_idx: usize,
+        toks: []const u32,
+        pos_start: u32,
+        want_logits: bool,
+        sample_all_rows: bool,
+        is_decode_step: bool,
+        out_toks: ?[]u32,
+    ) !void {
+        const w = b.tp_world;
+        const m_tokens: u32 = @intCast(toks.len);
+        if (m_tokens == 0) return;
+
+        const is_pp_partial = (self.pp_stage != null and self.pp_stage.?.pp_world > 1);
+        const pp_stage: pp_plan.StageSlice = self.pp_stage orelse pp_plan.StageSlice.fullModel(@intCast(self.w.layers.len));
+        const pp_seq_cur: u32 = if (self.pp_seq == 0) 1 else self.pp_seq;
+        const pp_act_bytes: u32 = @intCast(@as(usize, m_tokens) * @as(usize, self.w.mc.hidden_size) * 2);
+        defer if (is_pp_partial) {
+            self.setPpSeqAll(if (pp_seq_cur == std.math.maxInt(u32)) 1 else pp_seq_cur + 1);
+        };
+
+        for (0..w) |ri| {
+            const rk = self.rankPtr(ri);
+            try rk.ensureKvRangeForStep(seq_idx, pos_start, pos_start, m_tokens, false);
+            try rk.kv_pager.syncTablesToDevice(self.device, &rk.arena_kv);
+            if (!is_pp_partial or pp_stage.has_embed) {
+                if (rk.w.embed == .fq4 or rk.w.embed == .f16) {
+                    try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.tok_ids.offset, std.mem.sliceAsBytes(toks));
+                } else {
+                    try rk.gatherHostEmbeddings(toks, m_tokens);
+                }
+            }
+        }
+
+        const eff_want_logits: bool = want_logits and (!is_pp_partial or pp_stage.has_head);
+        const kv_len_hint: u32 = pos_start + m_tokens;
+        const attn_splits: u32 = self.computeGlimmerAttnSplits(m_tokens, kv_len_hint, false);
+        const can_graph = !is_pp_partial and is_decode_step and m_tokens <= MAX_LOGIT_ROWS;
+
+        if (can_graph) {
+            const key = GlimmerGraphKey{
+                .m_tokens = m_tokens,
+                .seq_idx = seq_idx,
+                .is_batched = false,
+                .wmma_enabled = self.wmma_enabled,
+                .kv_mode = self.kv_mode,
+                .steer_enabled = false,
+                .want_logits = eff_want_logits,
+                .sample_all_rows = sample_all_rows,
+                .capture_aux = false,
+                .attn_splits = attn_splits,
+            };
+            var is_hit = false;
+            const ent = try self.acquireTpGraph(b, key, &is_hit);
+            if (!is_hit) {
+                var cap_n: usize = 0;
+                errdefer {
+                    for (0..cap_n) |ri| _ = self.device.endGraphCapture(self.rankPtr(ri).q) catch {};
+                }
+                for (0..w) |ri| {
+                    try self.device.beginGraphCapture(self.rankPtr(ri).q, &ent.graphs[ri]);
+                    cap_n += 1;
+                }
+                try self.encodeForwardBodyTp(b, seq_idx, false, pos_start, m_tokens, kv_len_hint, eff_want_logits, sample_all_rows, &ent.graphs, true);
+                for (0..w) |ri| try self.device.endGraphCapture(self.rankPtr(ri).q);
+            }
+            const pos_arr = [_]u32{pos_start};
+            for (0..w) |ri| {
+                ent.graphs[ri].applyPatchContext(.{ .pos_per_seq = &pos_arr });
+            }
+            self.last_decode_mode = .aql_graph_replay;
+            for (0..w) |ri| {
+                const rk = self.rankPtr(ri);
+                try self.device.replayGraph(rk.q, &ent.graphs[ri], rk.sig);
+            }
+            for (0..w) |ri| {
+                const rk = self.rankPtr(ri);
+                try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+            }
+            if (out_toks) |ot| {
+                const n_rows: usize = if (sample_all_rows) @as(usize, m_tokens) else 1;
+                try self.device.copyD2H(std.mem.sliceAsBytes(ot[0..n_rows]), self.arena_scratch.buf, self.scratch.out_tok.offset);
+            }
+            return;
+        }
+
+        if (!is_decode_step) self.last_decode_mode = .eager_allowed;
+        try self.encodeForwardBodyTp(b, seq_idx, false, pos_start, m_tokens, kv_len_hint, eff_want_logits, sample_all_rows, null, false);
+        if (is_pp_partial and !pp_stage.has_head) {
+            var any_host = false;
+            for (0..w) |ri| {
+                const rk = self.rankPtr(ri);
+                const ch_out = rk.pp_out.?;
+                if (ch_out.peer_mapped) {
+                    try ch_out.submitPushActOn(self.device, rk.q, pp_seq_cur, rk.scratch.h_resid.va, pp_act_bytes, .{ .barrier = true, .flush_doorbell = false });
+                } else {
+                    any_host = true;
+                }
+            }
+            try self.syncAllTpRanks(b);
+            for (0..w) |ri| {
+                const rk = self.rankPtr(ri);
+                if (!pp_stage.has_embed) try rk.pp_in.?.checkWaitTimeout(pp_seq_cur);
+                if (any_host and !rk.pp_out.?.peer_mapped) {
+                    try rk.pp_out.?.copyViaHostStagingOn(self.device, pp_seq_cur, rk.arena_scratch.buf, rk.scratch.h_resid.offset, pp_act_bytes);
+                }
+            }
+            return;
+        }
+        try self.syncAllTpRanks(b);
+        if (is_pp_partial and !pp_stage.has_embed) {
+            for (0..w) |ri| try self.rankPtr(ri).pp_in.?.checkWaitTimeout(pp_seq_cur);
+        }
+        if (out_toks) |ot| {
+            const n_rows: usize = if (sample_all_rows) @as(usize, m_tokens) else 1;
+            try self.device.copyD2H(std.mem.sliceAsBytes(ot[0..n_rows]), self.arena_scratch.buf, self.scratch.out_tok.offset);
+        }
+    }
+
+    fn forwardBatchedDecodeTp(
+        self: *Runner,
+        b: *TpBundle,
+        seq_indices: []const usize,
+        toks: []const u32,
+        pos_arr: []const u32,
+        out_toks: []u32,
+    ) !void {
+        const w = b.tp_world;
+        const m_tokens: u32 = @intCast(seq_indices.len);
+        if (m_tokens == 0 or m_tokens > types.max_batch_slots) return error.InvalidBatchSize;
+        const n_layers = self.w.layers.len;
+        const bt_host = try self.allocator.alloc(u64, n_layers * types.max_batch_slots);
+        defer self.allocator.free(bt_host);
+        const side_host = if (kv_pager.isHi2Kv(self.kv_mode)) try self.allocator.alloc(u64, n_layers * types.max_batch_slots) else null;
+        defer if (side_host) |sh| self.allocator.free(sh);
+
+        var max_pos: u32 = 1;
+        for (pos_arr) |p| if (p + 1 > max_pos) {
+            max_pos = p + 1;
+        };
+        for (0..w) |ri| {
+            const rk = self.rankPtr(ri);
+            @memset(bt_host, 0);
+            if (side_host) |sh| @memset(sh, 0);
+            for (seq_indices, 0..) |si, i| {
+                try rk.kv_pager.ensureRangeAllLayers(si, pos_arr[i], 1);
+                for (0..n_layers) |li| {
+                    bt_host[li * types.max_batch_slots + i] = rk.kv_pager.blockTableVaForSeq(li, si);
+                    if (side_host) |sh| sh[li * types.max_batch_slots + i] = rk.rkvSideSlotVaForSeq(li, si);
+                }
+            }
+            try rk.kv_pager.syncTablesToDevice(self.device, &rk.arena_kv);
+            try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.batch_bt.offset, std.mem.sliceAsBytes(bt_host));
+            if (side_host) |sh| try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.batch_side.offset, std.mem.sliceAsBytes(sh));
+            try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.batch_pos.offset, std.mem.sliceAsBytes(pos_arr[0..m_tokens]));
+            if (rk.w.embed == .fq4 or rk.w.embed == .f16) {
+                try self.device.copyH2D(rk.arena_scratch.buf, rk.scratch.tok_ids.offset, std.mem.sliceAsBytes(toks[0..m_tokens]));
+            } else {
+                try rk.gatherHostEmbeddings(toks[0..m_tokens], m_tokens);
+            }
+        }
+
+        const attn_splits: u32 = self.computeGlimmerAttnSplits(m_tokens, max_pos, true);
+        const key = GlimmerGraphKey{
+            .m_tokens = m_tokens,
+            .seq_idx = 0,
+            .is_batched = true,
+            .wmma_enabled = self.wmma_enabled,
+            .kv_mode = self.kv_mode,
+            .steer_enabled = false,
+            .want_logits = true,
+            .sample_all_rows = true,
+            .capture_aux = false,
+            .attn_splits = attn_splits,
+        };
+        var is_hit = false;
+        const ent = try self.acquireTpGraph(b, key, &is_hit);
+        if (!is_hit) {
+            var cap_n: usize = 0;
+            errdefer {
+                for (0..cap_n) |ri| _ = self.device.endGraphCapture(self.rankPtr(ri).q) catch {};
+            }
+            for (0..w) |ri| {
+                try self.device.beginGraphCapture(self.rankPtr(ri).q, &ent.graphs[ri]);
+                cap_n += 1;
+            }
+            try self.encodeForwardBodyTp(b, 0, true, 0, m_tokens, max_pos, true, true, &ent.graphs, true);
+            for (0..w) |ri| try self.device.endGraphCapture(self.rankPtr(ri).q);
+        }
+        self.last_decode_mode = .aql_graph_replay;
+        for (0..w) |ri| {
+            const rk = self.rankPtr(ri);
+            try self.device.replayGraph(rk.q, &ent.graphs[ri], rk.sig);
+        }
+        for (0..w) |ri| {
+            const rk = self.rankPtr(ri);
+            try self.device.waitSignal(rk.q, rk.sig, 10_000_000_000);
+        }
+        try self.device.copyD2H(std.mem.sliceAsBytes(out_toks[0..m_tokens]), self.arena_scratch.buf, self.scratch.out_tok.offset);
     }
 
     pub fn resolvePagerPoolBlocks(
@@ -2799,6 +3462,9 @@ pub const Runner = struct {
         out_toks: ?[]u32,
         allow_kvo1: bool,
     ) !void {
+        if (self.tp) |b| {
+            return self.forwardSingleSeqTp(b, seq_idx, toks, pos_start, want_logits, sample_all_rows, is_decode_step, out_toks);
+        }
         const m_tokens: u32 = @intCast(toks.len);
         if (m_tokens == 0) return;
 
@@ -3018,6 +3684,9 @@ pub const Runner = struct {
         per_tok_alphas: []const f32,
         out_toks: []u32,
     ) !void {
+        if (self.tp) |b| {
+            return self.forwardBatchedDecodeTp(b, seq_indices, toks, pos_arr, out_toks);
+        }
         const m_tokens: u32 = @intCast(seq_indices.len);
         if (m_tokens == 0 or m_tokens > types.max_batch_slots) return error.InvalidBatchSize;
 
@@ -3218,6 +3887,37 @@ pub const Runner = struct {
             var out: u32 = 0;
             try self.device.copyD2H(std.mem.asBytes(&out), self.arena_scratch.buf, self.scratch.out_tok.offset + row_idx * 4);
             return out;
+        }
+        if (self.tp) |b| {
+            const w = b.tp_world;
+            const V = self.w.mc.vocab_size;
+            const v_loc = self.w.tp.vocab_loc;
+            const host_logits = try self.allocator.alloc(f32, V);
+            defer self.allocator.free(host_logits);
+            for (0..w) |ri| {
+                const rk = self.rankPtr(ri);
+                const off = rk.scratch.logits.offset + row_idx * v_loc * 4;
+                const dst = host_logits[rk.w.tp.vocab_start..][0..v_loc];
+                try self.device.copyD2H(std.mem.sliceAsBytes(dst), rk.arena_scratch.buf, off);
+            }
+            var max_v: f32 = -std.math.inf(f32);
+            for (host_logits) |lv| if (lv > max_v) {
+                max_v = lv;
+            };
+            const inv_t: f32 = 1.0 / temperature;
+            var sum: f64 = 0.0;
+            for (host_logits) |*lv| {
+                const p = @exp((lv.* - max_v) * inv_t);
+                lv.* = p;
+                sum += p;
+            }
+            const target: f64 = @as(f64, rand_u01) * sum;
+            var acc: f64 = 0.0;
+            for (host_logits, 0..) |p, idx| {
+                acc += p;
+                if (acc >= target) return @intCast(idx);
+            }
+            return @intCast(V - 1);
         }
         const V = self.w.mc.vocab_size;
         const sa = abi.Hix2SampleLogitsArgs{

@@ -719,7 +719,19 @@ pub fn uploadHi2V7Blob(
     expect_rows: usize,
     expect_cols: usize,
 ) !Hi2V7Mat {
-    const view = try hi2_v7.parseBlob(blob_bytes);
+    return uploadHi2V7BlobEx(device, arena, blob_bytes, extra, expect_rows, expect_cols, false);
+}
+
+pub fn uploadHi2V7BlobEx(
+    device: hal.DeviceHAL,
+    arena: *arena_mod.VramArena,
+    blob_bytes: []const u8,
+    extra: Hi2V7Extra,
+    expect_rows: usize,
+    expect_cols: usize,
+    allow_dup_zero_w: bool,
+) !Hi2V7Mat {
+    const view = try hi2_v7.parseBlobEx(blob_bytes, allow_dup_zero_w);
     if (view.hdr.num_slices != 1) return error.UnsupportedHi2V7Slices;
     const rows = view.hdr.r_slice;
     const cols = view.hdr.k_pad;

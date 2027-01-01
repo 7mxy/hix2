@@ -1941,7 +1941,7 @@ void hix2_glimmer_swiglu_strip_fwht_quant_i8(Hix2GlimmerSwigluFwhtArgs a) {
                     if (col == oi_u[j]) y = 0.0f;
                 }
             }
-            rv[i] = hix2_xor_sign(y, hix2_pw_sbit(a.seed, col));
+            rv[i] = hix2_xor_sign(y, hix2_pw_sbit(a.seed, a.col_off + col));
         }
         hix2_fwht128_wave32_regs(rv, lane);
     };

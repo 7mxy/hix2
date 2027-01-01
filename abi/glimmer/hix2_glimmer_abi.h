@@ -163,6 +163,8 @@ struct Hix2GlimmerSwigluFwhtArgs {
     uint32_t hidden;      /* multiple of 128 */
     uint32_t k_out;       /* <= 8 */
     uint32_t seed;        /* Rademacher col seed */
+    uint32_t col_off;     /* global column offset for K-sharded TP */
+    uint32_t pad;
 };
 
 struct Hix2GlimmerPackAuxArgs {

@@ -1,5 +1,6 @@
 const std = @import("std");
 const abi = @import("abi");
+const build_options = @import("build_options");
 const ace_music = @import("../model/ace_music/mod.zig");
 const util_mod = @import("util");
 const cli_args = @import("args.zig");
@@ -1953,7 +1954,18 @@ fn runQwen4PdLocalServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !vo
     );
 }
 
+pub fn rejectExcludedModel(model_name: []const u8, out: anytype) !void {
+    try out.print("Error: model '{s}' was excluded at build time via -Donly-models (rebuild without -Donly-models or add '{s}')\n", .{ model_name, model_name });
+    return error.UnsupportedModelArchitecture;
+}
+
 pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
+    if (comptime !build_options.enable_qwen4) {
+        return rejectExcludedModel("qwen4", out);
+    } else return runQwen4ServeOrLoopbackImpl(opts, out);
+}
+
+fn runQwen4ServeOrLoopbackImpl(opts: Qwen4ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectMistral5OnlyServeOpts(false, c.mtp_steps_explicit, out);
     const pfp = c.pack_file_path orelse {
@@ -3030,6 +3042,12 @@ pub fn resolveHy41MaxActiveSeqs(
 }
 
 pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
+    if (comptime !build_options.enable_hy41) {
+        return rejectExcludedModel("hy41", out);
+    } else return runHy41ServeImpl(opts_in, out);
+}
+
+fn runHy41ServeImpl(opts_in: Hy41ServeOpts, out: anytype) !void {
     const opts = opts_in.common;
     try rejectNonQwen4MoeServeOpts(opts.moe_topk, opts.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(opts.moe_adaptive_skip, out);
@@ -3184,6 +3202,12 @@ pub fn resolveHostVisionPlacement(opt: ?bool, moe_offloaded: bool, host_ram_ok: 
 }
 
 pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
+    if (comptime !build_options.enable_deepseek41) {
+        return rejectExcludedModel("deepseek41", out);
+    } else return runDeepSeek41ServeImpl(opts, out);
+}
+
+fn runDeepSeek41ServeImpl(opts: DeepSeek41ServeOpts, out: anytype) !void {
     const c = opts.common;
     ds41_fitq2_experts.cpu_tail_override = c.cpu_tail_opt;
     defer ds41_fitq2_experts.cpu_tail_override = null;
@@ -4080,6 +4104,12 @@ pub const Lfm3ServeOpts = struct {
 };
 
 pub fn runLfm3Serve(opts: Lfm3ServeOpts, out: anytype) !void {
+    if (comptime !build_options.enable_lfm3) {
+        return rejectExcludedModel("lfm3", out);
+    } else return runLfm3ServeImpl(opts, out);
+}
+
+fn runLfm3ServeImpl(opts: Lfm3ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectMistral5OnlyServeOpts(false, c.mtp_steps_explicit, out);
     const lfm3_kv_mode: kv_conv_pager.KvCacheMode = opts.kv_cache_mode_opt orelse .fp16;
@@ -4865,6 +4895,12 @@ fn runGlimmerPipelineServe(opts: GlimmerServeOpts, pfp: []const u8, out: anytype
 }
 
 pub fn runGlimmerServe(opts: GlimmerServeOpts, out: anytype) !void {
+    if (comptime !build_options.enable_glimmer) {
+        return rejectExcludedModel("glimmer", out);
+    } else return runGlimmerServeImpl(opts, out);
+}
+
+fn runGlimmerServeImpl(opts: GlimmerServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectMistral5OnlyServeOpts(c.no_vision, false, out);
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
@@ -5713,6 +5749,12 @@ fn runMistral5PipelineServe(opts: Mistral5ServeOpts, pfp: []const u8, out: anyty
 }
 
 pub fn runMistral5Serve(opts: Mistral5ServeOpts, out: anytype) !void {
+    if (comptime !build_options.enable_mistral5) {
+        return rejectExcludedModel("mistral5", out);
+    } else return runMistral5ServeImpl(opts, out);
+}
+
+fn runMistral5ServeImpl(opts: Mistral5ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
@@ -6224,7 +6266,7 @@ fn computeInkling2ExtraScratch(mc: model_config.ModelConfig, tp_world: u32, avai
     return if (extra_req > 0 and extra_req <= avail_budget / 8) extra_req else res_slack;
 }
 
-pub fn rejectUnsupportedDSpineServe(mode: continuous_batch.SpeculatorMode, out: anytype) !void {
+pub fn rejectUnsupportedDSpineServe(mode: spec.SpeculatorMode, out: anytype) !void {
     if (mode == .dspine or mode == .dspine2) {
         try out.print("Error: --speculator {s} GPU drafter runtime is not yet enabled at serve time (config/loader + HIX2-KIR zero-sync hooks are wired in src/spec/dspine.zig)\n", .{@tagName(mode)});
         return error.UnsupportedSpeculator;
@@ -6556,6 +6598,12 @@ fn maxV7MoeBytesAcrossRanks(by_rank: []const u64) u64 {
 }
 
 pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
+    if (comptime !build_options.enable_inkling2) {
+        return rejectExcludedModel("inkling2", out);
+    } else return runInkling2ServeOrLoopbackImpl(opts, out);
+}
+
+fn runInkling2ServeOrLoopbackImpl(opts: Inkling2ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectMistral5OnlyServeOpts(false, c.mtp_steps_explicit, out);
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
@@ -8041,7 +8089,16 @@ test "rejectQwen4OnlyServeOpts rejects moe_topk and unsupported-model steer_file
     try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "modernbert") != null);
 }
 
+test "rejectExcludedModel reports model name and -Donly-models" {
+    var err_buf: [256]u8 = undefined;
+    var ew = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expectError(error.UnsupportedModelArchitecture, rejectExcludedModel("qwen4", &ew));
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "qwen4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "-Donly-models") != null);
+}
+
 test "Hy41 serve honors full gpu_mem_util range in KV auto-selection and rejects unsupported overrides" {
+    if (comptime !build_options.enable_hy41) return error.SkipZigTest;
     const hy_cfg_mod = @import("../model/hy41/config.zig");
     const hy_cfg = hy_cfg_mod.Hy41Config.initDefault();
     const vram_64g: u64 = 64 * 1024 * 1024 * 1024;

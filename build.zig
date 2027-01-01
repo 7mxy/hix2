@@ -171,6 +171,14 @@ fn parseOnlyModels(b: *std.Build, raw: []const u8) []const []const u8 {
     return list.toOwnedSlice(b.allocator) catch @panic("OOM");
 }
 
+fn modelEnabled(only_models: ?[]const []const u8, name: []const u8) bool {
+    const models = only_models orelse return true;
+    for (models) |m| {
+        if (std.mem.eql(u8, m, name)) return true;
+    }
+    return false;
+}
+
 const HipBuildFilter = struct {
     module_stem: ?[]const u8 = null,
     only_models: ?[]const []const u8 = null,
@@ -3975,6 +3983,13 @@ pub fn build(b: *std.Build) void {
     options.addOption([]const []const u8, "gpu_arches", gpu_arches);
     options.addOption(bool, "build_metal", build_metal);
     options.addOption(bool, "embed_hsaco", embed_hsaco);
+    options.addOption(bool, "enable_deepseek41", modelEnabled(hip_filter.only_models, "deepseek41"));
+    options.addOption(bool, "enable_glimmer", modelEnabled(hip_filter.only_models, "glimmer"));
+    options.addOption(bool, "enable_hy41", modelEnabled(hip_filter.only_models, "hy41"));
+    options.addOption(bool, "enable_inkling2", modelEnabled(hip_filter.only_models, "inkling2"));
+    options.addOption(bool, "enable_lfm3", modelEnabled(hip_filter.only_models, "lfm3"));
+    options.addOption(bool, "enable_mistral5", modelEnabled(hip_filter.only_models, "mistral5"));
+    options.addOption(bool, "enable_qwen4", modelEnabled(hip_filter.only_models, "qwen4"));
     const build_options_mod = options.createModule();
 
     const kir_exe = buildHostKirTool(b);
@@ -4039,7 +4054,7 @@ pub fn build(b: *std.Build) void {
         }
     }
     if (hip_filter.only_models) |models| {
-        if (build_hip or build_metal) {
+        if ((build_hip or build_metal) and hip_filter.module_stem == null) {
             for (models) |m| {
                 const gi = hipGroupIndex(m) orelse continue;
                 if (!hip_filter.matched_groups[gi]) {

@@ -605,7 +605,11 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (cli.run_test_loader) {
-        try pack_inkling2_test.runLoaderSelfTest(allocator, cli.model_spec, out);
+        if (comptime build_options.enable_inkling2) {
+            try pack_inkling2_test.runLoaderSelfTest(allocator, cli.model_spec, out);
+        } else {
+            return cli_serve.rejectExcludedModel("inkling2", out);
+        }
         if (cli.tokenizer_path) |tp| {
             try tokenizer.runTokenizerSelfTest(allocator, tp, out);
         }
@@ -800,6 +804,8 @@ pub fn main(init: std.process.Init) !void {
         .kfd_aql => blk_kfd: {
             if (comptime builtin.os.tag != .linux) return error.UnsupportedBackend;
             const kd = try kfd_aql.KfdAql.createWithArch(allocator, cli.gpu_arch_opt);
+            errdefer kd.halHandle().deinit();
+            try kd.setHsacoDir(hsaco_dir);
             kd.setSdmaEnabled(cli.sdma_enabled);
             kd.setDecodeQosMode(switch (cli.decode_qos_mode) {
                 .auto => .auto,
@@ -1121,6 +1127,9 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (need_p1b_only or (cli.backend_kind != .metal and need_p1b_or_later)) {
+        if (comptime !build_options.enable_inkling2) {
+            return cli_serve.rejectExcludedModel("inkling2", out);
+        } else {
         const common_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "common_ops.hsaco");
         const glue_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "inkling2_glue.hsaco");
         const attn_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "inkling2_attn.hsaco");
@@ -1179,9 +1188,13 @@ pub fn main(init: std.process.Init) !void {
                 try decode_test.runContractSuite(allocator, io, device, q, &sig, p2_k, mem_kind, out);
             }
         }
+        }
     }
 
     if (need_inkling2_p3) {
+        if (comptime !build_options.enable_inkling2) {
+            return cli_serve.rejectExcludedModel("inkling2", out);
+        } else {
             var p3_k = try prefill.loadPhase3KernelsForDev(allocator, io, device, hsaco_dir, 0, false);
 
             if (cli.run_test_prefill) {
@@ -1271,7 +1284,11 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
         }
+        }
     if (cli.run_test_real_qwen4) {
+        if (comptime !build_options.enable_qwen4) {
+            return cli_serve.rejectExcludedModel("qwen4", out);
+        } else {
         const pfp = pack_file_path orelse {
             try out.print("Error: 'hix2 test real-qwen4' requires --model <dir|repo|pack>\n", .{});
             return error.InvalidArgs;
@@ -1326,6 +1343,7 @@ pub fn main(init: std.process.Init) !void {
         }
         _ = cli_serve.computeMinAvailVram(io, allocator, topo, @intCast(cli.tp_world), cli.gpu_mem_util, q4_est_t.weights_bytes + q4_est_t.scratch_bytes + q4_est_t.per_slot_bytes);
         try qwen4_e2e_test.runRealQwen4SuiteTpWithSpec(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pfp, tokenizer_path, q4_max_seq, q4_chunk, .auto, q4_kv_mode, cli.tp_world, topo, gpu_list, cli.speculator_mode, cli.mtp_model_spec, df2_spec_path, cli.solospec_adapter_spec, cli.solospec_litetree, cli.solospec_block, out);
+        }
     }
 
     if (is_mistral5_serve) {
@@ -1413,27 +1431,39 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (cli.run_bench_attn) {
-        const pattn_b_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "inkling2_prefill_attn.hsaco");
-        const abk = prefill_test.AttnBenchKernels{
-            .attn_tiled_fp16 = try device.getKernel(pattn_b_mod, "hix2_prefill_attn_tiled_fp16"),
-            .attn_tiled_i8 = try device.getKernel(pattn_b_mod, "hix2_prefill_attn_tiled_i8"),
-            .attn_l3_split_fp16 = try device.getKernel(pattn_b_mod, "hix2_prefill_attn_l3_split_fp16"),
-            .attn_l3_split_i8 = try device.getKernel(pattn_b_mod, "hix2_prefill_attn_l3_split_i8"),
-            .attn_l3_combine = try device.getKernel(pattn_b_mod, "hix2_prefill_attn_l3_combine"),
-        };
-        try prefill_test.benchFlashAttnL3Suite(allocator, device, q, &sig, abk, mem_kind, out);
+        if (comptime !build_options.enable_inkling2) {
+            return cli_serve.rejectExcludedModel("inkling2", out);
+        } else {
+            const pattn_b_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "inkling2_prefill_attn.hsaco");
+            const abk = prefill_test.AttnBenchKernels{
+                .attn_tiled_fp16 = try device.getKernel(pattn_b_mod, "hix2_prefill_attn_tiled_fp16"),
+                .attn_tiled_i8 = try device.getKernel(pattn_b_mod, "hix2_prefill_attn_tiled_i8"),
+                .attn_l3_split_fp16 = try device.getKernel(pattn_b_mod, "hix2_prefill_attn_l3_split_fp16"),
+                .attn_l3_split_i8 = try device.getKernel(pattn_b_mod, "hix2_prefill_attn_l3_split_i8"),
+                .attn_l3_combine = try device.getKernel(pattn_b_mod, "hix2_prefill_attn_l3_combine"),
+            };
+            try prefill_test.benchFlashAttnL3Suite(allocator, device, q, &sig, abk, mem_kind, out);
+        }
     }
 
     if (cli.run_vision) {
-        const vk = try vision.loadVisionKernelsForDev(allocator, io, device, hsaco_dir, 0);
-        try vision_test.runVisionSuite(allocator, device, q, topo, vk, mem_kind, out);
+        if (comptime !build_options.enable_inkling2) {
+            return cli_serve.rejectExcludedModel("inkling2", out);
+        } else {
+            const vk = try vision.loadVisionKernelsForDev(allocator, io, device, hsaco_dir, 0);
+            try vision_test.runVisionSuite(allocator, device, q, topo, vk, mem_kind, out);
+        }
     }
 
     if (cli.run_test_p2p) {
         try p2p_tp.runP2pSelfTest(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_list, out);
     }
     if (cli.run_test_tp) {
-        try cli_suites.runTpSuite(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_list, pack_file_path, out);
+        if (comptime !build_options.enable_inkling2) {
+            return cli_serve.rejectExcludedModel("inkling2", out);
+        } else {
+            try cli_suites.runTpSuite(allocator, io, device, hsaco_dir, topo, mem_kind, gpu_list, pack_file_path, out);
+        }
     }
     if (cli.run_test_hi2v5) {
         try hi2_v5_test.runTestHi2V5(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
@@ -1442,44 +1472,48 @@ pub fn main(init: std.process.Init) !void {
         try hi2_v7_test.runTestHi2V7(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
     if (cli.run_test_deepseek_mxfp) {
-        try deepseek_mxfp_test.runTestDeepSeekMxfp(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+        if (comptime !build_options.enable_deepseek41) return cli_serve.rejectExcludedModel("deepseek41", out) else try deepseek_mxfp_test.runTestDeepSeekMxfp(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
     if (cli.run_test_deepseek_mxfp_moe) {
-        try deepseek_mxfp_moe_test.runTestDeepSeekMxfpMoe(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+        if (comptime !build_options.enable_deepseek41) return cli_serve.rejectExcludedModel("deepseek41", out) else try deepseek_mxfp_moe_test.runTestDeepSeekMxfpMoe(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
     if (cli.run_test_deepseek41) {
-        try deepseek41_test.runTestDeepSeek41(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+        if (comptime !build_options.enable_deepseek41) return cli_serve.rejectExcludedModel("deepseek41", out) else try deepseek41_test.runTestDeepSeek41(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
     if (cli.run_test_deepseek41_trellismx) {
-        try deepseek41_test.runTestDeepSeek41TrellisMx(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+        if (comptime !build_options.enable_deepseek41) return cli_serve.rejectExcludedModel("deepseek41", out) else try deepseek41_test.runTestDeepSeek41TrellisMx(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
     if (cli.run_test_deepseek_engram_mtp) {
-        var engram_devs: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
-        const n_engram = @min(topo.num_gpus, abi.HIX2_TP_MAX_WORLD);
-        for (0..n_engram) |i| engram_devs[i] = topo.gpus[i].dev_idx;
-        try deepseek_engram_mtp_test.runTestDeepSeekEngramMtp(
-            allocator,
-            io,
-            device,
-            q,
-            &sig,
-            engram_devs[0..n_engram],
-            hsaco_dir,
-            mem_kind,
-            pack_file_path,
-            if (pack_file_path != null) active_model_cfg else null,
-            tokenizer_path,
-            out,
-        );
+        if (comptime !build_options.enable_deepseek41) {
+            return cli_serve.rejectExcludedModel("deepseek41", out);
+        } else {
+            var engram_devs: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+            const n_engram = @min(topo.num_gpus, abi.HIX2_TP_MAX_WORLD);
+            for (0..n_engram) |i| engram_devs[i] = topo.gpus[i].dev_idx;
+            try deepseek_engram_mtp_test.runTestDeepSeekEngramMtp(
+                allocator,
+                io,
+                device,
+                q,
+                &sig,
+                engram_devs[0..n_engram],
+                hsaco_dir,
+                mem_kind,
+                pack_file_path,
+                if (pack_file_path != null) active_model_cfg else null,
+                tokenizer_path,
+                out,
+            );
+        }
     }
     if (cli.run_bench_deepseek41) {
-        try deepseek41_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path orelse return error.InvalidArgs, tokenizer_path, active_model_cfg, @intCast(cli.prefill_len), cli.iters, cli.allow_no_engram, out);
+        if (comptime !build_options.enable_deepseek41) return cli_serve.rejectExcludedModel("deepseek41", out) else try deepseek41_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path orelse return error.InvalidArgs, tokenizer_path, active_model_cfg, @intCast(cli.prefill_len), cli.iters, cli.allow_no_engram, out);
     }
     if (cli.run_bench_deepseek41_kernels) {
-        try deepseek41_test.runBenchDeepSeek41Kernels(allocator, io, device, q, &sig, hsaco_dir, mem_kind, cli.iters, out);
+        if (comptime !build_options.enable_deepseek41) return cli_serve.rejectExcludedModel("deepseek41", out) else try deepseek41_test.runBenchDeepSeek41Kernels(allocator, io, device, q, &sig, hsaco_dir, mem_kind, cli.iters, out);
     }
     if (cli.run_bench_deepseek41_mega) {
-        try deepseek41_test.runBenchDeepSeek41Mega(allocator, io, device, topo, gpu_list, q, &sig, hsaco_dir, mem_kind, cli.iters, out);
+        if (comptime !build_options.enable_deepseek41) return cli_serve.rejectExcludedModel("deepseek41", out) else try deepseek41_test.runBenchDeepSeek41Mega(allocator, io, device, topo, gpu_list, q, &sig, hsaco_dir, mem_kind, cli.iters, out);
     }
     if (cli.run_test_iq4) {
         try iq4_test.runTestIq4(allocator, io, device, q, &sig, hsaco_dir, mem_kind, cli.iters, out);
@@ -1489,7 +1523,9 @@ pub fn main(init: std.process.Init) !void {
     }
     if (cli.run_test_fitq2) {
         if (selectFitq2GoldenDir(cli.run_test_lfm3, cli.run_test_qwen4_vision, cli.golden_dir)) |dir| {
-            if (ds41_fitq2_dense_gpu.enabled()) {
+            if (comptime !build_options.enable_deepseek41) {
+                return cli_serve.rejectExcludedModel("deepseek41", out);
+            } else if (ds41_fitq2_dense_gpu.enabled()) {
                 try ds41_fitq2_dense_gpu.run(allocator, io, device, q, &sig, hsaco_dir, mem_kind, dir, out);
             } else try fitq2_test.runTestDeepSeekFitq2Expert(allocator, io, device, q, &sig, hsaco_dir, mem_kind, dir, out);
         } else {
@@ -1500,101 +1536,119 @@ pub fn main(init: std.process.Init) !void {
         try vpage_test.runTestVPage(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
     if (cli.run_test_moe_offload) {
-        try moe_offload_test.runTestMoeOffload(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+        if (comptime !build_options.enable_inkling2) {
+            return cli_serve.rejectExcludedModel("inkling2", out);
+        } else if (comptime !build_options.enable_qwen4) {
+            return cli_serve.rejectExcludedModel("qwen4", out);
+        } else {
+            try moe_offload_test.runTestMoeOffload(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+        }
     }
     if (cli.run_test_qwen4) {
-        try qwen4_test.runTestQwen4(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+        if (comptime !build_options.enable_qwen4) return cli_serve.rejectExcludedModel("qwen4", out) else try qwen4_test.runTestQwen4(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
     if (cli.run_test_mistral5) {
-        try mistral5_test.runTestMistral5(allocator, io, device, q, &sig, hsaco_dir, topo, gpu_list, mem_kind, out);
+        if (comptime !build_options.enable_mistral5) return cli_serve.rejectExcludedModel("mistral5", out) else try mistral5_test.runTestMistral5(allocator, io, device, q, &sig, hsaco_dir, topo, gpu_list, mem_kind, out);
     }
     if (cli.run_test_mistral5_vision) {
-        try mistral5_vision_test.runTestMistral5Vision(allocator, io, device, q, &sig, hsaco_dir, topo, gpu_list, mem_kind, out);
+        if (comptime !build_options.enable_mistral5) return cli_serve.rejectExcludedModel("mistral5", out) else try mistral5_vision_test.runTestMistral5Vision(allocator, io, device, q, &sig, hsaco_dir, topo, gpu_list, mem_kind, out);
     }
     if (cli.run_test_glimmer) {
-        try glimmer_test.runTestGlimmer(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, cli.wmma_mode, out);
+        if (comptime !build_options.enable_glimmer) return cli_serve.rejectExcludedModel("glimmer", out) else try glimmer_test.runTestGlimmer(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, cli.wmma_mode, out);
     }
     if (cli.run_test_lean_attn) {
         try lean_attn_sched.runLeanAttnParitySuite(allocator, io, device, q, &sig, hsaco_dir, mem_kind, cli.backend_kind, out);
     }
     if (cli.run_test_lfm3) {
-        try lfm3_test.runTestLfm3Ops(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, out);
-        if (pack_file_path != null and cli.lfm3_vision_dir != null) {
-            try lfm3_vision_test.runVisionGolden(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path.?, cli.lfm3_vision_dir.?, out);
-        }
-        if (pack_file_path != null and cli.lfm3_video_dir != null) {
-            try lfm3_vision_test.runVideoGolden(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path.?, cli.lfm3_video_dir.?, out);
-        }
-        if (pack_file_path != null and cli.lfm3_speech_dir != null) {
-            try lfm3_speech_test.runSpeechGolden(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path.?, cli.lfm3_speech_dir.?, out);
-        }
-        if (pack_file_path != null and cli.lfm3_audio_dir != null) {
-            try lfm3_audio_test.runAudioGolden(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path.?, cli.lfm3_audio_dir.?, out);
-        }
-        if (pack_file_path != null and cli.golden_dir != null) {
-            try lfm3_golden.runGolden(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path.?, cli.golden_dir.?, out);
+        if (comptime !build_options.enable_lfm3) {
+            return cli_serve.rejectExcludedModel("lfm3", out);
+        } else {
+            try lfm3_test.runTestLfm3Ops(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, out);
+            if (pack_file_path != null and cli.lfm3_vision_dir != null) {
+                try lfm3_vision_test.runVisionGolden(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path.?, cli.lfm3_vision_dir.?, out);
+            }
+            if (pack_file_path != null and cli.lfm3_video_dir != null) {
+                try lfm3_vision_test.runVideoGolden(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path.?, cli.lfm3_video_dir.?, out);
+            }
+            if (pack_file_path != null and cli.lfm3_speech_dir != null) {
+                try lfm3_speech_test.runSpeechGolden(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path.?, cli.lfm3_speech_dir.?, out);
+            }
+            if (pack_file_path != null and cli.lfm3_audio_dir != null) {
+                try lfm3_audio_test.runAudioGolden(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path.?, cli.lfm3_audio_dir.?, out);
+            }
+            if (pack_file_path != null and cli.golden_dir != null) {
+                try lfm3_golden.runGolden(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path.?, cli.golden_dir.?, out);
+            }
         }
     }
     if (cli.run_bench_lfm3) {
-        try lfm3_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path orelse return error.InvalidArgs, @intCast(cli.prefill_len), cli.iters, cli.bench_profile, out);
+        if (comptime !build_options.enable_lfm3) return cli_serve.rejectExcludedModel("lfm3", out) else try lfm3_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, pack_file_path orelse return error.InvalidArgs, @intCast(cli.prefill_len), cli.iters, cli.bench_profile, out);
     }
     if (cli.run_bench_hi4) {
-        try hi4_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, cli.iters, out);
+        if (comptime !build_options.enable_lfm3) return cli_serve.rejectExcludedModel("lfm3", out) else try hi4_bench.runBench(allocator, io, device, q, &sig, hsaco_dir, mem_kind, cli.iters, out);
     }
     if (cli.command == .quality) {
-        _ = try cli_quality.run(
-            allocator,
-            io,
-            device,
-            q,
-            &sig,
-            hsaco_dir,
-            mem_kind,
-            cli.quality_base_path.?,
-            cli.quality_quant_path.?,
-            quality_inputs.?.ids,
-            cli.quality_out_path,
-            out,
-        );
+        if (comptime !build_options.enable_lfm3) {
+            return cli_serve.rejectExcludedModel("lfm3", out);
+        } else {
+            _ = try cli_quality.run(
+                allocator,
+                io,
+                device,
+                q,
+                &sig,
+                hsaco_dir,
+                mem_kind,
+                cli.quality_base_path.?,
+                cli.quality_quant_path.?,
+                quality_inputs.?.ids,
+                cli.quality_out_path,
+                out,
+            );
+        }
     }
     if (cli.run_bench_qwen4_kernels) {
-        try qwen4_kernel_bench.runBenchQwen4Kernels(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, gpu_list, cli.iters, out);
+        if (comptime !build_options.enable_qwen4) return cli_serve.rejectExcludedModel("qwen4", out) else try qwen4_kernel_bench.runBenchQwen4Kernels(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, gpu_list, cli.iters, out);
     }
     if (cli.run_bench_mistral5_kernels) {
-        try mistral5_kernel_bench.runBenchMistral5Kernels(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, gpu_list, cli.iters, out);
+        if (comptime !build_options.enable_mistral5) return cli_serve.rejectExcludedModel("mistral5", out) else try mistral5_kernel_bench.runBenchMistral5Kernels(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, gpu_list, cli.iters, out);
     }
     if (cli.run_bench_glimmer_kernels) {
-        try glimmer_kernel_bench.runBenchGlimmerKernels(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, cli.wmma_mode, cli.iters, out);
+        if (comptime !build_options.enable_glimmer) return cli_serve.rejectExcludedModel("glimmer", out) else try glimmer_kernel_bench.runBenchGlimmerKernels(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, cli.wmma_mode, cli.iters, out);
     }
     if (cli.run_bench_metal_media) {
-        try lfm3_vision_test.runBenchMetalMedia(allocator, io, device, q, &sig, hsaco_dir, mem_kind, cli.iters, out);
+        if (comptime !build_options.enable_lfm3) return cli_serve.rejectExcludedModel("lfm3", out) else try lfm3_vision_test.runBenchMetalMedia(allocator, io, device, q, &sig, hsaco_dir, mem_kind, cli.iters, out);
     }
     if (cli.run_test_vektor1) {
         try vektor1_test.runSelfTests(allocator, cli.cpu_isa_opt, cli.cpu_threads, out);
     }
     if (cli.run_test_qwen4_e2e) {
-        try qwen4_e2e_test.runTestQwen4E2E(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+        if (comptime !build_options.enable_qwen4) return cli_serve.rejectExcludedModel("qwen4", out) else try qwen4_e2e_test.runTestQwen4E2E(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
     if (cli.run_test_qwen4_vision) {
-        try qwen4_vision_test.runTestQwen4Vision(
-            allocator,
-            io,
-            device,
-            q,
-            &sig,
-            hsaco_dir,
-            topo,
-            mem_kind,
-            cli.golden_dir,
-            cli.model_spec,
-            out,
-        );
+        if (comptime !build_options.enable_qwen4) {
+            return cli_serve.rejectExcludedModel("qwen4", out);
+        } else {
+            try qwen4_vision_test.runTestQwen4Vision(
+                allocator,
+                io,
+                device,
+                q,
+                &sig,
+                hsaco_dir,
+                topo,
+                mem_kind,
+                cli.golden_dir,
+                cli.model_spec,
+                out,
+            );
+        }
     }
     if (cli.run_test_qwen4_megakernel) {
-        try qwen4_e2e_test.runTestQwen4Megakernel(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
+        if (comptime !build_options.enable_qwen4) return cli_serve.rejectExcludedModel("qwen4", out) else try qwen4_e2e_test.runTestQwen4Megakernel(allocator, io, device, q, &sig, hsaco_dir, mem_kind, out);
     }
     if (cli.run_test_qwen4_tp) {
-        try qwen4_tp_test.runTestQwen4Tp(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, gpu_list, out);
+        if (comptime !build_options.enable_qwen4) return cli_serve.rejectExcludedModel("qwen4", out) else try qwen4_tp_test.runTestQwen4Tp(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, gpu_list, out);
     }
     if (cli.run_test_ebpf) {
         const bpf_path = resolveAssetDir(io, null, "zig-out/ebpf/kfd_watch.bpf.o", "zig-out/ebpf/kfd_watch.bpf.o", "/opt/hix2/ebpf/kfd_watch.bpf.o", "/opt/hix2/ebpf/kfd_watch.bpf.o");
@@ -1669,7 +1723,6 @@ test "rejectUnwiredPp gates by architecture via pp_coord capability table" {
 }
 
 test {
-    _ = deepseek_mxfp_moe_test;
     _ = cpu_isa;
     _ = cpu_pool;
     _ = cpu_tail;
@@ -1678,9 +1731,6 @@ test {
     _ = cpu_hal;
     _ = @import("loader/glp.zig");
     _ = @import("model/glp_runtime.zig");
-    _ = @import("model/hy41/steer.zig");
-    _ = @import("model/inkling2/steer.zig");
-    _ = @import("model/deepseek41/config.zig");
     _ = vektor1_config;
     _ = vektor1_runner;
     _ = vektor1_test;
@@ -1702,12 +1752,9 @@ test {
     _ = vpage_test;
     _ = kv_offload;
     _ = kv_offload_test;
-    _ = @import("model/qwen4/qsa_working_set.zig");
     _ = expert_pager;
     _ = ssd_expert_store;
     _ = nvme_pager;
-    _ = inkling2_expert_pager;
-    _ = moe_offload_test;
     _ = kv_conv_pager;
     _ = radix_tree;
     _ = safetensors;
@@ -1720,15 +1767,6 @@ test {
     _ = model_resolver;
     _ = tokenizer;
     _ = backend_mod;
-    _ = layer0;
-    _ = decode;
-    _ = decode_test;
-    _ = prefill;
-    _ = prefill_test;
-    _ = dspark;
-    _ = dspark_test;
-    _ = batched_decode;
-    _ = batched_decode_test;
     _ = vcn;
     _ = multimodal_decode;
     _ = openai_anthropic;
@@ -1742,71 +1780,17 @@ test {
     _ = @import("mem/nvme_uring_ring.zig");
     _ = @import("sched/pcie_pacer.zig");
     _ = @import("sched/modality_lanes.zig");
-    _ = continuous_batch;
-    _ = continuous_batch_bench;
     _ = p2p_tp;
     _ = @import("sched/pp_plan.zig");
     _ = @import("sched/pp_coord.zig");
     _ = ebpf_monitor;
-    _ = vision;
-    _ = vision_test;
-    _ = qwen4_runner;
-    _ = qwen4_test;
-    _ = qwen4_e2e_test;
-    _ = qwen4_vision_test;
-    _ = @import("model/qwen4/vision.zig");
-    _ = @import("model/qwen4/megakernel.zig");
-    _ = qwen4_tp_test;
-    _ = qwen4_kernel_bench;
     _ = model_pack;
-    _ = pack_inkling2;
-    _ = pack_inkling2_test;
-    _ = @import("model/qwen4/pack.zig");
-    _ = @import("model/qwen4/pack_test.zig");
-    _ = @import("model/qwen4/fitq_loader.zig");
-    _ = @import("model/qwen4/fitq2_loader.zig");
     _ = @import("loader/fitq2.zig");
     _ = @import("model/fitq2_test.zig");
-    _ = @import("model/qwen4/ngram.zig");
-    _ = @import("model/qwen4/engine.zig");
-    _ = @import("model/qwen4/mtp.zig");
-    _ = @import("model/qwen4/dflash2.zig");
     _ = @import("sched/step_pipeline.zig");
     _ = @import("sched/wait_queue.zig");
     _ = @import("spec/spec.zig");
-    _ = lfm3_test;
-    _ = lfm3_golden;
-    _ = lfm3_vision_test;
-    _ = lfm3_audio_test;
-    _ = lfm3_speech_test;
-    _ = @import("model/lfm3/codec.zig");
-    _ = lfm3_bench;
-    _ = hi4_bench;
-    _ = lfm3_engine;
-    _ = mistral5_test;
-    _ = mistral5_vision_test;
-    _ = mistral5_kernel_bench;
-    _ = glimmer_kernel_bench;
-    _ = mistral5_engine;
-    _ = glimmer_test;
-    _ = glimmer_engine;
     _ = @import("loader/fq4_layout.zig");
-    _ = @import("model/glimmer/config.zig");
-    _ = @import("model/glimmer/types.zig");
-    _ = @import("model/glimmer/weights.zig");
-    _ = @import("model/glimmer/runner.zig");
-    _ = @import("model/glimmer/dflash2.zig");
-    _ = @import("model/mistral5/config.zig");
-    _ = @import("model/mistral5/dsa_kvstream.zig");
-    _ = @import("model/mistral5/pack.zig");
-    _ = @import("model/mistral5/types.zig");
-    _ = @import("model/mistral5/vision.zig");
-    _ = @import("model/mistral5/weights.zig");
-    _ = @import("model/mistral5/runner.zig");
-    _ = @import("model/lfm3/runner.zig");
-    _ = @import("model/lfm3/config.zig");
-    _ = @import("model/lfm3/pack.zig");
-    _ = @import("model/lfm3/pack_test.zig");
     _ = @import("model/d1/calibration.zig");
     _ = @import("model/d1/json_spans.zig");
     _ = @import("model/d1/grid.zig");
@@ -1831,31 +1815,6 @@ test {
     _ = hi2_v7_test;
     _ = @import("mem/engram_prefetch.zig");
     _ = @import("mem/sparse_kv_ring.zig");
-    _ = @import("model/deepseek41/config.zig");
-    _ = @import("model/deepseek41/engram.zig");
-    _ = @import("model/deepseek41/megakernel.zig");
-    _ = @import("model/deepseek41/mla_kvstream.zig");
-    _ = @import("model/deepseek41/mtp.zig");
-    _ = @import("model/deepseek41/loader.zig");
-    _ = @import("model/deepseek41/trellismx.zig");
-    _ = @import("model/deepseek41/weights.zig");
-    _ = @import("model/deepseek41/fitq2_dense_test.zig");
-    _ = @import("model/deepseek41/fitq2_projection.zig");
-    _ = @import("model/deepseek41/runner.zig");
-    _ = @import("model/deepseek41/engine.zig");
-    _ = @import("model/deepseek41/d7.zig");
-    _ = @import("model/deepseek41/dspine_loader.zig");
-    _ = @import("model/deepseek41/test_indexer_fast.zig");
-    _ = @import("model/deepseek41/test_w4a4_prefill.zig");
-    _ = @import("model/hy41/config.zig");
-    _ = @import("model/hy41/loader.zig");
-    _ = @import("model/hy41/engram_disk.zig");
-    _ = @import("model/hy41/weights.zig");
-    _ = @import("model/hy41/dfly21.zig");
-    _ = @import("model/hy41/runner.zig");
-    _ = @import("model/hy41/engine.zig");
-    _ = deepseek_engram_mtp_test;
-    _ = deepseek41_test;
     _ = @import("model/modernbert/test.zig");
     _ = @import("model/exlr8_test.zig");
     _ = @import("spec/verify_core.zig");
@@ -1866,12 +1825,130 @@ test {
     _ = @import("spec/patch_table.zig");
     _ = @import("spec/driver.zig");
     _ = @import("spec/dspine.zig");
-    _ = @import("model/mistral5/solospec.zig");
-    _ = @import("model/inkling2/solospec.zig");
     _ = cli_args;
     _ = cli_suites;
     _ = cli_serve;
     _ = cli_init_config;
+
+    if (comptime build_options.enable_inkling2) {
+        _ = @import("model/inkling2/steer.zig");
+        _ = inkling2_expert_pager;
+        _ = layer0;
+        _ = decode;
+        _ = decode_test;
+        _ = prefill;
+        _ = prefill_test;
+        _ = dspark;
+        _ = dspark_test;
+        _ = batched_decode;
+        _ = batched_decode_test;
+        _ = continuous_batch;
+        _ = continuous_batch_bench;
+        _ = vision;
+        _ = vision_test;
+        _ = pack_inkling2;
+        _ = pack_inkling2_test;
+        _ = @import("model/inkling2/solospec.zig");
+    }
+
+    if (comptime build_options.enable_qwen4) {
+        _ = @import("model/qwen4/qsa_working_set.zig");
+        _ = qwen4_runner;
+        _ = qwen4_test;
+        _ = qwen4_e2e_test;
+        _ = qwen4_vision_test;
+        _ = @import("model/qwen4/vision.zig");
+        _ = @import("model/qwen4/megakernel.zig");
+        _ = qwen4_tp_test;
+        _ = qwen4_kernel_bench;
+        _ = @import("model/qwen4/pack.zig");
+        _ = @import("model/qwen4/pack_test.zig");
+        _ = @import("model/qwen4/fitq_loader.zig");
+        _ = @import("model/qwen4/fitq2_loader.zig");
+        _ = @import("model/qwen4/ngram.zig");
+        _ = @import("model/qwen4/engine.zig");
+        _ = @import("model/qwen4/mtp.zig");
+        _ = @import("model/qwen4/dflash2.zig");
+    }
+
+    if (comptime build_options.enable_inkling2 and build_options.enable_qwen4) {
+        _ = moe_offload_test;
+    }
+
+    if (comptime build_options.enable_lfm3) {
+        _ = lfm3_test;
+        _ = lfm3_golden;
+        _ = lfm3_vision_test;
+        _ = lfm3_audio_test;
+        _ = lfm3_speech_test;
+        _ = @import("model/lfm3/codec.zig");
+        _ = lfm3_bench;
+        _ = hi4_bench;
+        _ = lfm3_engine;
+        _ = @import("model/lfm3/runner.zig");
+        _ = @import("model/lfm3/config.zig");
+        _ = @import("model/lfm3/pack.zig");
+        _ = @import("model/lfm3/pack_test.zig");
+    }
+
+    if (comptime build_options.enable_mistral5) {
+        _ = mistral5_test;
+        _ = mistral5_vision_test;
+        _ = mistral5_kernel_bench;
+        _ = mistral5_engine;
+        _ = @import("model/mistral5/config.zig");
+        _ = @import("model/mistral5/dsa_kvstream.zig");
+        _ = @import("model/mistral5/pack.zig");
+        _ = @import("model/mistral5/types.zig");
+        _ = @import("model/mistral5/vision.zig");
+        _ = @import("model/mistral5/weights.zig");
+        _ = @import("model/mistral5/runner.zig");
+        _ = @import("model/mistral5/solospec.zig");
+    }
+
+    if (comptime build_options.enable_glimmer) {
+        _ = glimmer_kernel_bench;
+        _ = glimmer_test;
+        _ = glimmer_engine;
+        _ = @import("model/glimmer/config.zig");
+        _ = @import("model/glimmer/types.zig");
+        _ = @import("model/glimmer/weights.zig");
+        _ = @import("model/glimmer/runner.zig");
+        _ = @import("model/glimmer/dflash2.zig");
+    }
+
+    if (comptime build_options.enable_deepseek41) {
+        _ = deepseek_mxfp_moe_test;
+        _ = @import("model/deepseek41/config.zig");
+        _ = @import("model/deepseek41/engram.zig");
+        _ = @import("model/deepseek41/megakernel.zig");
+        _ = @import("model/deepseek41/mla_kvstream.zig");
+        _ = @import("model/deepseek41/mtp.zig");
+        _ = @import("model/deepseek41/loader.zig");
+        _ = @import("model/deepseek41/trellismx.zig");
+        _ = @import("model/deepseek41/weights.zig");
+        _ = @import("model/deepseek41/fitq2_dense_test.zig");
+        _ = @import("model/deepseek41/fitq2_projection.zig");
+        _ = @import("model/deepseek41/runner.zig");
+        _ = @import("model/deepseek41/engine.zig");
+        _ = @import("model/deepseek41/d7.zig");
+        _ = @import("model/deepseek41/dspine_loader.zig");
+        _ = @import("model/deepseek41/test_indexer_fast.zig");
+        _ = @import("model/deepseek41/test_w4a4_prefill.zig");
+        _ = deepseek_engram_mtp_test;
+        _ = deepseek41_test;
+    }
+
+    if (comptime build_options.enable_hy41) {
+        _ = @import("model/hy41/steer.zig");
+        _ = @import("model/hy41/config.zig");
+        _ = @import("model/hy41/loader.zig");
+        _ = @import("model/hy41/engram_disk.zig");
+        _ = @import("model/hy41/weights.zig");
+        _ = @import("model/hy41/dfly21.zig");
+        _ = @import("model/hy41/runner.zig");
+        _ = @import("model/hy41/engine.zig");
+    }
 }
 
 fn isFitq2ServeSupported(arch: model_config.ModelArch, backend_kind: hal.BackendKind) bool {

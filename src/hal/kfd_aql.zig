@@ -1084,6 +1084,49 @@ fn readSmallSysfs(path: [*:0]const u8, buf: []u8) ?[]const u8 {
     return buf[0..n];
 }
 
+fn readHsacoFileLinux(allocator: std.mem.Allocator, path: [*:0]const u8, max_bytes: usize) ?[]u8 {
+    const fd_rc = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return null;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    var chunk: [16384]u8 = undefined;
+    while (true) {
+        const n_rc = linux.read(fd, &chunk, chunk.len);
+        if (linux.errno(n_rc) != .SUCCESS) {
+            if (linux.errno(n_rc) == .INTR) continue;
+            out.deinit(allocator);
+            return null;
+        }
+        const n: usize = @intCast(n_rc);
+        if (n == 0) break;
+        if (out.items.len + n > max_bytes) {
+            out.deinit(allocator);
+            return null;
+        }
+        out.appendSlice(allocator, chunk[0..n]) catch {
+            out.deinit(allocator);
+            return null;
+        };
+    }
+    return out.toOwnedSlice(allocator) catch {
+        out.deinit(allocator);
+        return null;
+    };
+}
+
+const BlitFallbackBytes = struct {
+    bytes: []const u8,
+    owned: bool,
+};
+
+fn formatBlitFallbackPaths(dir: []const u8, arch: []const u8, arch_buf: *[512]u8, flat_buf: *[512]u8) ?struct { arch: [:0]const u8, flat: [:0]const u8 } {
+    const arch_path = bufPrintZ(arch_buf, "{s}/{s}/blit_copy.hsaco", .{ dir, arch }) catch return null;
+    const flat_path = bufPrintZ(flat_buf, "{s}/blit_copy.hsaco", .{dir}) catch return null;
+    return .{ .arch = arch_path, .flat = flat_path };
+}
+
 fn parsePropU32(props: []const u8, key: []const u8) ?u32 {
     var it = std.mem.tokenizeAny(u8, props, "\n");
     while (it.next()) |line| {
@@ -1328,6 +1371,7 @@ pub const KfdAql = struct {
     sdma_duplex_d2h_deferred_count: std.atomic.Value(u64) = .init(0),
     sdma_duplex_h2d_deferred_count: std.atomic.Value(u64) = .init(0),
     arch_filter_gfx: ?u32 = null,
+    hsaco_dir: ?[]u8 = null,
 
     pub fn create(allocator: std.mem.Allocator) hal.Error!*KfdAql {
         return createWithArch(allocator, null);
@@ -1342,6 +1386,16 @@ pub const KfdAql = struct {
             .arch_filter_gfx = if (arch_filter) |a| hal.parseGfxTarget(a) else null,
         };
         return self;
+    }
+
+    /// Sets the fallback directory used by `ensureBlitReady` to load `blit_copy.hsaco`
+    /// when the binary was built with `-Dbuild-hip=false` (empty embedded blit slices).
+    pub fn setHsacoDir(self: *KfdAql, dir: []const u8) hal.Error!void {
+        const copy = self.allocator.dupe(u8, dir) catch return error.OutOfMemory;
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.hsaco_dir) |old| self.allocator.free(old);
+        self.hsaco_dir = copy;
     }
 
     pub fn setSdmaEnabled(self: *KfdAql, enable: bool) void {
@@ -1951,6 +2005,7 @@ pub const KfdAql = struct {
             _ = linux.close(d.drm_fd);
         }
         self.peer_maps.deinit(self.allocator);
+        if (self.hsaco_dir) |dir| self.allocator.free(dir);
         if (self.kfd_fd >= 0) _ = linux.close(self.kfd_fd);
         self.allocator.destroy(self);
     }
@@ -3345,23 +3400,48 @@ pub const KfdAql = struct {
         }
     }
 
+    fn loadBlitFallbackLocked(self: *KfdAql, dev: u32) ?BlitFallbackBytes {
+        const dir = self.hsaco_dir orelse return null;
+        var arch_buf: [16]u8 = undefined;
+        const arch = hal.formatGfxArch(self.devs[dev].topo.gfx_target, &arch_buf);
+        if (std.mem.eql(u8, dir, hal.hsaco_bundle.EMBEDDED_SENTINEL)) {
+            const bytes = hal.hsaco_bundle.lookupEmbedded(arch, "blit_copy.hsaco") catch return null;
+            return .{ .bytes = bytes, .owned = false };
+        }
+        var arch_path_buf: [512]u8 = undefined;
+        var flat_path_buf: [512]u8 = undefined;
+        const paths = formatBlitFallbackPaths(dir, arch, &arch_path_buf, &flat_path_buf) orelse return null;
+        const max_blit_bytes: usize = 16 * 1024 * 1024;
+        if (readHsacoFileLinux(self.allocator, paths.arch.ptr, max_blit_bytes)) |bytes| {
+            return .{ .bytes = bytes, .owned = true };
+        }
+        if (readHsacoFileLinux(self.allocator, paths.flat.ptr, max_blit_bytes)) |bytes| {
+            return .{ .bytes = bytes, .owned = true };
+        }
+        return null;
+    }
+
     fn ensureBlitReady(self: *KfdAql, dev: u32) hal.Error!void {
         try self.ensureTransferStageReady(dev);
         self.mu.lock();
         defer self.mu.unlock();
         if (dev >= self.num_devs) return error.InvalidGpu;
         if (self.devs[dev].blit_kernel != null and self.devs[dev].blit_batch_kernel != null) return;
-        const blit_bytes = if (self.devs[dev].topo.gfx_target >= 110000)
+        const embedded_bytes = if (self.devs[dev].topo.gfx_target >= 110000)
             BLIT_COPY_RDNA3_HSACO
         else if (self.devs[dev].topo.gfx_target >= 100300)
             BLIT_COPY_RDNA2_HSACO
         else
             BLIT_COPY_RDNA1_HSACO;
-        if (blit_bytes.len == 0) return error.Unsupported;
+        const blit_src: BlitFallbackBytes = if (embedded_bytes.len > 0)
+            .{ .bytes = embedded_bytes, .owned = false }
+        else
+            self.loadBlitFallbackLocked(dev) orelse return error.Unsupported;
+        defer if (blit_src.owned) self.allocator.free(@constCast(blit_src.bytes));
 
         const q = try self.createQueueInternalEx(dev, .normal, false, null, false);
         errdefer self.destroyQueueInternal(q.idx);
-        const mod = try self.loadModuleInternal(dev, blit_bytes, true);
+        const mod = try self.loadModuleInternal(dev, blit_src.bytes, true);
         const kernel = try self.getKernelInternal(mod, "hix2_blit_copy");
         const batch_kernel = try self.getKernelInternal(mod, "hix2_blit_batch");
 
@@ -5175,4 +5255,26 @@ test "submitSdmaDuplexPairNonBlocking never locks self.mu or lazily opens SDMA l
     // Disabled SDMA returns null immediately without touching lane state.
     kd.sdma_enabled = false;
     try std.testing.expect((try kd.getOpenSdmaSlotNonBlocking(0, .bulk)) == null);
+}
+
+test "formatBlitFallbackPaths builds arch-qualified and flat blit_copy.hsaco paths" {
+    var arch_buf: [512]u8 = undefined;
+    var flat_buf: [512]u8 = undefined;
+    const paths = formatBlitFallbackPaths("/opt/hix2/hsaco", "gfx1030", &arch_buf, &flat_buf).?;
+    try std.testing.expectEqualStrings("/opt/hix2/hsaco/gfx1030/blit_copy.hsaco", paths.arch);
+    try std.testing.expectEqualStrings("/opt/hix2/hsaco/blit_copy.hsaco", paths.flat);
+
+    const long_dir: [520]u8 = @splat('a');
+    try std.testing.expectEqual(@as(?@TypeOf(paths), null), formatBlitFallbackPaths(&long_dir, "gfx1030", &arch_buf, &flat_buf));
+}
+
+test "setHsacoDir stores owned copy and replaces previous path" {
+    var kd = try KfdAql.create(std.testing.allocator);
+    defer KfdAql.deinit(kd);
+    var tmp_dir = [_]u8{ '/', 't', 'm', 'p', '/', 'a' };
+    try kd.setHsacoDir(&tmp_dir);
+    tmp_dir[5] = 'z';
+    try std.testing.expectEqualStrings("/tmp/a", kd.hsaco_dir.?);
+    try kd.setHsacoDir("/opt/hsaco");
+    try std.testing.expectEqualStrings("/opt/hsaco", kd.hsaco_dir.?);
 }

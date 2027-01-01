@@ -227,6 +227,8 @@ pub const Hi2V7SliceLayout = struct {
     tile_order: u8 = 0,
     col_seed: u32 = hi2_v7.SEED_COL,
     row_seed: u32 = hi2_v7.SEED_ROW_V6,
+    col_off: u32 = 0,
+    row_off: u32 = 0,
     w4nl_lut_words: [4]u32 = hi2_v7.packLut16Words(hi2_v7.DEFAULT_W4NL_LUT),
     codes_len: usize,
     row_scale_len: usize,
@@ -480,6 +482,8 @@ pub fn hi2V7LayoutFromHeader(
         .tile_order = hdr.tile_order,
         .col_seed = hdr.col_seed,
         .row_seed = hdr.row_seed,
+        .col_off = hdr.col_off,
+        .row_off = hdr.row_off,
         .w4nl_lut_words = hi2_v7.packLut16Words(w4nl_lut orelse hi2_v7.DEFAULT_W4NL_LUT),
         .codes_len = expected_words * @sizeOf(u32),
         .row_scale_len = rows * @sizeOf(f32),
@@ -2564,8 +2568,8 @@ pub const SliceRelMeta = struct {
             .rot_in = layout.rot_in,
             .rot_out = layout.rot_out,
             .flags = layout.flags,
-            .col_off = 0,
-            .row_off = 0,
+            .col_off = layout.col_off,
+            .row_off = layout.row_off,
             .is_v7 = true,
             .v7 = .{
                 .n_words = layout.n_words,
@@ -2724,6 +2728,8 @@ pub const SliceRelMeta = struct {
             .uniform_cid = v7.uniform_cid,
             .col_seed = v7.col_seed,
             .row_seed = v7.row_seed,
+            .col_off = self.col_off,
+            .row_off = self.row_off,
         };
     }
 

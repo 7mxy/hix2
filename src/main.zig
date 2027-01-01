@@ -221,6 +221,8 @@ fn makeCommonServeOpts(
         .tp_world = cli.tp_world,
         .pp_world = cli.pp_world,
         .pp_splits_csv = cli.pp_splits_csv,
+        .pd_local = cli.pd_local,
+        .pd_threshold_tokens = cli.pd_threshold_tokens,
         .gpu_ids = gpu_list,
         .gpu_mem_util = cli.gpu_mem_util,
         .max_seq_len_opt = cli.max_seq_len_opt,

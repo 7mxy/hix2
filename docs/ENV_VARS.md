@@ -38,7 +38,7 @@ Complete runtime catalog verified against `src/util/env.zig` (`HIX2_ENV_DOCS`) a
 
 | Variable | Values | Default | CLI Equivalent | Purpose |
 |---|---|---|---|---|
-| `HIX2_P2P` | `auto\|on\|1\|true\|off\|0\|false` | `auto` | `--p2p` | P2P collective transport: BAR auto-probe, forced on, or coherent host-mailbox fallback (see also CLI-only `--p2p-cached <auto\|on\|off>`, no new `HIX2_*` env var: `auto` enables 3-kernel `.device_cached` `ti8_f16` on RDNA1 `gfx101x` only and keeps RDNA2/3+ on `.device_uncached`; `on`/`off` override with guards `world==4`, `kfd_aql`, `!host_mailbox`, `chunk >= 512 KiB`, `(chunk & 127) == 0`, `!isCapturingQueue`, zero staging VRAM when off) |
+| `HIX2_P2P` | `auto\|on\|1\|true\|off\|0\|false` | `auto` | `--p2p` | P2P collective transport: BAR auto-probe, forced on, or coherent host-mailbox fallback (see also CLI-only `--p2p-cached <auto\|on\|off>`, no new `HIX2_*` env var: `auto` enables 3-kernel `.device_cached` `ti8_f16` on RDNA1 `gfx101x` only and keeps RDNA2/3+ on `.device_uncached`; `on`/`off` override with guards `world==4`, `kfd_aql`, `!host_mailbox`, `chunk >= 512 KiB`, `(chunk & 127) == 0`, `!isCapturingQueue`, zero staging VRAM when off; and CLI-only `--pd-local` / `--pd-threshold-tokens <n>`, no new `HIX2_*` env var, for single-instance intra-node SDMA PCIe `2×TP` PD handoff) |
 | `HIX2_SDMA` | `0\|1\|false\|true\|on\|yes` | `0` (opt-in) | `--sdma` / `--no-sdma` | Enable usermode KFD SDMA DMA queues with 1 MiB link-gate yielding |
 | `HIX2_AUTOTUNE` | `off\|calibrate\|bandit` | `off` | `--autotune` | Opt-in SKU kernel autotuner mode |
 | `HIX2_STEP_PIPELINE` | `0\|1\|true` | `0` (opt-in) | — | Overlap host batch prep, slot retirement, and SSE emission with in-flight GPU decode steps |

@@ -45,6 +45,8 @@ const ds41_kvstream = @import("../model/deepseek41/mla_kvstream.zig");
 const modernbert_engine = @import("../model/modernbert/engine.zig");
 const df_weights = @import("../loader/dflash2_weights.zig");
 const qwen4_runner = @import("../model/qwen4/runner.zig");
+const qwen4_pd_local = @import("../model/qwen4/pd_local.zig");
+const local_sdma = @import("../pd/local_sdma.zig");
 const qwen4_types = @import("../model/qwen4/types.zig");
 const glp_runtime = @import("../model/glp_runtime.zig");
 const qwen4_e2e_test = @import("../model/qwen4/e2e_test.zig");
@@ -766,6 +768,8 @@ pub const CommonServeOpts = struct {
     tp_world: u32,
     pp_world: u32 = 1,
     pp_splits_csv: ?[]const u8 = null,
+    pd_local: bool = false,
+    pd_threshold_tokens: ?u64 = null,
     gpu_ids: []const u32 = &.{0},
     gpu_mem_util: f64,
     max_seq_len_opt: ?usize,
@@ -1686,6 +1690,197 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
     );
 }
 
+fn runQwen4PdLocalServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !void {
+    const c = opts.common;
+    const tp_w = c.tp_world;
+    try local_sdma.validateTopology(tp_w, c.gpu_ids.len, c.pp_world);
+    if (c.topo.num_gpus < tp_w * 2) {
+        try out.print("Error: --pd-local requires {d} initialized GPUs (got {d})\n", .{ tp_w * 2, c.topo.num_gpus });
+        return error.InvalidArgs;
+    }
+    if (c.kv_resident_tokens > 0 or c.kv_host_tokens > 0) {
+        try out.print("Error: --kv-resident / --kv-host-tokens are not yet supported with --pd-local\n", .{});
+        return error.InvalidArgs;
+    }
+    if (c.speculator_mode == .mtp or c.speculator_mode == .dflash2 or c.speculator_mode == .solospec or c.speculator_mode == .dspark or c.speculator_mode == .dspine or c.speculator_mode == .dspine2) {
+        try out.print("Error: --speculator {s} is not yet supported with --pd-local Milestone 1; pass --speculator none or auto\n", .{@tagName(c.speculator_mode)});
+        return error.InvalidArgs;
+    }
+    if (c.speculator_mode == .auto) {
+        try out.print("[hix2-pd-local] note: --speculator auto runs speculator=none in Milestone 1 (MTP KV handoff deferred)\n", .{});
+    }
+    if (c.spotlight or c.spotlight_head_path != null or c.steer_file != null) {
+        try out.print("Error: --spotlight / --steer-file are not yet supported with --pd-local\n", .{});
+        return error.InvalidArgs;
+    }
+
+    var pack_info = try qwen4_runner.weights.readPackVramInfoEx(c.allocator, pfp, tp_w, true);
+    pack_info.mc.moe_topk_override = c.moe_topk;
+    pack_info.mc.moe_token_alpha = c.moe_token_alpha;
+    try pack_info.mc.validateMoeTopkOverride();
+
+    const eff_kv_mode: kv_conv_pager.KvCacheMode = if (opts.auto_kv_mode) .int8_per32 else opts.kv_cache_mode;
+    const q4_max_seq: u32 = if (c.max_seq_len_opt) |ms| @intCast(ms) else @min(@as(u32, 65_536), pack_info.mc.max_position_embeddings);
+    const pf_chunk: u32 = if (c.prefill_chunk_opt) |pc|
+        @intCast(std.math.clamp(pc, 256, 4096))
+    else
+        2048;
+    const dec_chunk: u32 = @min(pf_chunk, 256);
+    const dec_max_seqs: usize = @max(@as(usize, 1), c.max_active_seqs);
+    const q4_host_embed: bool = c.host_embed_opt orelse true;
+    const min_moe_pool_bytes = pack_info.minMoePoolBytes();
+    const min_moe_pool_mb: usize = @intCast(@max(@as(u64, 1), (min_moe_pool_bytes + (1024 * 1024 - 1)) / (1024 * 1024)));
+    const full_moe_bytes = pack_info.full_weights_bytes -| pack_info.offloaded_weights_bytes;
+    const explicit_moe_mb: ?usize = if (c.moe_offload_pct) |pct|
+        computeQwen4MoeOffloadBudget(&pack_info.mc, pack_info.full_weights_bytes, pack_info.offloaded_weights_bytes, pct, min_moe_pool_bytes)
+    else
+        null;
+
+    // Role-specific VRAM planning against each half's own GPUs.
+    const pf_topo = try pp_coord.subTopology(c.topo, 0, tp_w);
+    const dec_topo = try pp_coord.subTopology(c.topo, tp_w, tp_w);
+    const pf_est = try qwen4_runner.weights.estimateServingVramFromConfig(
+        &pack_info.mc,
+        pack_info.full_weights_bytes,
+        q4_max_seq,
+        pf_chunk,
+        eff_kv_mode,
+        tp_w,
+        false,
+    );
+    const dec_est = try qwen4_runner.weights.estimateServingVramFromConfig(
+        &pack_info.mc,
+        pack_info.full_weights_bytes,
+        q4_max_seq,
+        dec_chunk,
+        eff_kv_mode,
+        tp_w,
+        false,
+    );
+    const emb_free: u64 = if (q4_host_embed) pack_info.embed_bytes else 0;
+    const pf_avail = computeMinAvailVram(c.io, c.allocator, pf_topo, tp_w, c.gpu_mem_util, 0);
+    const dec_avail = computeMinAvailVram(c.io, c.allocator, dec_topo, tp_w, c.gpu_mem_util, 0);
+
+    const pf_fixed_need = (pack_info.offloaded_weights_bytes -| emb_free) +| pf_est.scratch_bytes +| pf_est.per_slot_bytes;
+    const dec_fixed_need = (pack_info.offloaded_weights_bytes -| emb_free) +| dec_est.scratch_bytes +| (@as(u64, dec_max_seqs) * dec_est.per_slot_bytes);
+    const pf_moe_mb: usize = if (explicit_moe_mb) |m| m else blk: {
+        if ((pack_info.full_weights_bytes -| emb_free) +| pf_est.scratch_bytes +| pf_est.per_slot_bytes <= pf_avail) break :blk 0;
+        const room_mb: usize = @intCast((pf_avail -| pf_fixed_need -| (256 * 1024 * 1024)) / (1024 * 1024));
+        const max_mb: usize = @intCast(full_moe_bytes / (1024 * 1024));
+        break :blk std.math.clamp(room_mb, min_moe_pool_mb, @max(min_moe_pool_mb, max_mb));
+    };
+    const dec_moe_mb: usize = if (explicit_moe_mb) |m| m else blk: {
+        if ((pack_info.full_weights_bytes -| emb_free) +| dec_est.scratch_bytes +| (@as(u64, dec_max_seqs) * dec_est.per_slot_bytes) <= dec_avail) break :blk 0;
+        const room_mb: usize = @intCast((dec_avail -| dec_fixed_need -| (256 * 1024 * 1024)) / (1024 * 1024));
+        const max_mb: usize = @intCast(full_moe_bytes / (1024 * 1024));
+        break :blk std.math.clamp(room_mb, min_moe_pool_mb, @max(min_moe_pool_mb, max_mb));
+    };
+
+    var spill = try resolveSpillPaths(c.allocator, c.io, c.spill_dir);
+    defer spill.deinit();
+    const nvme_dir = try resolveEffectiveNvmeOffloadDir(c.io, c.moe_ssd_cache, c.nvme_offload_dir);
+    const threshold = c.pd_threshold_tokens orelse local_sdma.DEFAULT_PD_LOCAL_THRESHOLD_TOKENS;
+
+    try out.print(
+        "[hix2-pd-local] init 2xTP={d} prefill_gpus={any} decode_gpus={any} max_seq_len={d} kv={s} threshold={d} pf_chunk={d} dec_chunk={d} pf_moe_mb={d} dec_moe_mb={d} dec_max_seqs={d}\n",
+        .{ tp_w, c.gpu_ids[0..tp_w], c.gpu_ids[tp_w .. tp_w * 2], q4_max_seq, @tagName(eff_kv_mode), threshold, pf_chunk, dec_chunk, pf_moe_mb, dec_moe_mb, dec_max_seqs },
+    );
+    try out.flush();
+
+    var coord = try qwen4_pd_local.Qwen4PdLocalCoordinator.init(c.allocator, c.io, c.device, .{
+        .tp_world = tp_w,
+        .threshold_tokens = threshold,
+        .hsaco_dir = c.hsaco_dir,
+        .mem_kind = c.mem_kind,
+        .pack_path = pfp,
+        .topo = c.topo,
+        .gpu_ids = c.gpu_ids,
+        .prefill_cfg = .{
+            .max_seq_len = q4_max_seq,
+            .max_chunk = pf_chunk,
+            .max_active_seqs = 1,
+            .kv_blocks_per_layer = 0,
+            .max_vram_snapshots = 0,
+            .served_model_name = c.served_model_name,
+            .ple_storage = .auto,
+            .kv_mode = eff_kv_mode,
+            .moe_offload_vram_mb = pf_moe_mb,
+            .moe_offload_disk_path = if (pf_moe_mb > 0) spill.moe_path else null,
+            .moe_ssd_cache_dir = if (pf_moe_mb > 0) nvme_dir else null,
+            .moe_ssd_offload = if (c.moe_ssd_cache != null or c.nvme_offload_dir != null) true else null,
+            .moe_lookahead = true,
+            .no_vision = true,
+            .host_embed = q4_host_embed,
+            .enable_graphs = true,
+            .enforce_zero_eager_decode = true,
+            .enable_megakernel = false,
+            .speculator_mode = .none,
+            .moe_topk_override = c.moe_topk,
+            .moe_token_alpha = c.moe_token_alpha,
+            .moe_adaptive_skip = c.moe_adaptive_skip,
+        },
+        .decode_cfg = .{
+            .max_seq_len = q4_max_seq,
+            .max_chunk = dec_chunk,
+            .max_active_seqs = dec_max_seqs,
+            .kv_blocks_per_layer = 0,
+            .max_vram_snapshots = if (dec_moe_mb > 0) 0 else 1,
+            .served_model_name = c.served_model_name,
+            .ple_storage = .auto,
+            .kv_mode = eff_kv_mode,
+            .moe_offload_vram_mb = dec_moe_mb,
+            .moe_offload_disk_path = if (dec_moe_mb > 0) spill.moe_path else null,
+            .moe_ssd_cache_dir = if (dec_moe_mb > 0) nvme_dir else null,
+            .moe_ssd_offload = if (c.moe_ssd_cache != null or c.nvme_offload_dir != null) true else null,
+            .moe_lookahead = true,
+            .no_vision = c.no_vision,
+            .host_embed = q4_host_embed,
+            .enable_graphs = true,
+            .enforce_zero_eager_decode = true,
+            .enable_megakernel = true,
+            .speculator_mode = .none,
+            .moe_topk_override = c.moe_topk,
+            .moe_token_alpha = c.moe_token_alpha,
+            .moe_adaptive_skip = c.moe_adaptive_skip,
+        },
+    });
+    defer coord.deinit();
+
+    try serveHttpWithModel(
+        c,
+        coord,
+        null,
+        coord.modelInfo().image_token_id,
+        null,
+        struct {
+            fn log(cmn: CommonServeOpts, pd: *qwen4_pd_local.Qwen4PdLocalCoordinator, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
+                const integ = ebpf_monitor.checkHostIntegrity(null, false);
+                const vm_t = ebpf_monitor.snapshotTelemetry(cmn.io, cmn.allocator);
+                try w.print(
+                    "[hix2-serve] arch=qwen4_moe mode=pd_local model={s} tp={d}x2 layers={d} max_seq_len={d} kv={s} threshold={d} pf_chunk={d} dec_chunk={d} max_seqs={d} memlock_unlimited={} compact_unevictable={} evicted_ms={d}",
+                    .{
+                        cmn.served_model_name,
+                        pd.tp_world,
+                        pd.decode_eng.w.layers.len,
+                        pd.decode_eng.cfg.max_seq_len,
+                        @tagName(pd.decode_eng.cfg.kv_mode),
+                        pd.threshold_tokens,
+                        pd.prefill_eng.cfg.max_chunk,
+                        pd.decode_eng.cfg.max_chunk,
+                        pd.decode_eng.slots.len,
+                        integ.memlock_unlimited,
+                        integ.compact_unevictable_allowed,
+                        vm_t.evicted_ms,
+                    },
+                );
+                try writeAutotuneBannerInfo(at, w);
+                try w.writeAll("\n");
+            }
+        }.log,
+        out,
+    );
+}
+
 pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectMistral5OnlyServeOpts(false, c.mtp_steps_explicit, out);
@@ -1693,6 +1888,9 @@ pub fn runQwen4ServeOrLoopback(opts: Qwen4ServeOpts, out: anytype) !void {
         try out.print("Error: qwen4_moe serving requires --model <dir|repo|pack>\n", .{});
         return error.InvalidArgs;
     };
+    if (c.pd_local) {
+        return runQwen4PdLocalServe(opts, pfp, out);
+    }
     if (c.pp_world > 1) {
         return runQwen4PipelineServe(opts, pfp, out);
     }

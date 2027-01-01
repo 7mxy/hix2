@@ -176,6 +176,8 @@ Commits to `main` auto-build and push `ghcr.io/blivioniag/hix2:latest` (`:main`,
 | `--tp <n>` | — | auto | `1..8` | Explicit Tensor Parallel world size (must match `--gpus` / `--pp`) |
 | `--pp <n>` | — | `1` | `1..MAX_PP_WORLD` | Pipeline parallel stages (`TP = num_gpus / PP`; unified `PpCoordinator` on `Qwen4`, `Mistral-5`, `Muse-Glimmer-1.5`) |
 | `--pp-splits <csv>` | — | auto-balanced | comma-separated layer counts | Explicit per-stage layer counts (e.g. `14,13,13`) |
+| `--pd-local` | — | `false` | flag | Single-instance intra-node SDMA PCIe PD split (`2×TP`, first half Prefill, second half Decode; zero TCP/SHM, no new `HIX2_*` env var). Incompatible with `--pp > 1` and `--kv-resident`. Milestone 1 supports `qwen4_moe` with resident `kv_pager` and `--speculator none`. |
+| `--pd-threshold-tokens <n>` | — | `1024` | integer >= 0 | Cold text-prompt token threshold for routing to Prefill under `--pd-local` (short prompts, image requests, and warm Decode radix hits stay local on Decode). |
 | `--arch <gfx...>` | — | auto | compiled arch (e.g. `gfx1030`, `gfx1100`) | Restrict runtime GPU architecture selection |
 | `--backend <name>` | — | `metal` (macOS) / `kfd` (Linux) | `kfd` \| `hip` \| `metal` \| `cpu` | HAL backend (`kfd` zero-ROCm Linux, `metal` Apple Silicon, `cpu` SIMD serve/test, `hip` glibc profiler) |
 | `--cpu-isa <isa>` | — | `auto` | `auto` \| `scalar` \| `avx2` \| `avx512` | Select CPU SIMD ISA for `--backend cpu` |

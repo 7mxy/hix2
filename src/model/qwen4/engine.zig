@@ -3141,7 +3141,7 @@ pub const Qwen4Engine = struct {
         return n;
     }
 
-    fn freeSequenceAllRanks(self: *Qwen4Engine, slot_idx: usize) void {
+    pub fn freeSequenceAllRanks(self: *Qwen4Engine, slot_idx: usize) void {
         self.freeSequenceAllRanksEx(slot_idx, false);
     }
 
@@ -3250,7 +3250,7 @@ pub const Qwen4Engine = struct {
         return @intCast(lru_idx);
     }
 
-    fn evictRadixLru(self: *Qwen4Engine, min_blocks_needed: usize) usize {
+    pub fn evictRadixLru(self: *Qwen4Engine, min_blocks_needed: usize) usize {
         if (min_blocks_needed == 0) return 0;
         const rt0 = if (self.radix) |*r| r else return 0;
         const kp0 = if (self.kv_pager) |*k| k else return 0;
@@ -3572,7 +3572,7 @@ pub const Qwen4Engine = struct {
         return false;
     }
 
-    fn effectiveSteerCacheSalt(self: *const Qwen4Engine, req_alpha: ?f32) u128 {
+    pub fn effectiveSteerCacheSalt(self: *const Qwen4Engine, req_alpha: ?f32) u128 {
         const st = if (self.steer) |*s| s else return 0;
         return st.cacheSalt(req_alpha, null);
     }

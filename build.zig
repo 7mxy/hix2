@@ -4601,6 +4601,15 @@ pub fn build(b: *std.Build) void {
     });
     pd_registry_tests.use_llvm = true;
     test_step.dependOn(&b.addRunArtifact(pd_registry_tests).step);
+    const pd_local_sdma_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/pd_local_test_entry.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    pd_local_sdma_tests.use_llvm = true;
+    test_step.dependOn(&b.addRunArtifact(pd_local_sdma_tests).step);
     const router_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/router_test_entry.zig"),
@@ -4720,5 +4729,6 @@ pub fn build(b: *std.Build) void {
     const test_pd_step = b.step("test-pd", "Run PD disaggregation protocol, registry, and router unit tests");
     test_pd_step.dependOn(&b.addRunArtifact(pd_protocol_tests).step);
     test_pd_step.dependOn(&b.addRunArtifact(pd_registry_tests).step);
+    test_pd_step.dependOn(&b.addRunArtifact(pd_local_sdma_tests).step);
     test_pd_step.dependOn(&b.addRunArtifact(router_tests).step);
 }

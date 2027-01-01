@@ -4458,10 +4458,12 @@ pub const Runner = struct {
                 const fitq = if (rk.engram_fitq2) |*state| state else return error.MissingFitq2Kernels;
                 const input_cols = n_cols * el.embed_head_dim;
                 if (matrix.desc.k_cols != input_cols) return error.InvalidFitq2ProjectionShape;
-                // Engram WKV bypasses configureFitq2Proj. Its Plain8 rows
-                // must also follow the one-token reduction during verification.
-                // Leave the layer's persistent projection unchanged.
+                // Engram WKV bypasses configureFitq2Proj. Apply the configured
+                // prefill tile (e.g. 64x128 on TP4 gfx1030) and preserve the
+                // one-token reduction during verification on a local copy.
                 var projection = matrix;
+                projection.prefill = self.fitq2_prefill;
+                projection.prefill_tile = self.fitq2_prefill_tile;
                 projection.greedy_order = self.fitq2_ordered_verify;
                 return projection.submit(self.device, rk.q, &fitq.kernels, fitq.scratch, raw_q_sl.va, input_cols, dst_kv_va, matrix.desc.r_total, m_tokens, .{ .flush_doorbell = false });
             },
@@ -6709,7 +6711,7 @@ pub const Runner = struct {
                         return;
                     }
                 }
-                if (self.is_metal and m_tokens >= self.rcfg.prefill_nax_min_m and fm.fp16_range_safe) {
+                if ((!self.is_metal and m_tokens > 8 and fm.rows >= 64) or (self.is_metal and m_tokens >= self.rcfg.prefill_nax_min_m and fm.fp16_range_safe)) {
                     if (rk.k.dense_bf16_gemm) |gemm_k| {
                         try self.sub(rk, gemm_k, .{ (fm.rows + 63) / 64, (m_tokens + 63) / 64, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41Bf16GemvArgs{
                             .x_va = x_f16_va,
@@ -6725,7 +6727,7 @@ pub const Runner = struct {
                         return;
                     }
                 }
-                const batched = self.is_metal and (m_tokens > 1 and m_tokens <= 8);
+                const batched = (m_tokens > 1 and m_tokens <= 8);
                 try self.sub(rk, rk.k.dense_bf16_gemv, .{ (fm.rows + 3) / 4, if (batched) 1 else m_tokens, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41Bf16GemvArgs{
                     .x_va = x_f16_va,
                     .w_va = fm.va,

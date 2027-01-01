@@ -26,7 +26,11 @@ constexpr uint32_t kRkvMaxSinkRows = 4u;
 constexpr uint32_t kRkvF16RowU32 = 256u; // 1024 B/row for Phase 1 SWA (head_dim <= 512)
 
 __device__ __forceinline__ float rkv_exp_f32(float x) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_exp2f(x * 1.4426950408889634f);
+#else
     return exp2f(x * 1.4426950408889634f);
+#endif
 }
 
 __device__ __forceinline__ uint32_t rkv_mla_k_pe_off(uint32_t kv_mode, uint32_t c_dim) {

@@ -354,3 +354,100 @@ extern "C" __global__ __launch_bounds__(256)
 void hix2_fitq2_v4_hi_gemm_a8_bm32_bn64(Hix2FitqGemmA8Args args) {
     hix2_kir::fitq2_gemm_a8_bm32_bn64_v4_impl<hix2_kir::kFitq2V4HiId>(args);
 }
+
+// High-occupancy M=1 plain8 GEMV: 8 output rows per CTA, 8 Wave32 split-K waves (256 threads).
+// Grid: (ceil(r_total/8), m_tokens, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256, 4)
+void hix2_fitq2_v2_plain8_gemv_a8_r8_sk8(Hix2FitqGemvA8Args args) {
+    const uint32_t rt = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t pid = static_cast<uint32_t>(blockIdx.y);
+    if (pid >= args.m_tokens) return;
+    uint32_t xrow = 0u;
+    if (args.router_ids_va != 0ull) {
+        const int32_t eid = hix2_kir::fitq_resolve_local_eid(
+            reinterpret_cast<G_CPTR(int32_t)>(args.router_ids_va)[pid], args.expert_mod);
+        if (eid < 0) return;
+        xrow = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
+        args.desc_va += static_cast<uint64_t>(eid) * sizeof(Hix2FitqDesc);
+    } else {
+        xrow = (args.x_src_div > 1u) ? (pid / args.x_src_div) : pid;
+    }
+    G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(args.desc_va);
+    if (desc->code != HIX2_FITQ_CODE_V2_PLAIN8) return;
+    const uint32_t r_total = desc->r_total;
+    const uint32_t k_cols = desc->k_cols;
+    const uint32_t row_base = rt * 8u;
+    if (row_base >= r_total || (k_cols & 15u) != 0u) return;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t kt_sub = lane & 7u;
+    const uint32_t r_sub = lane >> 3;
+    const uint32_t k_tiles = k_cols >> 4;
+    const uint32_t k_blk = (k_cols + 127u) >> 7;
+    const uint32_t use_slc = hix2_readfirst_u32(args.use_slc);
+
+    G_CPTR(uint4) __restrict__ qdata_v4 = reinterpret_cast<G_CPTR(uint4)>(desc->qdata_va);
+    G_CPTR(uint4) __restrict__ xi_v4 = reinterpret_cast<G_CPTR(uint4)>(args.x_i8_va) + static_cast<uint64_t>(xrow) * k_tiles;
+    G_CPTR(float) __restrict__ xsc_row = reinterpret_cast<G_CPTR(float)>(args.x_sc_va) + static_cast<uint64_t>(xrow) * k_blk;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    const uint32_t r0 = row_base + r_sub;
+    const uint32_t r1 = row_base + 4u + r_sub;
+    const bool r0_ok = (r0 < r_total);
+    const bool r1_ok = (r1 < r_total);
+
+    for (uint32_t kb = wave; kb < k_blk; kb += 8u) {
+        const uint32_t kt0 = kb * 8u;
+        const uint32_t kt_end = ((kt0 + 8u) < k_tiles) ? (kt0 + 8u) : k_tiles;
+        if (kt_sub < (kt_end - kt0)) {
+            const uint32_t kt = kt0 + kt_sub;
+            const uint4 xv = xi_v4[kt];
+            const float xsc = xsc_row[kb];
+            if (r0_ok) {
+                const uint4 wv = hix2_load_uint4_slc(qdata_v4 + static_cast<uint64_t>(r0) * k_tiles + kt, use_slc);
+                const uint32_t qw[4] = { wv.x ^ 0x80808080u, wv.y ^ 0x80808080u, wv.z ^ 0x80808080u, wv.w ^ 0x80808080u };
+                acc0 += static_cast<float>(hix2_kir::fitq_dot16_u4(qw, xv)) * xsc;
+            }
+            if (r1_ok) {
+                const uint4 wv = hix2_load_uint4_slc(qdata_v4 + static_cast<uint64_t>(r1) * k_tiles + kt, use_slc);
+                const uint32_t qw[4] = { wv.x ^ 0x80808080u, wv.y ^ 0x80808080u, wv.z ^ 0x80808080u, wv.w ^ 0x80808080u };
+                acc1 += static_cast<float>(hix2_kir::fitq_dot16_u4(qw, xv)) * xsc;
+            }
+        }
+    }
+
+    acc0 += hix2_shfl_xor_f32<4>(acc0);
+    acc0 += hix2_shfl_xor_f32<2>(acc0);
+    acc0 += hix2_shfl_xor_f32<1>(acc0);
+    acc1 += hix2_shfl_xor_f32<4>(acc1);
+    acc1 += hix2_shfl_xor_f32<2>(acc1);
+    acc1 += hix2_shfl_xor_f32<1>(acc1);
+
+    __shared__ float s_red[8][8];
+    if (kt_sub == 0u) {
+        s_red[wave][r_sub] = acc0;
+        s_red[wave][4u + r_sub] = acc1;
+    }
+    hix2_kir::kir_lds_barrier();
+
+    if (wave == 0u && kt_sub == 0u) {
+        const uint32_t out_stride = (args.out_stride != 0u) ? args.out_stride : r_total;
+        const uint64_t out_base = static_cast<uint64_t>(pid) * out_stride;
+        G_CPTR(float) eff_sc = reinterpret_cast<G_CPTR(float)>(desc->eff_scale_va);
+        if (r0_ok) {
+            float s = 0.0f;
+            #pragma unroll
+            for (uint32_t wi = 0u; wi < 8u; ++wi) s += s_red[wi][r_sub];
+            hix2_kir::fitq_store_elem(args.out_va, out_base + r0, args.out_f32, s * eff_sc[r0]);
+        }
+        if (r1_ok) {
+            float s = 0.0f;
+            #pragma unroll
+            for (uint32_t wi = 0u; wi < 8u; ++wi) s += s_red[wi][4u + r_sub];
+            hix2_kir::fitq_store_elem(args.out_va, out_base + r1, args.out_f32, s * eff_sc[r1]);
+        }
+    }
+}

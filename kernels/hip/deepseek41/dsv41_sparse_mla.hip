@@ -2325,72 +2325,57 @@ void hix2_ds41_indexer_score_i8_compact(Hix2Ds41IndexerScoreI8CompactArgs a) {
     G_PTR(float) out_sc = reinterpret_cast<G_PTR(float)>(a.out_scores_va) +
         static_cast<uint64_t>(m) * a.in_cand_stride;
 
-    auto load_cand = [&](uint32_t step_i, bool& in_b_o, bool& valid_o, uint4& kv_o, float& ksc_o) __attribute__((always_inline)) {
-        const uint32_t j_i = wave_j0 + step_i * 4u + sub;
-        in_b_o = (j_i < in_n);
-        const int32_t row_i = in_b_o ? cand_ptr[j_i] : -1;
-        valid_o = in_b_o && (row_i >= 0) && (static_cast<uint32_t>(row_i) < c_len);
-        if (valid_o) {
-            kv_o = k_i8_u4[static_cast<uint64_t>(row_i) * kDs41IdxK16 + lane_k];
-        } else {
-            kv_o = make_uint4(0u, 0u, 0u, 0u);
-        }
-        ksc_o = valid_o ? k_sc_ptr[row_i] : 0.0f;
-    };
-
-    bool in_b_cur = false;
-    bool valid_cur = false;
-    uint4 kv_cur = make_uint4(0u, 0u, 0u, 0u);
-    float ksc_cur = 0.0f;
-    load_cand(0u, in_b_cur, valid_cur, kv_cur, ksc_cur);
-
-    for (uint32_t step = 0u; step < 4u; ++step) {
-        const uint32_t step_base = wave_j0 + step * 4u;
-        if (step_base >= in_n) break;
-        const uint32_t j = step_base + sub;
-
-        // 2-step software-pipelined prefetch: overlap step+1 random HBM gather with step's sdot4 loop.
-        const bool has_nxt = (step + 1u < 4u) && (wave_j0 + (step + 1u) * 4u < in_n);
-        bool in_b_nxt = false;
-        bool valid_nxt = false;
-        uint4 kv_nxt = make_uint4(0u, 0u, 0u, 0u);
-        float ksc_nxt = 0.0f;
-        if (has_nxt) {
-            load_cand(step + 1u, in_b_nxt, valid_nxt, kv_nxt, ksc_nxt);
-        }
-
-        float acc = 0.0f;
-        if (a.n_heads > 0u) {
-            const uint32_t kw_off = lane_k * 4u;
-            uint4 q_cur = *reinterpret_cast<const uint4*>(&sQ[0][kw_off]);
-            hix2_kir::KirSetPrioScope<1> prio_compact;
-            for (uint32_t h = 0u; h < a.n_heads; ++h) {
-                uint4 q_nxt;
-                if (h + 1u < a.n_heads) {
-                    q_nxt = *reinterpret_cast<const uint4*>(&sQ[h + 1u][kw_off]);
-                    hix2_kir::kir_sched_group<hix2_kir::kir_sched_mask::kDsRead, 1, 1>();
-                }
-                int32_t d = hix2_kir::kir_dot4_i8(static_cast<int32_t>(kv_cur.x), static_cast<int32_t>(q_cur.x), 0);
-                d = hix2_kir::kir_dot4_i8(static_cast<int32_t>(kv_cur.y), static_cast<int32_t>(q_cur.y), d);
-                d = hix2_kir::kir_dot4_i8(static_cast<int32_t>(kv_cur.z), static_cast<int32_t>(q_cur.z), d);
-                d = hix2_kir::kir_dot4_i8(static_cast<int32_t>(kv_cur.w), static_cast<int32_t>(q_cur.w), d);
-                hix2_kir::kir_sched_group<hix2_kir::kir_sched_mask::kValu, 4, 1>();
-                d += hix2_shfl_xor_i32<4>(d);
-                d += hix2_shfl_xor_i32<2>(d);
-                d += hix2_shfl_xor_i32<1>(d);
-                const int32_t pos = (d > 0) ? d : 0;
-                acc = fmaf(static_cast<float>(pos), s_qw[h], acc);
-                if (h + 1u < a.n_heads) q_cur = q_nxt;
+    // Issue all 4 random candidate gathers upfront (4x HBM MLP), keep Q/qw in LDS across all 4
+    // (4x LDS/VALU reuse), load k_sc only on the writing lane (lane_k == 0), and batch the 4
+    // sdot4 chains before shfl_xor to maximize ILP while staying under max_vgprs=64.
+    bool in_b[4];
+    bool valid[4];
+    uint4 kv[4];
+    float ksc[4];
+    uint32_t j_idx[4];
+    #pragma unroll
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        j_idx[s] = wave_j0 + s * 4u + sub;
+        in_b[s] = (j_idx[s] < in_n);
+        const int32_t row_i = in_b[s] ? cand_ptr[j_idx[s]] : -1;
+        valid[s] = in_b[s] && (row_i >= 0) && (static_cast<uint32_t>(row_i) < c_len);
+        if (valid[s]) kv[s] = k_i8_u4[static_cast<uint64_t>(row_i) * kDs41IdxK16 + lane_k];
+        else kv[s] = make_uint4(0u, 0u, 0u, 0u);
+        ksc[s] = (valid[s] && lane_k == 0u) ? k_sc_ptr[row_i] : 0.0f;
+    }
+    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    if (a.n_heads > 0u) {
+        const uint32_t kw_off = lane_k * 4u;
+        uint4 q_cur = *reinterpret_cast<const uint4*>(&sQ[0][kw_off]);
+        hix2_kir::KirSetPrioScope<1> prio_compact;
+        #pragma unroll 2
+        for (uint32_t h = 0u; h < a.n_heads; ++h) {
+            uint4 q_nxt;
+            if (h + 1u < a.n_heads) q_nxt = *reinterpret_cast<const uint4*>(&sQ[h + 1u][kw_off]);
+            const float qw = s_qw[h];
+            int32_t d[4];
+            #pragma unroll
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                int32_t v = hix2_kir::kir_dot4_i8(static_cast<int32_t>(kv[s].x), static_cast<int32_t>(q_cur.x), 0);
+                v = hix2_kir::kir_dot4_i8(static_cast<int32_t>(kv[s].y), static_cast<int32_t>(q_cur.y), v);
+                v = hix2_kir::kir_dot4_i8(static_cast<int32_t>(kv[s].z), static_cast<int32_t>(q_cur.z), v);
+                d[s] = hix2_kir::kir_dot4_i8(static_cast<int32_t>(kv[s].w), static_cast<int32_t>(q_cur.w), v);
             }
+            #pragma unroll
+            for (uint32_t s = 0u; s < 4u; ++s) d[s] += hix2_shfl_xor_i32<4>(d[s]);
+            #pragma unroll
+            for (uint32_t s = 0u; s < 4u; ++s) d[s] += hix2_shfl_xor_i32<2>(d[s]);
+            #pragma unroll
+            for (uint32_t s = 0u; s < 4u; ++s) d[s] += hix2_shfl_xor_i32<1>(d[s]);
+            #pragma unroll
+            for (uint32_t s = 0u; s < 4u; ++s) acc[s] = fmaf(static_cast<float>(d[s] > 0 ? d[s] : 0), qw, acc[s]);
+            if (h + 1u < a.n_heads) q_cur = q_nxt;
         }
-        if (in_b_cur && lane_k == 0u) {
-            out_sc[j] = valid_cur ? (acc * ksc_cur) : -__builtin_huge_valf();
-        }
-        if (has_nxt) {
-            in_b_cur = in_b_nxt;
-            valid_cur = valid_nxt;
-            kv_cur = kv_nxt;
-            ksc_cur = ksc_nxt;
+    }
+    #pragma unroll
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        if (in_b[s] && lane_k == 0u) {
+            out_sc[j_idx[s]] = valid[s] ? (acc[s] * ksc[s]) : -__builtin_huge_valf();
         }
     }
 }

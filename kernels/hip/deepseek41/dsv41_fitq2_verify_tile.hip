@@ -3,7 +3,7 @@
 
 
 #define HIX2_VERIFY_TILE(name, code) \
-extern "C" __global__ __launch_bounds__(128, 4) \
+extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(128, 10) \
 void hix2_ds41_verify_##name(Hix2FitqGemvA8Args args) { \
     hix2_kir::ds41_verify_tile<code>(args); \
 }
@@ -14,19 +14,19 @@ HIX2_VERIFY_TILE(fq5p5, HIX2_FITQ_CODE_FQ5P5)
 HIX2_VERIFY_TILE(fq6, HIX2_FITQ_CODE_FQ6)
 
 // Eight waves decode one distinct block each. Keep the reduction in K order.
-extern "C" __global__ __launch_bounds__(256, 2)
+extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(256, 10)
 void hix2_ds41_reuse8_fq4(Hix2FitqGemvA8Args args) {
     hix2_kir::ds41_verify_tile<HIX2_FITQ_CODE_FQ4, 8>(args);
 }
-extern "C" __global__ __launch_bounds__(256, 2)
+extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(256, 10)
 void hix2_ds41_reuse8_fq5(Hix2FitqGemvA8Args args) {
     hix2_kir::ds41_verify_tile<HIX2_FITQ_CODE_FQ5, 8>(args);
 }
-extern "C" __global__ __launch_bounds__(256, 2)
+extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(256, 10)
 void hix2_ds41_reuse8_fq5p5(Hix2FitqGemvA8Args args) {
     hix2_kir::ds41_verify_tile<HIX2_FITQ_CODE_FQ5P5, 8>(args);
 }
-extern "C" __global__ __launch_bounds__(256, 2)
+extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(256, 10)
 void hix2_ds41_reuse8_fq6(Hix2FitqGemvA8Args args) {
     hix2_kir::ds41_verify_tile<HIX2_FITQ_CODE_FQ6, 8>(args);
 }
@@ -45,7 +45,7 @@ void hix2_ds41_verify_groups_lo(Hix2FitqGemvA8GroupedArgs args) {
 // A weight vector feeds four or up to eight verifier rows before the next K block.
 
 
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(128, 16)
 void hix2_ds41_verify_v2_plain8(Hix2FitqGemvA8Args args) {
     hix2_kir::ds41_verify_plain8<4, 2>(args);
 }
@@ -57,22 +57,22 @@ void hix2_ds41_reuse8_v2_plain8(Hix2FitqGemvA8Args args) {
 
 // Launch all four-row tiles in one grid. Each workgroup keeps its
 // original ordered K reduction and owns disjoint rows of the output.
-extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(128, 16)
+extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(128, 10)
 void hix2_ds41_grid24_fq4(Hix2FitqGemvA8Args args) {
     hix2_kir::ds41_verify_tile<HIX2_FITQ_CODE_FQ4, 4, 24>(args);
 }
 
-extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(128, 16)
+extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(128, 10)
 void hix2_ds41_grid24_fq5(Hix2FitqGemvA8Args args) {
     hix2_kir::ds41_verify_tile<HIX2_FITQ_CODE_FQ5, 4, 24>(args);
 }
 
-extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(128, 16)
+extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(128, 10)
 void hix2_ds41_grid24_fq5p5(Hix2FitqGemvA8Args args) {
     hix2_kir::ds41_verify_tile<HIX2_FITQ_CODE_FQ5P5, 4, 24>(args);
 }
 
-extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(128, 16)
+extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(128, 10)
 void hix2_ds41_grid24_fq6(Hix2FitqGemvA8Args args) {
     hix2_kir::ds41_verify_tile<HIX2_FITQ_CODE_FQ6, 4, 24>(args);
 }
@@ -126,22 +126,22 @@ void hix2_ds41_expand_tile_fq6(Hix2FitqGemvA8Args args) {
     hix2_kir::expand_tile<HIX2_FITQ_CODE_FQ6>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(128, 10)
 void hix2_ds41_sk4_fq4(Hix2FitqGemvA8Args args) {
     hix2_kir::ds41_verify_tile<HIX2_FITQ_CODE_FQ4, 4, 8, true>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(128, 10)
 void hix2_ds41_sk4_fq5(Hix2FitqGemvA8Args args) {
     hix2_kir::ds41_verify_tile<HIX2_FITQ_CODE_FQ5, 4, 8, true>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(128, 10)
 void hix2_ds41_sk4_fq5p5(Hix2FitqGemvA8Args args) {
     hix2_kir::ds41_verify_tile<HIX2_FITQ_CODE_FQ5P5, 4, 8, true>(args);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(128, 10)
 void hix2_ds41_sk4_fq6(Hix2FitqGemvA8Args args) {
     hix2_kir::ds41_verify_tile<HIX2_FITQ_CODE_FQ6, 4, 8, true>(args);
 }

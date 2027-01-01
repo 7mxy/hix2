@@ -519,6 +519,17 @@ pub const Projection = struct {
                 try submitTiles(device, q, kernel, gemv, n, k, false, if (self.reuse8 or dispatch == .reuse8) matmul.verify_reuse8 else null, self.desc.code == abi.HIX2_FITQ_CODE_V2_PLAIN8, if (self.grid24) matmul.verify_grid24 else null, opts);
             } else if (multi) |mk| {
                 try device.submitKernelEx(q, mk, .{ (n + 63) / 64, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gemv), null, opts);
+            } else if (tokens == 1 and self.desc.code == abi.HIX2_FITQ_CODE_V2_PLAIN8 and k >= 512 and (k & 15) == 0 and (n & 15) == 0 and matmul.gemv_a8_r8_sk8 != null) {
+                try device.submitKernelEx(
+                    q,
+                    matmul.gemv_a8_r8_sk8.?,
+                    .{ (n + 7) / 8, 1, 1 },
+                    .{ 256, 1, 1 },
+                    0,
+                    std.mem.asBytes(&gemv),
+                    null,
+                    opts,
+                );
             } else {
                 const use_sk4 = (k >= 512 and matmul.gemv_a8_cta_sk4.symbol_ptr != 0);
                 try device.submitKernelEx(

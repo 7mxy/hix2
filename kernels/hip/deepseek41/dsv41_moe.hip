@@ -764,6 +764,138 @@ void hix2_ds41_dense_bf16_gemv(Hix2Ds41Bf16GemvArgs a) {
     }
 }
 
+// Grid: (ceil(n_rows/64), ceil(m_tokens/64), 1), Block: (128, 1, 1)
+// Exact FP32-accumulated BF16/F16 dense GEMM for RDNA prefill (matches Metal hix2_ds41_dense_bf16_gemm ABI).
+extern "C" __global__ __launch_bounds__(128)
+void hix2_ds41_dense_bf16_gemm(Hix2Ds41Bf16GemvArgs a) {
+    const uint32_t m0 = static_cast<uint32_t>(blockIdx.y) * 64u;
+    const uint32_t n0 = static_cast<uint32_t>(blockIdx.x) * 64u;
+    if (m0 >= a.m_tokens || n0 >= a.n_rows || a.k_cols == 0u) return;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t ty = tid >> 3;        // 0..15 -> 4 M rows/thread
+    const uint32_t tx = tid & 7u;        // 0..7  -> 8 N cols/thread
+    const uint32_t lr = tid >> 1;        // 0..63 row inside tile
+    const uint32_t lk = (tid & 1u) * 8u; // 0 or 8 K offset inside BK=16
+
+    const bool w_bf16 = (a.w_is_bf16 != 0u);
+    const bool out_f32 = (a.out_f32 != 0u);
+    const bool x_vec_ok = ((a.k_cols & 7u) == 0u) && ((a.x_va & 15ull) == 0ull);
+    const bool w_vec_ok = ((a.k_cols & 7u) == 0u) && ((a.w_va & 15ull) == 0ull);
+    const uint32_t gm = m0 + lr;
+    const uint32_t gn = n0 + lr;
+    const bool gm_ok = (gm < a.m_tokens);
+    const bool gn_ok = (gn < a.n_rows);
+
+    G_CPTR(uint16_t) x_row = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va) + static_cast<uint64_t>(gm) * a.k_cols;
+    G_CPTR(uint16_t) w_row = reinterpret_cast<G_CPTR(uint16_t)>(a.w_va) + static_cast<uint64_t>(gn) * a.k_cols;
+
+    __shared__ __attribute__((aligned(16))) float s_x[2][16][64];
+    __shared__ __attribute__((aligned(16))) float s_w[2][16][64];
+
+    float acc[4][8] = {};
+
+    const uint32_t k_full = (x_vec_ok && w_vec_ok) ? (a.k_cols & ~15u) : 0u;
+
+    auto load_tile_vec = [&](uint32_t k0, uint4& xv_out, uint4& wv_out) __attribute__((always_inline)) {
+        if (gm_ok) xv_out = *reinterpret_cast<G_CPTR(uint4)>(x_row + k0 + lk);
+        else xv_out = make_uint4(0u, 0u, 0u, 0u);
+        if (gn_ok) wv_out = *reinterpret_cast<G_CPTR(uint4)>(w_row + k0 + lk);
+        else wv_out = make_uint4(0u, 0u, 0u, 0u);
+    };
+    auto store_tile_vec = [&](uint32_t buf, const uint4& xv, const uint4& wv) __attribute__((always_inline)) {
+        const uint32_t xp[4] = { xv.x, xv.y, xv.z, xv.w };
+        const uint32_t wp[4] = { wv.x, wv.y, wv.z, wv.w };
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            float x0, x1;
+            hix2_unpack_h2_word(xp[j], x0, x1);
+            s_x[buf][lk + j * 2u + 0u][lr] = x0;
+            s_x[buf][lk + j * 2u + 1u][lr] = x1;
+            float w0, w1;
+            if (w_bf16) {
+                w0 = hix2_bf16_bits2f(static_cast<uint16_t>(wp[j] & 0xFFFFu));
+                w1 = hix2_bf16_bits2f(static_cast<uint16_t>(wp[j] >> 16));
+            } else {
+                hix2_unpack_h2_word(wp[j], w0, w1);
+            }
+            s_w[buf][lk + j * 2u + 0u][lr] = w0;
+            s_w[buf][lk + j * 2u + 1u][lr] = w1;
+        }
+    };
+    auto compute_tile = [&](uint32_t buf) __attribute__((always_inline)) {
+        #pragma unroll 1
+        for (uint32_t kk = 0u; kk < 16u; ++kk) {
+            const float4 x4 = *reinterpret_cast<const float4*>(&s_x[buf][kk][ty * 4u]);
+            const float4 w0 = *reinterpret_cast<const float4*>(&s_w[buf][kk][tx * 8u]);
+            const float4 w1 = *reinterpret_cast<const float4*>(&s_w[buf][kk][tx * 8u + 4u]);
+            const float xr[4] = { x4.x, x4.y, x4.z, x4.w };
+            const float wr[8] = { w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w };
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    acc[i][j] = fmaf(xr[i], wr[j], acc[i][j]);
+                }
+            }
+        }
+    };
+
+    if (k_full > 0u) {
+        uint4 xv_cur, wv_cur;
+        load_tile_vec(0u, xv_cur, wv_cur);
+        store_tile_vec(0u, xv_cur, wv_cur);
+        __syncthreads();
+        uint32_t buf = 0u;
+        for (uint32_t k0 = 16u; k0 < k_full; k0 += 16u) {
+            uint4 xv_nxt, wv_nxt;
+            load_tile_vec(k0, xv_nxt, wv_nxt);
+            compute_tile(buf);
+            buf ^= 1u;
+            store_tile_vec(buf, xv_nxt, wv_nxt);
+            __syncthreads();
+        }
+        compute_tile(buf);
+    }
+
+    if (k_full < a.k_cols) {
+        if (k_full > 0u) __syncthreads();
+        for (uint32_t k0 = k_full; k0 < a.k_cols; k0 += 16u) {
+            const uint32_t k_rem = a.k_cols - k0;
+            const uint32_t bk = (k_rem < 16u) ? k_rem : 16u;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint32_t kk = lk + j;
+                s_x[0][kk][lr] = (gm_ok && kk < bk) ? hix2_h_bits2f(x_row[k0 + kk]) : 0.0f;
+                float v = 0.0f;
+                if (gn_ok && kk < bk) {
+                    const uint16_t raw = w_row[k0 + kk];
+                    v = w_bf16 ? hix2_bf16_bits2f(raw) : hix2_h_bits2f(raw);
+                }
+                s_w[0][kk][lr] = v;
+            }
+            __syncthreads();
+            compute_tile(0u);
+            if (k0 + 16u < a.k_cols) __syncthreads();
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint32_t om = m0 + ty * 4u + i;
+        if (om >= a.m_tokens) continue;
+        const uint64_t row_off = static_cast<uint64_t>(om) * a.n_rows;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t on = n0 + tx * 8u + j;
+            if (on < a.n_rows) {
+                if (out_f32) reinterpret_cast<G_PTR(float)>(a.out_va)[row_off + on] = acc[i][j];
+                else reinterpret_cast<G_PTR(uint16_t)>(a.out_va)[row_off + on] = hix2_f2h_bits(acc[i][j]);
+            }
+        }
+    }
+}
+
 __device__ __forceinline__ bool ds41_argmax_core(
     uint64_t logits_va, uint32_t m, uint32_t m_tokens, uint32_t vocab, uint32_t tid,
     float& out_val, uint32_t& out_idx) {

@@ -80,6 +80,51 @@ struct Ds41GateNorm {
 };
 static_assert(sizeof(Ds41GateNorm) == 136, "Ds41GateNorm ABI");
 
+// Shared single-pass vectorized fp16 H=5120 RMSNorm: caches uint2[5] (10 VGPRs) to halve DRAM reads.
+__device__ __forceinline__ void ds41_rmsnorm_f16_5120(
+    const Hix2Ds41RmsNormArgs& a,
+    uint32_t m,
+    uint32_t tid,
+    float* scratch) {
+    const uint32_t in_st = (a.in_stride > 0u) ? a.in_stride : 5120u;
+    const uint32_t out_st = (a.out_stride > 0u) ? a.out_stride : 5120u;
+    G_CPTR(uint2) x4 = reinterpret_cast<G_CPTR(uint2)>(a.x_va) + static_cast<uint64_t>(m) * (in_st >> 2);
+    G_CPTR(uint2) w4 = reinterpret_cast<G_CPTR(uint2)>(a.w_va);
+    G_PTR(uint2) y4 = reinterpret_cast<G_PTR(uint2)>(a.out_va) + static_cast<uint64_t>(m) * (out_st >> 2);
+    uint2 raw[5];
+    float sq = 0.0f;
+    #pragma unroll
+    for (uint32_t k = 0u; k < 5u; ++k) {
+        const uint2 v = x4[k * 256u + tid];
+        raw[k] = v;
+        float a0, a1, a2, a3;
+        unpack_h2_word(v.x, a0, a1);
+        unpack_h2_word(v.y, a2, a3);
+        sq = fmaf(a0, a0, fmaf(a1, a1, fmaf(a2, a2, fmaf(a3, a3, sq))));
+    }
+    const float inv = rsqrtf(block_sum_f32<256>(sq, tid, scratch) / 5120.0f + a.eps);
+    #pragma unroll
+    for (uint32_t k = 0u; k < 5u; ++k) {
+        const uint32_t dv = k * 256u + tid;
+        const uint2 wp = w4[dv];
+        float x0, x1, x2, x3, w0, w1, w2, w3;
+        unpack_h2_word(raw[k].x, x0, x1);
+        unpack_h2_word(raw[k].y, x2, x3);
+        if (a.w_is_bf16 != 0u) {
+            w0 = hix2_bf16_bits2f(static_cast<uint16_t>(wp.x));
+            w1 = hix2_bf16_bits2f(static_cast<uint16_t>(wp.x >> 16));
+            w2 = hix2_bf16_bits2f(static_cast<uint16_t>(wp.y));
+            w3 = hix2_bf16_bits2f(static_cast<uint16_t>(wp.y >> 16));
+        } else {
+            unpack_h2_word(wp.x, w0, w1);
+            unpack_h2_word(wp.y, w2, w3);
+        }
+        y4[dv] = make_uint2(
+            pack_h2_bits_rn(x0 * inv * w0, x1 * inv * w1),
+            pack_h2_bits_rn(x2 * inv * w2, x3 * inv * w3));
+    }
+}
+
 // Separate workgroups retain each operation's original reduction order.
 // Specialized for 64 pre-mix chunks and 5120 hidden features.
 template <typename FinishGatesFn>
@@ -114,6 +159,12 @@ __device__ __forceinline__ void ds41_gate_norm(
     __shared__ float scratch[9];
     G_CPTR(uint16_t) w = reinterpret_cast<G_CPTR(uint16_t)>(a.w_va);
     G_PTR(uint16_t) y = reinterpret_cast<G_PTR(uint16_t)>(a.out_va) + m * 5120u;
+    if (a.in_is_f32 == 0u && a.out_is_f32 == 0u &&
+        ((a.in_stride & 3u) == 0u) && ((a.out_stride & 3u) == 0u) &&
+        ((a.x_va & 7ull) == 0ull) && ((a.w_va & 7ull) == 0ull) && ((a.out_va & 7ull) == 0ull)) {
+        ds41_rmsnorm_f16_5120(a, m, tid, scratch);
+        return;
+    }
     const auto read_x = [&](uint32_t h) {
         const uint32_t i = m * 5120u + h;
         return a.in_is_f32 ? reinterpret_cast<G_CPTR(float)>(a.x_va)[i]

@@ -2685,6 +2685,13 @@ pub const SliceRelMeta = struct {
         };
     }
 
+    fn hi2V7PostUnrotScaleVa(v7: Hi2V7SliceRel, slot_va: u64) u64 {
+        if (!v7.outer_svh_post_unrot) return 0;
+        if (v7.fixed_post_unrot_scale_va != 0) return v7.fixed_post_unrot_scale_va;
+        if (v7.post_unrot_scale_len > 0) return slot_va + v7.post_unrot_scale_rel;
+        return hi2V7ResolveVa(v7.fixed_row_scale_va, v7.row_scale_rel, v7.row_scale_len, slot_va);
+    }
+
     fn toHi2V7Mat(self: *const SliceRelMeta, slot_va: u64, desc_va: u64) hi2_v7_loader.Hi2V7Mat {
         const v7 = self.v7.?;
         const rs_va = hi2V7ResolveVa(v7.fixed_row_scale_va, v7.row_scale_rel, v7.row_scale_len, slot_va);
@@ -2695,15 +2702,7 @@ pub const SliceRelMeta = struct {
         } else {
             flags &= ~abi.HIX2_HI2V7_FLAG_HAS_QAD_SCALE_MULT;
         }
-        const post_unrot_scale_va: u64 = if (v7.outer_svh_post_unrot)
-            if (v7.fixed_post_unrot_scale_va != 0)
-                v7.fixed_post_unrot_scale_va
-            else if (v7.post_unrot_scale_len > 0)
-                slot_va + v7.post_unrot_scale_rel
-            else
-                rs_va
-        else
-            0;
+        const post_unrot_scale_va = hi2V7PostUnrotScaleVa(v7, slot_va);
         return .{
             .desc_va = desc_va,
             .codes_va = slot_va + v7.codes_rel,
@@ -3032,6 +3031,10 @@ const Qwen4Format = struct {
         descs_w13_offset: usize = 0,
         descs_w2_buf: ?hal.GpuBuf = null,
         descs_w2_offset: usize = 0,
+        v7_w2_tbl_buf: ?hal.GpuBuf = null,
+        v7_w2_tbl_offset: usize = 0,
+        v7_w2_tbl_stride: usize = 0,
+        v7_w2_tbl_post_off: usize = 0,
         emu_descs_w13: ?[]abi.Hix2Hi2V5Desc = null,
         emu_descs_w2: ?[]abi.Hix2Hi2V5Desc = null,
         emu_fitq_descs_w13: ?[]abi.Hix2FitqDesc = null,
@@ -3224,6 +3227,11 @@ const Qwen4Format = struct {
                 if (t.descs_w2_buf) |b2| {
                     const off = t.descs_w2_offset + @as(usize, eid) * @sizeOf(abi.Hix2Hi2V7Desc);
                     try writeDescTable(dev, b2, off, std.mem.asBytes(&d2), last_write);
+                }
+                if (t.v7_w2_tbl_buf) |tb2| {
+                    const post_va: u64 = if (em.w2.v7) |v7| SliceRelMeta.hi2V7PostUnrotScaleVa(v7, slot_va) else 0;
+                    const off = t.v7_w2_tbl_offset + @as(usize, eid) * t.v7_w2_tbl_stride + t.v7_w2_tbl_post_off;
+                    try writeDescTable(dev, tb2, off, std.mem.asBytes(&post_va), last_write);
                 }
             } else {
                 if (t.emu_v7_descs_w13) |e13| e13[eid] = d13;
@@ -3631,6 +3639,20 @@ pub const MoeExpertPager = struct {
         self.core.layers[layer_idx].tables.descs_w13_offset = w13_off;
         self.core.layers[layer_idx].tables.descs_w2_buf = w2_buf;
         self.core.layers[layer_idx].tables.descs_w2_offset = w2_off;
+    }
+
+    pub fn attachLayerV7W2PostUnrotTable(
+        self: *MoeExpertPager,
+        layer_idx: usize,
+        buf: hal.GpuBuf,
+        off: usize,
+        entry_stride: usize,
+        post_unrot_off: usize,
+    ) void {
+        self.core.layers[layer_idx].tables.v7_w2_tbl_buf = buf;
+        self.core.layers[layer_idx].tables.v7_w2_tbl_offset = off;
+        self.core.layers[layer_idx].tables.v7_w2_tbl_stride = entry_stride;
+        self.core.layers[layer_idx].tables.v7_w2_tbl_post_off = post_unrot_off;
     }
 
     pub fn attachHostEmuDescs(

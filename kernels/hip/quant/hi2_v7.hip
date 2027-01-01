@@ -1352,6 +1352,7 @@ extern "C" __global__ __launch_bounds__(256) void hix2_qwen4_hi2v7_moe_fwht_i8(
     if (entry->desc_va == 0ull) return;
     G_CPTR(Hix2Hi2V7Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(entry->desc_va);
     G_CPTR(uint16_t) ics = reinterpret_cast<G_CPTR(uint16_t)>(entry->inv_col_scale_va);
+    const uint32_t col_off = static_cast<uint32_t>(entry->pad0);
 
     const uint32_t k_cols = args.k_cols;
     const uint32_t x_stride = (args.x_stride != 0u) ? args.x_stride : k_cols;
@@ -1421,10 +1422,10 @@ extern "C" __global__ __launch_bounds__(256) void hix2_qwen4_hi2v7_moe_fwht_i8(
                 f[2] = v7_load_moe_act_elem(x_ptr, xrow, x_stride, col0 + 2u, k_cols, args.swiglu_mode, ics);
                 f[3] = v7_load_moe_act_elem(x_ptr, xrow, x_stride, col0 + 3u, k_cols, args.swiglu_mode, ics);
             }
-            f[0] *= hix2_rademacher_sign(seed, col0 + 0u);
-            f[1] *= hix2_rademacher_sign(seed, col0 + 1u);
-            f[2] *= hix2_rademacher_sign(seed, col0 + 2u);
-            f[3] *= hix2_rademacher_sign(seed, col0 + 3u);
+            f[0] *= hix2_rademacher_sign(seed, col_off + col0 + 0u);
+            f[1] *= hix2_rademacher_sign(seed, col_off + col0 + 1u);
+            f[2] *= hix2_rademacher_sign(seed, col_off + col0 + 2u);
+            f[3] *= hix2_rademacher_sign(seed, col_off + col0 + 3u);
             hix2_fwht128_wave32_regs(f, lane);
             local_am = fmaxf(local_am, fmaxf(fmaxf(fabsf(f[0]), fabsf(f[1])), fmaxf(fabsf(f[2]), fabsf(f[3]))));
         };
@@ -1459,10 +1460,10 @@ extern "C" __global__ __launch_bounds__(256) void hix2_qwen4_hi2v7_moe_fwht_i8(
                 f[2] = v7_load_moe_act_elem(x_ptr, xrow, x_stride, col0 + 2u, k_cols, args.swiglu_mode, ics);
                 f[3] = v7_load_moe_act_elem(x_ptr, xrow, x_stride, col0 + 3u, k_cols, args.swiglu_mode, ics);
             }
-            f[0] *= hix2_rademacher_sign(seed, col0 + 0u);
-            f[1] *= hix2_rademacher_sign(seed, col0 + 1u);
-            f[2] *= hix2_rademacher_sign(seed, col0 + 2u);
-            f[3] *= hix2_rademacher_sign(seed, col0 + 3u);
+            f[0] *= hix2_rademacher_sign(seed, col_off + col0 + 0u);
+            f[1] *= hix2_rademacher_sign(seed, col_off + col0 + 1u);
+            f[2] *= hix2_rademacher_sign(seed, col_off + col0 + 2u);
+            f[3] *= hix2_rademacher_sign(seed, col_off + col0 + 3u);
             hix2_fwht128_wave32_regs(f, lane);
             local_am = fmaxf(local_am, fmaxf(fmaxf(fabsf(f[0]), fabsf(f[1])), fmaxf(fabsf(f[2]), fabsf(f[3]))));
         }
@@ -1471,7 +1472,7 @@ extern "C" __global__ __launch_bounds__(256) void hix2_qwen4_hi2v7_moe_fwht_i8(
             for (uint32_t i = tid; i < rot_in; i += 256u) {
                 const uint32_t col = blk + i;
                 const float v = v7_load_moe_act_elem(x_ptr, xrow, x_stride, col, k_cols, args.swiglu_mode, ics);
-                s_rot512[i] = v * hix2_rademacher_sign(seed, col);
+                s_rot512[i] = v * hix2_rademacher_sign(seed, col_off + col);
             }
             hix2_lds_fwht_chunk(s_rot512, rot_in, rot_in, tid);
             for (uint32_t i = tid; i < rot_in; i += 256u) {
@@ -1499,10 +1500,10 @@ extern "C" __global__ __launch_bounds__(256) void hix2_qwen4_hi2v7_moe_fwht_i8(
                 f[2] = v7_load_moe_act_elem(x_ptr, xrow, x_stride, col0 + 2u, k_cols, args.swiglu_mode, ics);
                 f[3] = v7_load_moe_act_elem(x_ptr, xrow, x_stride, col0 + 3u, k_cols, args.swiglu_mode, ics);
             }
-            f[0] *= hix2_rademacher_sign(seed, col0 + 0u);
-            f[1] *= hix2_rademacher_sign(seed, col0 + 1u);
-            f[2] *= hix2_rademacher_sign(seed, col0 + 2u);
-            f[3] *= hix2_rademacher_sign(seed, col0 + 3u);
+            f[0] *= hix2_rademacher_sign(seed, col_off + col0 + 0u);
+            f[1] *= hix2_rademacher_sign(seed, col_off + col0 + 1u);
+            f[2] *= hix2_rademacher_sign(seed, col_off + col0 + 2u);
+            f[3] *= hix2_rademacher_sign(seed, col_off + col0 + 3u);
             hix2_fwht128_wave32_regs(f, lane);
             *reinterpret_cast<G_PTR(uint32_t)>(out_i8 + col0) = hix2_pack_i8x4_from_f(f[0], f[1], f[2], f[3], inv);
         }
@@ -1511,7 +1512,7 @@ extern "C" __global__ __launch_bounds__(256) void hix2_qwen4_hi2v7_moe_fwht_i8(
             for (uint32_t i = tid; i < rot_in; i += 256u) {
                 const uint32_t col = blk + i;
                 const float v = v7_load_moe_act_elem(x_ptr, xrow, x_stride, col, k_cols, args.swiglu_mode, ics);
-                s_rot512[i] = v * hix2_rademacher_sign(seed, col);
+                s_rot512[i] = v * hix2_rademacher_sign(seed, col_off + col);
             }
             hix2_lds_fwht_chunk(s_rot512, rot_in, rot_in, tid);
             for (uint32_t i = tid; i < rot_in; i += 256u) {

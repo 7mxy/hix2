@@ -1337,7 +1337,7 @@ pub const Qwen4Engine = struct {
                 rank_cfgs[0],
                 1,
                 0,
-                .{},
+                .{ .shared_ple = rank_cfgs[0].shared_ple },
             );
             if (w_r0.mc.quant_format.isGgml() and !kernels.ggml.loaded) {
                 w_r0.deinit();

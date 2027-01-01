@@ -3991,7 +3991,11 @@ pub const Qwen4Weights = struct {
             computeHcI8OverheadForLayers(&mc, sh, @intCast(stage.layerCount())) +
             extra_mtp_embed +
             (if (load_mtp) types.Qwen4MtpWeights.computeWeightVramBytes(&mc, tp_world) + 64 * 1024 else 0);
-        const vram_bytes = base_vram_bytes -| embed_vram_bytes;
+        const extra_v7_tbl_bytes: usize = if (has_v7_experts_pack and offload_moe)
+            @as(usize, @intCast(stage.layerCount())) * (2 * @as(usize, @intCast(mc.n_routed_experts)) * @sizeOf(types.hi2v7_moe_abi.Hix2Hi2V7MoeExpertEntry) + 512)
+        else
+            0;
+        const vram_bytes = (base_vram_bytes + extra_v7_tbl_bytes) -| embed_vram_bytes;
 
         var weights_arena = try arena_mod.VramArena.init(device, dev_idx, vram_bytes, mem_kind);
         errdefer weights_arena.deinit(device);
@@ -4463,6 +4467,7 @@ pub const Qwen4Weights = struct {
 
             var v7_paged_w13: ?V5DescsOnlyRes = null;
             var v7_paged_w2: ?V5DescsOnlyRes = null;
+            var v7_paged_grouped_opt: ?types.V7PagedGroupedInfo = null;
             if (has_v7_experts and self.expert_pager != null) {
                 const layer_ts: ?Hi2V7MoeTpShard = if (tp_world > 1) .{
                     .half_inter = mc.intermediate_size,
@@ -4506,6 +4511,100 @@ pub const Qwen4Weights = struct {
                     self.weights_arena.buf,
                     descs2_sl.offset,
                 );
+
+                // Build static `Hix2Hi2V7MoeExpertEntry` tables when no expert carries dynamic
+                // per-slot `inv_col_scale` pointers; `post_unrot_scale_va` for OUTER_SVH w2 is
+                // updated dynamically by `expert_pager.writeExpertDescs` via `attachLayerV7W2PostUnrotTable`.
+                var tbl_ok = (n_e > 0 and (mc.hidden_size % 128) == 0 and (moe_sh.len % 128) == 0);
+                var sorted_ok = true;
+                var bm128_codecs_ok = true;
+                var p3tri_w13_ok = true;
+                var p3tri_w2_ok = true;
+                var uniform_w13_fwht = true;
+                var ref_rot_in: u16 = 0;
+                var ref_col_seed: u32 = 0;
+                var ref_col_off: u32 = 0;
+                var has_w2_col_off = false;
+                for (layouts, 0..) |ex, e| {
+                    const m13 = ex.w13;
+                    const m2 = ex.w2;
+                    if (m2.col_off != 0) has_w2_col_off = true;
+                    if (!hi2_v7_loader.isGpuDirectCodec(m13.uniform_cid) or !hi2_v7_loader.isGpuDirectCodec(m2.uniform_cid) or
+                        (m13.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0 or (m2.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0 or
+                        m13.rot_out != 1 or m13.col_off != 0 or
+                        m13.inv_col_scale_len != 0 or m13.fixed_inv_col_scale_va != 0 or
+                        m2.k_out != 0 or (m2.rot_out != 1 and m2.rot_out != 128) or
+                        m2.inv_col_scale_len != 0 or m2.fixed_inv_col_scale_va != 0 or
+                        m13.rot_in == 0 or (m13.rot_in != 128 and m13.rot_in != 256 and m13.rot_in != 512) or (m13.cols % m13.rot_in) != 0 or
+                        m2.rot_in == 0 or (m2.rot_in != 128 and m2.rot_in != 256 and m2.rot_in != 512) or (m2.cols % m2.rot_in) != 0)
+                    {
+                        tbl_ok = false;
+                        break;
+                    }
+                    const c13 = m13.uniform_cid;
+                    const c2 = m2.uniform_cid;
+                    if (c13 == hi2_v7.V7_DRAFT_U2_CODE_ID or (m13.blk_k != 0 and m13.exp_u4_len != 0) or
+                        c2 == hi2_v7.V7_DRAFT_U2_CODE_ID or m2.rot_out != 128 or (m2.blk_k != 0 and m2.exp_u4_len != 0))
+                    {
+                        sorted_ok = false;
+                    }
+                    if (!(c13 == 5 or c13 == 6 or c13 == 9 or c13 == 10 or c13 == 17 or c13 == 18 or c13 == 38 or c13 == abi.HIX2_HI2V7_CID_PLAIN8)) {
+                        p3tri_w13_ok = false;
+                        bm128_codecs_ok = false;
+                    }
+                    if (!(c2 == 5 or c2 == 6 or c2 == 9 or c2 == 10 or c2 == 17 or c2 == 18 or c2 == 38 or c2 == abi.HIX2_HI2V7_CID_PLAIN8)) {
+                        p3tri_w2_ok = false;
+                        bm128_codecs_ok = false;
+                    }
+                    if (e == 0) {
+                        ref_rot_in = m13.rot_in;
+                        ref_col_seed = m13.col_seed;
+                        ref_col_off = m13.col_off;
+                    } else if (m13.rot_in != ref_rot_in or m13.col_seed != ref_col_seed or m13.col_off != ref_col_off) {
+                        uniform_w13_fwht = false;
+                    }
+                }
+                if (tbl_ok) {
+                    const tbl13 = try allocator.alloc(types.hi2v7_moe_abi.Hix2Hi2V7MoeExpertEntry, n_e);
+                    defer allocator.free(tbl13);
+                    const tbl2 = try allocator.alloc(types.hi2v7_moe_abi.Hix2Hi2V7MoeExpertEntry, n_e);
+                    defer allocator.free(tbl2);
+                    for (layouts, 0..) |ex, e| {
+                        tbl13[e] = .{
+                            .desc_va = descs13_sl.va + @as(u64, e) * @sizeOf(abi.Hix2Hi2V7Desc),
+                            .inv_col_scale_va = 0,
+                            .post_unrot_scale_va = 0,
+                            .pad0 = ex.w13.col_off,
+                        };
+                        tbl2[e] = .{
+                            .desc_va = descs2_sl.va + @as(u64, e) * @sizeOf(abi.Hix2Hi2V7Desc),
+                            .inv_col_scale_va = 0,
+                            .post_unrot_scale_va = 0,
+                            .pad0 = ex.w2.col_off,
+                        };
+                    }
+                    v7_w13_tbl = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(tbl13), 256);
+                    v7_w2_tbl = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(tbl2), 256);
+                    ep.attachLayerV7W2PostUnrotTable(
+                        l,
+                        self.weights_arena.buf,
+                        v7_w2_tbl.offset,
+                        @sizeOf(types.hi2v7_moe_abi.Hix2Hi2V7MoeExpertEntry),
+                        @offsetOf(types.hi2v7_moe_abi.Hix2Hi2V7MoeExpertEntry, "post_unrot_scale_va"),
+                    );
+                    v7_paged_grouped_opt = .{
+                        .n_exp = @intCast(n_e),
+                        .sorted_ok = sorted_ok,
+                        .bm128_codecs_ok = bm128_codecs_ok,
+                        .p3tri_w13_ok = p3tri_w13_ok,
+                        .p3tri_w2_ok = p3tri_w2_ok,
+                        .uniform_w13_fwht = uniform_w13_fwht,
+                        .w13_rot_in = ref_rot_in,
+                        .w13_col_seed = ref_col_seed,
+                        .w13_col_off = ref_col_off,
+                        .has_w2_col_off = has_w2_col_off,
+                    };
+                }
 
                 const d0_13 = ep.getExpertMeta(l, 0).makeDescV7W13(0);
                 const d0_2 = ep.getExpertMeta(l, 0).makeDescV7W2(0);
@@ -4605,7 +4704,7 @@ pub const Qwen4Weights = struct {
                         .desc_va = m.desc_va,
                         .inv_col_scale_va = m.inv_col_scale_va,
                         .post_unrot_scale_va = m.post_unrot_scale_va,
-                        .pad0 = 0,
+                        .pad0 = m.col_off,
                     };
                 }
                 v7_w13_tbl = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(tbl), 256);
@@ -4733,7 +4832,7 @@ pub const Qwen4Weights = struct {
                         .desc_va = m.desc_va,
                         .inv_col_scale_va = m.inv_col_scale_va,
                         .post_unrot_scale_va = m.post_unrot_scale_va,
-                        .pad0 = 0,
+                        .pad0 = m.col_off,
                     };
                 }
                 v7_w2_tbl = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(tbl), 256);
@@ -4818,6 +4917,7 @@ pub const Qwen4Weights = struct {
                 .v7_w2 = v7_w2_opt,
                 .v7_w13_tbl = v7_w13_tbl,
                 .v7_w2_tbl = v7_w2_tbl,
+                .v7_paged_grouped = v7_paged_grouped_opt,
                 .sh_gate = try self.sliceQuantBlob(
                     try std.fmt.bufPrint(&nbuf, "L{d}.moe.sh_gate.{s}", .{ l, blob_ext }),
                     .{ .row_shard = .{ .row_lo = sh_sh.off, .row_count = sh_sh.len } },

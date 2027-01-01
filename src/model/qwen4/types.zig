@@ -1784,6 +1784,19 @@ pub const LayerHcWeights = struct {
     inj: arena_mod.VramSlice,
 };
 
+pub const V7PagedGroupedInfo = struct {
+    n_exp: u32,
+    sorted_ok: bool,
+    bm128_codecs_ok: bool,
+    p3tri_w13_ok: bool,
+    p3tri_w2_ok: bool,
+    uniform_w13_fwht: bool,
+    w13_rot_in: u16,
+    w13_col_seed: u32,
+    w13_col_off: u32,
+    has_w2_col_off: bool = false,
+};
+
 pub const LayerMoeWeights = struct {
     gate: arena_mod.VramSlice,
     sh_gate_w: arena_mod.VramSlice,
@@ -1793,9 +1806,11 @@ pub const LayerMoeWeights = struct {
     /// Null for v5/v6/ggml/fitq checkpoints.
     v7_w13: ?[]hi2_v7_loader.Hi2V7Mat = null,
     v7_w2: ?[]hi2_v7_loader.Hi2V7Mat = null,
-    /// GPU-resident `Hix2Hi2V7MoeExpertEntry[n_experts]` tables for batched/grouped Metal HI2 v7 MoE.
+    /// GPU-resident `Hix2Hi2V7MoeExpertEntry[n_experts]` tables for batched/grouped HI2 v7 MoE.
     v7_w13_tbl: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
     v7_w2_tbl: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
+    /// Precomputed eligibility metadata when `v7_w13 == null` (i.e. `expert_pager`-backed HI2 v7).
+    v7_paged_grouped: ?V7PagedGroupedInfo = null,
     sh_gate: V5WeightHandle,
     sh_up: V5WeightHandle,
     sh_down: V5WeightHandle,

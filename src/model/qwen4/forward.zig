@@ -3373,10 +3373,7 @@ pub fn canUseGroupedHi2V7Moe(
 ) bool {
     const kv7 = rk.k.hi2_v7 orelse return false;
     if (kv7.moe_fwht_i8 == null or kv7.moe_gemv_pair == null or kv7.moe_gemv_pair_unrot128 == null) return false;
-    const e13_list = lw.moe.v7_w13 orelse return false;
-    const e2_list = lw.moe.v7_w2 orelse return false;
     if (lw.moe.v7_w13_tbl.va == 0 or lw.moe.v7_w2_tbl.va == 0) return false;
-    if (e13_list.len == 0 or e13_list.len != e2_list.len) return false;
     if (pairs == 0 or pairs > 65535) return false;
     if (H == 0 or (H % 128) != 0 or inter == 0 or (inter % 128) != 0) return false;
 
@@ -3385,6 +3382,15 @@ pub fn canUseGroupedHi2V7Moe(
     if (p_usize * @sizeOf(f32) > rk.scratch.x_sc.size) return false;
     if (p_usize * @as(usize, 2 * inter) * @sizeOf(u16) > rk.scratch.gu.size) return false;
     if (p_usize * @as(usize, H) * @sizeOf(u16) > rk.scratch.r_out.size) return false;
+
+    if (lw.moe.v7_w13 == null or lw.moe.v7_w2 == null) {
+        const pg = lw.moe.v7_paged_grouped orelse return false;
+        if (pg.has_w2_col_off and kv7.is_metal) return false; // Metal moe_fwht_i8 doesn't read entry->pad0 col_off yet
+        return pg.n_exp > 0;
+    }
+    const e13_list = lw.moe.v7_w13.?;
+    const e2_list = lw.moe.v7_w2.?;
+    if (e13_list.len == 0 or e13_list.len != e2_list.len) return false;
 
     for (e13_list) |m13| {
         if (m13.desc_va == 0) continue; // non-local EP expert
@@ -3403,7 +3409,7 @@ pub fn canUseGroupedHi2V7Moe(
         if (m2.rot_out == 128 and (m2.flags & abi.HIX2_HI2V7_FLAG_OUTER_SVH) != 0 and m2.post_unrot_scale_va == 0) {
             return false;
         }
-        if (m2.col_off != 0) return false; // K-sharded non-EP W2 uses per-expert col_off FWHT fallback
+        if (m2.col_off != 0 and kv7.is_metal) return false; // Metal moe_fwht_i8 doesn't read entry->pad0 col_off yet
         if (!validGroupedHi2V7RotIn(m2)) return false;
     }
     return true;
@@ -3427,9 +3433,7 @@ fn submitRoutedMoeHi2V7Grouped(
     const k_fwht = kv7.moe_fwht_i8 orelse return error.MissingHi2V7Kernels;
     const k_gemv = kv7.moe_gemv_pair orelse return error.MissingHi2V7Kernels;
     const k_gemv_ur = kv7.moe_gemv_pair_unrot128 orelse return error.MissingHi2V7Kernels;
-    const e13_list = lw.moe.v7_w13.?;
-    const e2_list = lw.moe.v7_w2.?;
-    const n_exp: u32 = @intCast(e13_list.len);
+    const n_exp: u32 = if (lw.moe.v7_w13) |e13_l| @intCast(e13_l.len) else lw.moe.v7_paged_grouped.?.n_exp;
 
     // Token-sorted grouped prefill: RDNA3 uses WMMA_i8 (BM=32/64/128), RDNA2 uses Wave32 sdot4 (BM=32).
     // Reuses Hix2Qwen4Hi2V7MoeGemmArgs & qwen4_moe sort_hist/sort_scatter cleanly.
@@ -3457,41 +3461,55 @@ fn submitRoutedMoeHi2V7Grouped(
         var ref_col_seed: u32 = 0;
         var ref_col_off: u32 = 0;
         var has_ref = false;
-        for (e13_list) |m13| {
-            if (m13.desc_va == 0) continue;
-            if (m13.uniform_cid == hi2_v7_loader.hi2_v7.V7_DRAFT_U2_CODE_ID or (m13.blk_k != 0 and m13.exp_u4_va != 0)) {
-                sorted_ok = false;
-                break;
-            }
-            const c13 = m13.uniform_cid;
-            if (!(c13 == 5 or c13 == 6 or c13 == 9 or c13 == 10 or c13 == 17 or c13 == 18 or c13 == 38 or c13 == abi.HIX2_HI2V7_CID_PLAIN8)) {
-                p3tri_w13_ok = false;
-                bm128_codecs_ok = false;
-            }
-            if (m13.inv_col_scale_va != 0) {
-                uniform_w13_fwht = false;
-            } else if (!has_ref) {
-                ref_rot_in = m13.rot_in;
-                ref_col_seed = m13.col_seed;
-                ref_col_off = m13.col_off;
-                has_ref = true;
-            } else if (m13.rot_in != ref_rot_in or m13.col_seed != ref_col_seed or m13.col_off != ref_col_off) {
-                uniform_w13_fwht = false;
-            }
-        }
-        if (sorted_ok) {
-            for (e2_list) |m2| {
-                if (m2.desc_va == 0) continue;
-                if (m2.uniform_cid == hi2_v7_loader.hi2_v7.V7_DRAFT_U2_CODE_ID or m2.rot_out != 128 or (m2.blk_k != 0 and m2.exp_u4_va != 0)) {
+        if (lw.moe.v7_w13) |e13_list| {
+            const e2_list = lw.moe.v7_w2.?;
+            for (e13_list) |m13| {
+                if (m13.desc_va == 0) continue;
+                if (m13.uniform_cid == hi2_v7_loader.hi2_v7.V7_DRAFT_U2_CODE_ID or (m13.blk_k != 0 and m13.exp_u4_va != 0)) {
                     sorted_ok = false;
                     break;
                 }
-                const c2 = m2.uniform_cid;
-                if (!(c2 == 5 or c2 == 6 or c2 == 9 or c2 == 10 or c2 == 17 or c2 == 18 or c2 == 38 or c2 == abi.HIX2_HI2V7_CID_PLAIN8)) {
-                    p3tri_w2_ok = false;
+                const c13 = m13.uniform_cid;
+                if (!(c13 == 5 or c13 == 6 or c13 == 9 or c13 == 10 or c13 == 17 or c13 == 18 or c13 == 38 or c13 == abi.HIX2_HI2V7_CID_PLAIN8)) {
+                    p3tri_w13_ok = false;
                     bm128_codecs_ok = false;
                 }
+                if (m13.inv_col_scale_va != 0) {
+                    uniform_w13_fwht = false;
+                } else if (!has_ref) {
+                    ref_rot_in = m13.rot_in;
+                    ref_col_seed = m13.col_seed;
+                    ref_col_off = m13.col_off;
+                    has_ref = true;
+                } else if (m13.rot_in != ref_rot_in or m13.col_seed != ref_col_seed or m13.col_off != ref_col_off) {
+                    uniform_w13_fwht = false;
+                }
             }
+            if (sorted_ok) {
+                for (e2_list) |m2| {
+                    if (m2.desc_va == 0) continue;
+                    if (m2.uniform_cid == hi2_v7_loader.hi2_v7.V7_DRAFT_U2_CODE_ID or m2.rot_out != 128 or (m2.blk_k != 0 and m2.exp_u4_va != 0)) {
+                        sorted_ok = false;
+                        break;
+                    }
+                    const c2 = m2.uniform_cid;
+                    if (!(c2 == 5 or c2 == 6 or c2 == 9 or c2 == 10 or c2 == 17 or c2 == 18 or c2 == 38 or c2 == abi.HIX2_HI2V7_CID_PLAIN8)) {
+                        p3tri_w2_ok = false;
+                        bm128_codecs_ok = false;
+                    }
+                }
+            }
+        } else {
+            const pg = lw.moe.v7_paged_grouped.?;
+            sorted_ok = pg.sorted_ok;
+            bm128_codecs_ok = pg.bm128_codecs_ok;
+            p3tri_w13_ok = pg.p3tri_w13_ok;
+            p3tri_w2_ok = pg.p3tri_w2_ok;
+            uniform_w13_fwht = pg.uniform_w13_fwht;
+            ref_rot_in = pg.w13_rot_in;
+            ref_col_seed = pg.w13_col_seed;
+            ref_col_off = pg.w13_col_off;
+            has_ref = (pg.w13_rot_in > 0);
         }
         if (sorted_ok and uniform_w13_fwht and has_ref and ref_rot_in > 0 and (H % ref_rot_in) == 0) {
             const can_bm128 = (want_sorted_wmma and bm128_codecs_ok and pairs >= 24576 and kv7.moe_gemm_sorted_wmma_bm128 != null and kv7.moe_gemm_sorted_wmma_bm128_unrot128 != null);
@@ -3629,6 +3647,7 @@ fn submitRoutedMoeHi2V7Grouped(
     // experts share the same col_seed and rot_in with no inv_col_scale.
     const can_dedup_w13: bool = blk: {
         if (!rk.k.is_metal or top_k <= 1 or pairs % top_k != 0 or n_exp == 0) break :blk false;
+        const e13_list = lw.moe.v7_w13 orelse break :blk false;
         const seed0 = e13_list[0].col_seed;
         const rot0 = e13_list[0].rot_in;
         for (e13_list) |m13| {
@@ -3791,6 +3810,10 @@ fn submitRoutedMoeHi2V7Grouped(
     };
     const p3tri_gemv_w13_ok: bool = blk_pw13: {
         if (rk.k.is_metal or kv7.moe_gemv_pair_sk4_p3tri == null) break :blk_pw13 false;
+        const e13_list = lw.moe.v7_w13 orelse {
+            const pg = lw.moe.v7_paged_grouped orelse break :blk_pw13 false;
+            break :blk_pw13 pg.sorted_ok and pg.p3tri_w13_ok;
+        };
         for (e13_list) |m13| {
             if (m13.desc_va == 0) continue;
             if (m13.blk_k != 0 and m13.exp_u4_va != 0) break :blk_pw13 false;
@@ -3801,6 +3824,10 @@ fn submitRoutedMoeHi2V7Grouped(
     };
     const p3tri_gemv_w2_ok: bool = blk_pw2: {
         if (rk.k.is_metal or kv7.moe_gemv_pair_unrot128_p3tri == null) break :blk_pw2 false;
+        const e2_list = lw.moe.v7_w2 orelse {
+            const pg = lw.moe.v7_paged_grouped orelse break :blk_pw2 false;
+            break :blk_pw2 pg.sorted_ok and pg.p3tri_w2_ok;
+        };
         for (e2_list) |m2| {
             if (m2.desc_va == 0) continue;
             if (m2.rot_out != 128 or (m2.blk_k != 0 and m2.exp_u4_va != 0)) break :blk_pw2 false;
@@ -3812,6 +3839,7 @@ fn submitRoutedMoeHi2V7Grouped(
     if (rk.k.is_metal) {
         const w13_f32_ok: bool = blk_wf32: {
             if (kv7.moe_gemv_pair_f32 == null or (H & 7) != 0) break :blk_wf32 false;
+            const e13_list = lw.moe.v7_w13 orelse break :blk_wf32 false;
             for (e13_list) |m13| {
                 if (m13.desc_va == 0) continue;
                 if ((m13.flags & abi.HIX2_HI2V7_FLAG_SOA) != 0 or m13.blk_k != 0) break :blk_wf32 false;
@@ -3834,6 +3862,7 @@ fn submitRoutedMoeHi2V7Grouped(
     // On Metal with K=512, fuse SwiGLU+FWHT+quant directly into w2 unrot128 (zero launch + zero barrier + zero x_i8 DRAM round-trip).
     const w2_fwht_fused_ok: bool = blk_w2f: {
         if (!rk.k.is_metal or inter != 512 or (H & 127) != 0 or kv7.moe_gemv_pair_fwht_unrot128 == null) break :blk_w2f false;
+        const e2_list = lw.moe.v7_w2 orelse break :blk_w2f false;
         for (e2_list) |m2| {
             if (m2.desc_va == 0) continue;
             if ((m2.flags & abi.HIX2_HI2V7_FLAG_SOA) != 0 or m2.blk_k != 0 or m2.k_out != 0 or

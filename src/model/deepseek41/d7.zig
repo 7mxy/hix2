@@ -46,6 +46,42 @@ test "D7 ordered pairs keep the eight-row bound and preserve default joint budge
     }
 }
 
+/// Only a decode immediately following a prefill can grant a second turn.
+/// A second ordered pair covers every remaining slot in a four-slot service.
+pub fn followUpPair(after_prefill: bool, ready: usize, plan: Batch) bool {
+    return after_prefill and plan.ordered and ready > plan.slots;
+}
+
+test "D7 ordered pairs service the skipped slot before prefill without starving prompts" {
+    const expect = std.testing.expect;
+    for (2..5) |n| {
+        const pair = batchPlan(n, n, true, 24).?;
+        const normal = batchPlan(n, 0, true, 24).?;
+        try expect(!followUpPair(true, n, normal));
+        try expect(!followUpPair(false, n, pair));
+        try expect(followUpPair(true, n, pair) == (n > 2));
+        const turns: usize = if (followUpPair(true, n, pair)) 2 else 1;
+        for (0..n) |start| {
+            var covered: [4]bool = @splat(false);
+            for (0..turns * pair.slots) |i| covered[(start + i) % n] = true;
+            for (covered[0..n]) |seen| try expect(seen);
+        }
+    }
+}
+
+pub fn lastTargetRow(remaining_generation: usize, remaining_context: usize) bool {
+    return @min(remaining_generation, remaining_context) <= 1;
+}
+
+test "D7 final target row cannot borrow another slot for a plain decode batch" {
+    const expect = std.testing.expect;
+    for (0..9) |rem| {
+        try expect(lastTargetRow(rem, 65536) == (rem <= 1));
+        try expect(lastTargetRow(std.math.maxInt(usize), rem) == (rem <= 1));
+    }
+    try expect(!lastTargetRow(2, 2));
+}
+
 pub const Probe = struct {
     prompt_len: usize,
     emitted: usize = 0,

@@ -1380,6 +1380,7 @@ pub const DeepSeek41Engine = struct {
     joint_reported: bool = false,
     widest_reported: usize = 0,
     last_step_was_prefill: bool = false,
+    d7_pair_due: bool = false,
     mtp_prof: bool = false,
     eos: backend_mod.EosSet = .{},
     spotlight_k: [abi.HIX2_TP_MAX_WORLD]?SpotlightMlaKernels = @splat(null),
@@ -3129,7 +3130,9 @@ pub const DeepSeek41Engine = struct {
             if (!util.sampling.isGreedy(sl.sampling)) continue;
             const rem_gen: usize = if (sl.sampling.max_tokens > 0) (sl.sampling.max_tokens -| sl.generated_count) else std.math.maxInt(usize);
             const rem_ctx: usize = self.cfg.max_seq_len -| (sl.processed_pos + 1);
-            if (@min(rem_gen -| 1, rem_ctx -| 1) < 1) continue;
+            // Do not skip a terminal row indefinitely while other pairs run.
+            // The individual D7 path services the cursor, including the tail.
+            if (d7mod.lastTargetRow(rem_gen, rem_ctx)) return false;
             segs[n] = .{ .idx = idx };
             n += 1;
         }
@@ -3140,6 +3143,7 @@ pub const DeepSeek41Engine = struct {
             if (self.slots[seg.idx].sampling.hix2_d7_ordered_pairs) requested += 1;
         }
         const plan = d7mod.batchPlan(n, requested, self.rn.fitq2_greedy_order and !self.rn.is_metal, self.rn.verify_logits_cap) orelse return false;
+        const cover_remaining = d7mod.followUpPair(self.last_step_was_prefill, n, plan);
         n = plan.slots;
 
         var refs: [24]ds41_runner.BatchSlotRef = undefined;
@@ -3304,6 +3308,7 @@ pub const DeepSeek41Engine = struct {
             std.debug.print("[D7-BATCH-PROF] n={d} rows={d} kept={d} draft={d:.2}ms verify={d:.2}ms sum={d:.2}ms\n", .{ n, used, kept_sum, d_ms, v_ms, d_ms + v_ms });
         }
         self.rr_cursor = (segs[n - 1].idx + 1) % n_slots;
+        self.d7_pair_due = cover_remaining;
         return true;
     }
 
@@ -3322,7 +3327,23 @@ pub const DeepSeek41Engine = struct {
                 std.math.maxInt(usize);
             const rem_ctx: usize = self.cfg.max_seq_len -| (p_pos + 1);
             const max_k_avail: usize = @min(rem_gen -| 1, rem_ctx -| 1);
-            if (max_k_avail == 0) return false;
+            if (d7mod.lastTargetRow(rem_gen, rem_ctx)) {
+                // A regular AR batch lacks d7_slot tags. Advancing another
+                // decoder here would leave a gap in its next draft window.
+                // The finishing slot has no next draft and needs no capture.
+                const greedy = blk: {
+                    const prior = self.rn.d7_prompt;
+                    defer self.rn.d7_prompt = prior;
+                    self.rn.d7_prompt = 0;
+                    break :blk try self.rn.forwardStep(&sl.kv, &.{anchor_tok}, @intCast(p_pos), &sl.ngram, false);
+                };
+                sl.processed_pos = p_pos + 1;
+                self.total_decode_steps += 1;
+                const tok = try self.pickNextToken(sl, greedy);
+                self.rr_cursor = (idx + 1) % n;
+                _ = try self.emitSlotToken(sl, tok, p_pos + 1);
+                return true;
+            }
             if (!util.sampling.isGreedy(sl.sampling) or self.rn.ranks.len != 4 or
                 p_pos < sl.orig_prompt_len or self.rn.verify_logits_cap < 8 or
                 sl.kv.max_verify_tokens < 8 or sl.kv.window_cap < 8 or self.cfg.max_chunk < 8)
@@ -4878,7 +4899,12 @@ pub const DeepSeek41Engine = struct {
 
         // Alternate prefill and decode turns when both exist so queued short requests
         // cannot starve active decode slots or other prefill slots.
-        if (self.last_step_was_prefill or self.inDecodeBudget()) {
+        // A pair may leave a third decoder waiting across two prefill chunks.
+        // Consume the extra turn once, even if a request has just been cancelled.
+        // The cursor starts at the first skipped slot. Recheck readiness as usual.
+        const pair_due = self.d7_pair_due;
+        self.d7_pair_due = false;
+        if (self.last_step_was_prefill or pair_due or self.inDecodeBudget()) {
             if (try self.stepDecodeTurn()) {
                 self.last_step_was_prefill = false;
                 return true;

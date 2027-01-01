@@ -1293,6 +1293,9 @@ pub const RouterServer = struct {
                     if (obj.get("supports_vision")) |sv| {
                         if (sv == .bool) caps.supports_vision = sv.bool;
                     }
+                    if (obj.get("supports_audio")) |sa| {
+                        if (sa == .bool) caps.supports_audio = sa.bool;
+                    }
                     if (jsonU64Field(obj, "kv_dtype")) |v| {
                         caps.kv_dtype = @intCast(@min(v, std.math.maxInt(u16)));
                         saw_kv = true;
@@ -1783,6 +1786,7 @@ pub const RouterServer = struct {
                 .max_output_tokens = if (hints.max_output_tokens_explicit) hints.max_output_tokens else 0,
                 .estimated_kv_bytes = 0,
                 .requires_vision = hints.requires_vision,
+                .requires_audio = hints.requires_audio,
                 .prompt_cache_key_hash = hints.prompt_cache_key_hash,
                 .prefix_hash = hints.prefix_hash,
                 .model_fingerprint = caps.model_fingerprint,
@@ -2569,6 +2573,7 @@ const MockWorker = struct {
     healthy: std.atomic.Value(bool) = .init(true),
     minimal_health: std.atomic.Value(bool) = .init(false),
     alt_fingerprint: std.atomic.Value(bool) = .init(false),
+    supports_audio: std.atomic.Value(bool) = .init(true),
     prefill_hold: std.atomic.Value(bool) = .init(false),
     stop_flag: std.atomic.Value(bool) = .init(false),
     hit_chat: std.atomic.Value(u32) = .init(0),
@@ -2645,8 +2650,8 @@ const MockWorker = struct {
             else
                 std.fmt.allocPrint(
                     self.allocator,
-                    "{{\"status\":\"ok\",\"active_seqs\":0,\"queued_prefill_tokens\":0,\"free_kv_bytes\":40000000000,\"ewma_itl_p95_ms\":15.0,\"max_seq_len\":262144,\"supports_vision\":true,\"kv_dtype\":1,\"tp_size\":2,\"quant_kind\":5,\"model_fingerprint\":\"{s}\",\"model_id\":\"mock-qwen4\",\"steer_salt\":\"00000000000000000000000000000000\",\"pd_ingest_addr\":\"127.0.0.1:{d}\"}}",
-                    .{ fp_hex, self.port },
+                    "{{\"status\":\"ok\",\"active_seqs\":0,\"queued_prefill_tokens\":0,\"free_kv_bytes\":40000000000,\"ewma_itl_p95_ms\":15.0,\"max_seq_len\":262144,\"supports_vision\":true,\"supports_audio\":{},\"kv_dtype\":1,\"tp_size\":2,\"quant_kind\":5,\"model_fingerprint\":\"{s}\",\"model_id\":\"mock-qwen4\",\"steer_salt\":\"00000000000000000000000000000000\",\"pd_ingest_addr\":\"127.0.0.1:{d}\"}}",
+                    .{ self.supports_audio.load(.acquire), fp_hex, self.port },
                 ) catch return;
             defer self.allocator.free(body);
             const r = http_wire.buildJsonOkResponse(self.allocator, body) catch return;
@@ -3598,4 +3603,61 @@ test "PD phase-1 prefill cancels on client RST disconnect without starting decod
     }
     try std.testing.expect(srv.stats.requests_aborted_disconnect.load(.monotonic) >= 1);
     try std.testing.expectEqual(@as(u32, 0), dec.hit_chat.load(.monotonic));
+}
+
+test "router routes input_audio only to workers advertising supports_audio" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const w_no = try MockWorker.init(alloc, io, .both, "no-audio");
+    defer w_no.stopAndDeinit();
+    w_no.supports_audio.store(false, .release);
+    try w_no.start();
+
+    const w_yes = try MockWorker.init(alloc, io, .both, "yes-audio");
+    defer w_yes.stopAndDeinit();
+    w_yes.supports_audio.store(true, .release);
+    try w_yes.start();
+
+    const u_no = try std.fmt.allocPrint(alloc, "both=http://127.0.0.1:{d}", .{w_no.port});
+    defer alloc.free(u_no);
+    const u_yes = try std.fmt.allocPrint(alloc, "both=http://127.0.0.1:{d}", .{w_yes.port});
+    defer alloc.free(u_yes);
+    const specs = [_]http_wire.WorkerSpec{
+        try http_wire.parseWorkerSpec(u_no),
+        try http_wire.parseWorkerSpec(u_yes),
+    };
+
+    var srv = try RouterServer.init(alloc, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .workers = &specs,
+        .health_poll_interval_ms = 0,
+    });
+    defer srv.deinit();
+    srv.pollAllWorkersOnce();
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    const srv_thr = try std.Thread.spawn(.{}, RouterServer.run, .{ &srv, &stop_flag });
+    defer {
+        srv.wakeStop(&stop_flag);
+        srv_thr.join();
+    }
+
+    const s = try connectTcpHostPort(io, "127.0.0.1", srv.bound_port);
+    defer s.close(io);
+    const body = "{\"model\":\"mock-qwen4\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"AAAA\",\"format\":\"wav\"}}]}]}";
+    const req = try std.fmt.allocPrint(
+        alloc,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ body.len, body },
+    );
+    defer alloc.free(req);
+    try writeStreamAll(s, io, req);
+    const resp = try readFullHttpResponse(alloc, s, io, 1024 * 1024);
+    defer alloc.free(resp.body);
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"worker\":\"yes-audio\"") != null);
+    try std.testing.expectEqual(@as(u32, 0), w_no.hit_chat.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 1), w_yes.hit_chat.load(.monotonic));
 }

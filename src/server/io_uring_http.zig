@@ -1612,6 +1612,9 @@ pub const IoUringHttpServer = struct {
                 if (self.accept_prompt_cache_key) {
                     pd_caps.accept_prompt_cache_key = true;
                 }
+                if (pd_caps.supports_audio == null) {
+                    pd_caps.supports_audio = self.model_info.audio_token_count != null or self.ace_music_pipe != null or self.model_info.is_audio_gen;
+                }
                 const body = try api.formatHealthJsonWithPdCapabilities(
                     self.allocator,
                     self.model_info.max_seq_len,

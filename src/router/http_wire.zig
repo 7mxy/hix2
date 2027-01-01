@@ -296,6 +296,7 @@ pub const PromptHints = struct {
     /// True only when the request explicitly specified a non-null completion limit.
     max_output_tokens_explicit: bool = false,
     requires_vision: bool = false,
+    requires_audio: bool = false,
 };
 
 /// Conservative token budgets added per image/video/audio item when estimating
@@ -303,7 +304,10 @@ pub const PromptHints = struct {
 pub const ESTIMATED_TOKENS_PER_IMAGE: u64 = 1_024;
 pub const ESTIMATED_TOKENS_PER_HIGH_RES_IMAGE: u64 = 4_096;
 pub const ESTIMATED_TOKENS_PER_VIDEO: u64 = 4_096;
-pub const ESTIMATED_TOKENS_PER_AUDIO: u64 = 512;
+/// Default audio token ceiling: 60s max clip at LFM3's 12.5 tok/s encoder rate.
+pub const ESTIMATED_TOKENS_PER_AUDIO: u64 = 750;
+/// Conservative token rate multiplier (tok/s) when clip duration is known.
+const AUDIO_TOKENS_PER_SEC_BOUND: f64 = 13.0;
 /// Conservative per-message role/template framing allowance added for each
 /// item in `messages` / `input` arrays (matches `appendChatTurnWithTools`).
 pub const ESTIMATED_TOKENS_PER_MESSAGE_FRAME: u64 = 8;
@@ -372,7 +376,97 @@ fn videoFrameCount(obj: std.json.ObjectMap) u64 {
     return 0;
 }
 
-fn updatePrefixHashAndBytes(val: std.json.Value, hasher: *std.hash.Wyhash, text_bytes: *u64, requires_vision: *bool, media_tokens: *u64) void {
+fn jsonPosF64(obj: std.json.ObjectMap, key: []const u8) ?f64 {
+    const v = obj.get(key) orelse return null;
+    const raw: f64 = switch (v) {
+        .integer => |i| if (i > 0) @floatFromInt(i) else return null,
+        .float => |f| f,
+        .number_string => |s| std.fmt.parseFloat(f64, s) catch return null,
+        else => return null,
+    };
+    if (!std.math.isFinite(raw) or raw <= 0.0) return null;
+    return raw;
+}
+
+/// Estimates audio duration tokens from a base64-encoded WAV RIFF header prefix
+/// (zero heap allocation). Returns `null` for non-WAV or truncated headers.
+fn estimateWavBase64Tokens(b64: []const u8) ?u64 {
+    const trimmed = if (std.mem.startsWith(u8, b64, "data:"))
+        if (std.mem.indexOf(u8, b64, ";base64,")) |idx| b64[idx + 8 ..] else return null
+    else
+        b64;
+    if (trimmed.len < 60) return null;
+    // Decode up to 256 base64 chars -> 192 bytes (enough for RIFF/WAVE + fmt + optional junk + data header).
+    var src_len = @min(trimmed.len, 256);
+    src_len -= src_len % 4;
+    if (src_len < 60) return null;
+    var hdr_buf: [192]u8 = undefined;
+    const dec = std.base64.standard.Decoder;
+    const out_len = dec.calcSizeForSlice(trimmed[0..src_len]) catch return null;
+    if (out_len < 44 or out_len > hdr_buf.len) return null;
+    dec.decode(hdr_buf[0..out_len], trimmed[0..src_len]) catch return null;
+    const hdr = hdr_buf[0..out_len];
+    if (!std.mem.eql(u8, hdr[0..4], "RIFF") or !std.mem.eql(u8, hdr[8..12], "WAVE")) return null;
+
+    var off: usize = 12;
+    var byte_rate: u32 = 0;
+    var data_len: u32 = 0;
+    while (off + 8 <= hdr.len) {
+        const chunk_id = hdr[off .. off + 4];
+        const chunk_sz = std.mem.readInt(u32, hdr[off + 4 .. off + 8][0..4], .little);
+        if (std.mem.eql(u8, chunk_id, "fmt ")) {
+            if (off + 8 + 12 <= hdr.len) {
+                byte_rate = std.mem.readInt(u32, hdr[off + 8 + 8 .. off + 8 + 12][0..4], .little);
+            }
+        } else if (std.mem.eql(u8, chunk_id, "data")) {
+            data_len = chunk_sz;
+            break;
+        }
+        const adv = std.math.add(usize, off + 8, chunk_sz) catch break;
+        off = adv + (chunk_sz & 1);
+    }
+    if (byte_rate == 0 or data_len == 0) return null;
+    const num = std.math.mul(u64, data_len, 13) catch return ESTIMATED_TOKENS_PER_AUDIO;
+    return @max(@as(u64, 1), (num + byte_rate - 1) / byte_rate);
+}
+
+/// Estimates audio token cost using explicit duration fields (`duration`,
+/// `duration_s`, `duration_sec`, `duration_seconds`), a WAV RIFF header from
+/// base64 `data`/`url`, or the conservative `ESTIMATED_TOKENS_PER_AUDIO` ceiling.
+fn estimateAudioTokens(obj: std.json.ObjectMap) u64 {
+    const nested: ?std.json.ObjectMap = blk: {
+        for ([_][]const u8{ "input_audio", "audio_url", "audio" }) |k| {
+            if (obj.get(k)) |v| {
+                if (v == .object) break :blk v.object;
+            }
+        }
+        break :blk null;
+    };
+    for ([_][]const u8{ "duration", "duration_s", "duration_sec", "duration_seconds" }) |dk| {
+        const dur_opt = jsonPosF64(obj, dk) orelse (if (nested) |no| jsonPosF64(no, dk) else null);
+        if (dur_opt) |dur| {
+            const raw_tok = @ceil(dur * AUDIO_TOKENS_PER_SEC_BOUND);
+            if (!std.math.isFinite(raw_tok) or raw_tok <= 1.0) return 1;
+            const max_f: f64 = @floatFromInt(@as(u64, std.math.maxInt(u32)));
+            return @intFromFloat(@min(raw_tok, max_f));
+        }
+    }
+    const data_str: ?[]const u8 = blk: {
+        if (nested) |no| {
+            if (no.get("data")) |dv| if (dv == .string) break :blk dv.string;
+            if (no.get("url")) |uv| if (uv == .string) break :blk uv.string;
+        }
+        if (obj.get("data")) |dv| if (dv == .string) break :blk dv.string;
+        if (obj.get("url")) |uv| if (uv == .string) break :blk uv.string;
+        break :blk null;
+    };
+    if (data_str) |ds| {
+        if (estimateWavBase64Tokens(ds)) |wt| return wt;
+    }
+    return ESTIMATED_TOKENS_PER_AUDIO;
+}
+
+fn updatePrefixHashAndBytes(val: std.json.Value, hasher: *std.hash.Wyhash, text_bytes: *u64, requires_vision: *bool, requires_audio: *bool, media_tokens: *u64) void {
     switch (val) {
         .string => |s| {
             text_bytes.* +|= s.len;
@@ -381,7 +475,7 @@ fn updatePrefixHashAndBytes(val: std.json.Value, hasher: *std.hash.Wyhash, text_
         },
         .array => |arr| {
             for (arr.items) |item| {
-                updatePrefixHashAndBytes(item, hasher, text_bytes, requires_vision, media_tokens);
+                updatePrefixHashAndBytes(item, hasher, text_bytes, requires_vision, requires_audio, media_tokens);
             }
         },
         .object => |obj| {
@@ -429,22 +523,23 @@ fn updatePrefixHashAndBytes(val: std.json.Value, hasher: *std.hash.Wyhash, text_
                 requires_vision.* = true;
                 media_tokens.* +|= estimateImageTokens(obj);
             } else if (is_audio) {
-                media_tokens.* +|= ESTIMATED_TOKENS_PER_AUDIO;
+                requires_audio.* = true;
+                media_tokens.* +|= estimateAudioTokens(obj);
             }
             if (obj.get("text")) |txt| {
-                updatePrefixHashAndBytes(txt, hasher, text_bytes, requires_vision, media_tokens);
+                updatePrefixHashAndBytes(txt, hasher, text_bytes, requires_vision, requires_audio, media_tokens);
             }
             if (obj.get("content")) |cnt| {
-                updatePrefixHashAndBytes(cnt, hasher, text_bytes, requires_vision, media_tokens);
+                updatePrefixHashAndBytes(cnt, hasher, text_bytes, requires_vision, requires_audio, media_tokens);
             }
             if (obj.get("reasoning_content")) |rc| {
-                updatePrefixHashAndBytes(rc, hasher, text_bytes, requires_vision, media_tokens);
+                updatePrefixHashAndBytes(rc, hasher, text_bytes, requires_vision, requires_audio, media_tokens);
             }
             if (obj.get("reasoning")) |rn| {
-                updatePrefixHashAndBytes(rn, hasher, text_bytes, requires_vision, media_tokens);
+                updatePrefixHashAndBytes(rn, hasher, text_bytes, requires_vision, requires_audio, media_tokens);
             }
             if (obj.get("thinking")) |th| {
-                updatePrefixHashAndBytes(th, hasher, text_bytes, requires_vision, media_tokens);
+                updatePrefixHashAndBytes(th, hasher, text_bytes, requires_vision, requires_audio, media_tokens);
             }
             if (obj.get("tool_calls")) |tc| {
                 text_bytes.* +|= jsonValueByteLen(tc);
@@ -691,7 +786,7 @@ fn extractHintsStreamingFallback(allocator: std.mem.Allocator, body: []const u8,
 ///   pass (no O(n^2) rescanning on nested arrays), and
 /// - tracks byte lengths of base64/data-URI payloads (`"data": "..."` and
 ///   `"data:..."`) so they are excluded from the non-media text estimate.
-fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, media_tokens: u64, framing_tokens: u64, non_media_bytes: usize } {
+fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, requires_audio: bool, media_tokens: u64, framing_tokens: u64, non_media_bytes: usize } {
     const FrameScope = struct {
         kind: enum { obj, arr },
         /// For `obj`: expecting key next; `expect_val` after `:`.
@@ -981,6 +1076,7 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
         aud_count *| ESTIMATED_TOKENS_PER_AUDIO;
     return .{
         .requires_vision = (img_count > 0 or vid_count > 0 or frame_count > 0),
+        .requires_audio = (aud_count > 0),
         .media_tokens = media_tokens,
         .framing_tokens = msg_count *| ESTIMATED_TOKENS_PER_MESSAGE_FRAME,
         .non_media_bytes = body.len -| media_data_bytes,
@@ -1130,6 +1226,7 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
         extractHintsStreamingFallback(allocator, body, &hints);
         const media = countMediaAndTextTokensRaw(body);
         if (media.requires_vision) hints.requires_vision = true;
+        if (media.requires_audio) hints.requires_audio = true;
         const text_est: u64 = if (media.non_media_bytes > 0)
             @max(@as(u64, 1), media.non_media_bytes / 4)
         else
@@ -1145,6 +1242,7 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
         extractHintsStreamingFallback(allocator, body, &hints);
         const media = countMediaAndTextTokensRaw(body);
         if (media.requires_vision) hints.requires_vision = true;
+        if (media.requires_audio) hints.requires_audio = true;
         // Sum non-media text estimate and media-token allowance while excluding
         // raw base64 media payloads from the byte-based text estimate.
         const text_est: u64 = if (media.non_media_bytes > 0)
@@ -1213,12 +1311,12 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
     if (root.get("system")) |sys| {
         saw_prefix_content = true;
         hasher.update("sys:");
-        updatePrefixHashAndBytes(sys, &hasher, &text_bytes, &hints.requires_vision, &media_tokens);
+        updatePrefixHashAndBytes(sys, &hasher, &text_bytes, &hints.requires_vision, &hints.requires_audio, &media_tokens);
     }
     if (root.get("instructions")) |inst| {
         saw_prefix_content = true;
         hasher.update("inst:");
-        updatePrefixHashAndBytes(inst, &hasher, &text_bytes, &hints.requires_vision, &media_tokens);
+        updatePrefixHashAndBytes(inst, &hasher, &text_bytes, &hints.requires_vision, &hints.requires_audio, &media_tokens);
     }
     if (root.get("tools")) |tools| {
         text_bytes +|= jsonValueByteLen(tools);
@@ -1243,17 +1341,17 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
             // Hash first message for stable multi-turn prefix affinity while
             // estimating tokens across all messages.
             hasher.update("msg0:");
-            updatePrefixHashAndBytes(msgs.array.items[0], &hasher, &text_bytes, &hints.requires_vision, &media_tokens);
+            updatePrefixHashAndBytes(msgs.array.items[0], &hasher, &text_bytes, &hints.requires_vision, &hints.requires_audio, &media_tokens);
             var dummy_hasher = std.hash.Wyhash.init(0);
             for (msgs.array.items[1..]) |m| {
-                updatePrefixHashAndBytes(m, &dummy_hasher, &text_bytes, &hints.requires_vision, &media_tokens);
+                updatePrefixHashAndBytes(m, &dummy_hasher, &text_bytes, &hints.requires_vision, &hints.requires_audio, &media_tokens);
             }
         }
     }
     if (root.get("prompt")) |pr| {
         saw_prefix_content = true;
         hasher.update("prm:");
-        updatePrefixHashAndBytes(pr, &hasher, &text_bytes, &hints.requires_vision, &media_tokens);
+        updatePrefixHashAndBytes(pr, &hasher, &text_bytes, &hints.requires_vision, &hints.requires_audio, &media_tokens);
     }
     if (root.get("input")) |inp| {
         saw_prefix_content = true;
@@ -1261,7 +1359,7 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
             framing_tokens +|= @as(u64, inp.array.items.len) *| ESTIMATED_TOKENS_PER_MESSAGE_FRAME;
         }
         hasher.update("inp:");
-        updatePrefixHashAndBytes(inp, &hasher, &text_bytes, &hints.requires_vision, &media_tokens);
+        updatePrefixHashAndBytes(inp, &hasher, &text_bytes, &hints.requires_vision, &hints.requires_audio, &media_tokens);
     }
 
     if (saw_prefix_content) {
@@ -1693,7 +1791,47 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
     defer alloc.free(audio_json);
     const audio_only = extractPromptHints(alloc, audio_json);
     try std.testing.expect(!audio_only.requires_vision);
+    try std.testing.expect(audio_only.requires_audio);
     try std.testing.expectEqual(ESTIMATED_TOKENS_PER_AUDIO + ESTIMATED_TOKENS_PER_MESSAGE_FRAME, audio_only.estimated_prompt_tokens);
+
+    // Explicit duration scales audio tokens conservatively (13 tok/s).
+    const audio_dur = extractPromptHints(
+        alloc,
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"AAAA\",\"format\":\"wav\",\"duration\":120}}]}]}",
+    );
+    try std.testing.expect(audio_dur.requires_audio);
+    try std.testing.expectEqual(@as(u64, 1_560) + ESTIMATED_TOKENS_PER_MESSAGE_FRAME, audio_dur.estimated_prompt_tokens);
+
+    // Real 10s 16kHz mono 16-bit WAV RIFF header estimates 130 tokens from header metadata.
+    var wav_hdr: [48]u8 = @splat(0);
+    @memcpy(wav_hdr[0..4], "RIFF");
+    std.mem.writeInt(u32, wav_hdr[4..8], 320_036, .little);
+    @memcpy(wav_hdr[8..12], "WAVE");
+    @memcpy(wav_hdr[12..16], "fmt ");
+    std.mem.writeInt(u32, wav_hdr[16..20], 16, .little);
+    std.mem.writeInt(u16, wav_hdr[20..22], 1, .little); // PCM
+    std.mem.writeInt(u16, wav_hdr[22..24], 1, .little); // mono
+    std.mem.writeInt(u32, wav_hdr[24..28], 16_000, .little); // sample rate
+    std.mem.writeInt(u32, wav_hdr[28..32], 32_000, .little); // byte rate
+    std.mem.writeInt(u16, wav_hdr[32..34], 2, .little); // block align
+    std.mem.writeInt(u16, wav_hdr[34..36], 16, .little); // bits per sample
+    @memcpy(wav_hdr[36..40], "data");
+    std.mem.writeInt(u32, wav_hdr[40..44], 320_000, .little); // 10s payload
+    var wav_b64: [64]u8 = undefined;
+    const encoded = std.base64.standard.Encoder.encode(&wav_b64, &wav_hdr);
+    const wav_json = try std.fmt.allocPrint(
+        alloc,
+        "{{\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"input_audio\",\"input_audio\":{{\"data\":\"{s}\",\"format\":\"wav\"}}}}]}}]}}",
+        .{encoded},
+    );
+    defer alloc.free(wav_json);
+    const audio_wav = extractPromptHints(alloc, wav_json);
+    try std.testing.expect(audio_wav.requires_audio);
+    try std.testing.expectEqual(@as(u64, 130) + ESTIMATED_TOKENS_PER_MESSAGE_FRAME, audio_wav.estimated_prompt_tokens);
+
+    // Raw fallback sets `requires_audio`.
+    const raw_aud = countMediaAndTextTokensRaw(wav_json);
+    try std.testing.expect(raw_aud.requires_audio);
 
     // Many short messages include per-message framing allowance in both DOM and raw fallback.
     var many_aw = std.Io.Writer.Allocating.init(alloc);

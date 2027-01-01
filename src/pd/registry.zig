@@ -12,6 +12,7 @@ pub const WorkerRole = enum {
 pub const WorkerCapabilities = struct {
     max_seq_len: u64,
     supports_vision: bool = false,
+    supports_audio: bool = false,
     kv_dtype: u16,
     tp_size: u16,
     quant_kind: u16,
@@ -27,6 +28,7 @@ pub const WorkerCapabilities = struct {
         const total_tokens = std.math.add(u64, req.prompt_tokens, req.max_output_tokens) catch return false;
         if (self.max_seq_len < total_tokens) return false;
         if (req.requires_vision and !self.supports_vision) return false;
+        if (req.requires_audio and !self.supports_audio) return false;
         return true;
     }
 };
@@ -65,6 +67,7 @@ pub const PdRouteRequest = struct {
     max_output_tokens: u64 = 0,
     estimated_kv_bytes: u64 = 0,
     requires_vision: bool = false,
+    requires_audio: bool = false,
     prompt_cache_key_hash: ?u64 = null,
     prefix_hash: ?u64 = null,
     model_fingerprint: [16]u8,
@@ -82,6 +85,7 @@ pub const LocalReason = enum {
     no_healthy_prefill_worker,
     prefill_overloaded,
     vision_local_only,
+    audio_local_only,
 };
 
 pub const DisaggregatedReason = enum {
@@ -307,7 +311,12 @@ pub const WorkerRegistry = struct {
         //    vision-incompatible, or overloaded.
         const dec_id = try self.pickBestDecode(req, true);
         const reason: LocalReason = if (!saw_healthy_prefill)
-            if (req.requires_vision) .vision_local_only else .no_healthy_prefill_worker
+            if (req.requires_vision)
+                .vision_local_only
+            else if (req.requires_audio)
+                .audio_local_only
+            else
+                .no_healthy_prefill_worker
         else
             .prefill_overloaded;
         return .{ .local = .{ .worker_id = dec_id, .reason = reason } };
@@ -551,4 +560,29 @@ test "WorkerRegistry respects max_seq_len and ITL p95 budget when choosing decod
     var req_overflow = baseReq(std.math.maxInt(u64));
     req_overflow.max_output_tokens = 1;
     try std.testing.expectError(error.NoCompatibleWorker, reg.route(req_overflow));
+}
+
+test "registry gates audio requests on supports_audio capability" {
+    const alloc = std.testing.allocator;
+    var reg = WorkerRegistry.init(alloc, .{ .pd_threshold_tokens = 32_768 });
+    defer reg.deinit();
+
+    var no_audio = baseCaps(true);
+    no_audio.supports_audio = false;
+    var yes_audio = baseCaps(true);
+    yes_audio.supports_audio = true;
+
+    try reg.upsertWorker(.{ .id = 1, .role = .prefill, .capabilities = no_audio, .health = .{ .free_kv_bytes = 50_000_000_000 } });
+    try reg.upsertWorker(.{ .id = 2, .role = .decode, .capabilities = no_audio, .health = .{ .free_kv_bytes = 50_000_000_000 } });
+    try reg.upsertWorker(.{ .id = 3, .role = .decode, .capabilities = yes_audio, .health = .{ .free_kv_bytes = 20_000_000_000 } });
+
+    var req = baseReq(65_536);
+    req.requires_audio = true;
+    const d = try reg.route(req);
+    try std.testing.expectEqual(@as(u32, 3), d.local.worker_id);
+    try std.testing.expectEqual(LocalReason.audio_local_only, d.local.reason);
+
+    // When no healthy worker supports audio, fail closed with NoCompatibleWorker.
+    try reg.upsertWorker(.{ .id = 3, .role = .decode, .capabilities = no_audio, .health = .{ .free_kv_bytes = 20_000_000_000 } });
+    try std.testing.expectError(error.NoCompatibleWorker, reg.route(req));
 }

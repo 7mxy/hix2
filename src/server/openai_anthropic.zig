@@ -2782,6 +2782,7 @@ pub fn formatHealthJson(allocator: std.mem.Allocator) ![]u8 {
 pub const PdHealthCapabilities = struct {
     model_fingerprint: ?[16]u8 = null,
     model_id: ?[]const u8 = null,
+    supports_audio: ?bool = null,
     quant_kind: ?u16 = null,
     kv_dtype: ?u16 = null,
     tp_size: ?u16 = null,
@@ -2822,6 +2823,7 @@ pub fn formatHealthJsonWithPdCapabilities(
             try appendJsonEscaped(allocator, &out, mid);
         }
     }
+    if (pd.supports_audio) |sa| try out.print(allocator, ",\"supports_audio\":{}", .{sa});
     if (pd.steer_salt) |ss| try appendHex16JsonField(allocator, &out, "steer_salt", ss);
     if (pd.accept_prompt_cache_key) try out.appendSlice(allocator, ",\"accept_prompt_cache_key\":true");
     try out.appendSlice(allocator, "}\n");

@@ -152,6 +152,19 @@ struct Hix2GlimmerSwigluQuantArgs {
     uint32_t hidden;      /* multiple of 256 */
 };
 
+struct Hix2GlimmerSwigluFwhtArgs {
+    uint64_t gate_va;     /* uint16_t(f16)[m_tokens, hidden] */
+    uint64_t up_va;       /* uint16_t(f16)[m_tokens, hidden] */
+    uint64_t out_i8_va;   /* int8_t[m_tokens, hidden] */
+    uint64_t out_sc_va;   /* float[m_tokens] */
+    uint64_t out_raw_va;  /* optional f16[m_tokens, hidden] (only outlier cols written) */
+    uint64_t out_idx_va;  /* optional uint16_t[k_out] */
+    uint32_t m_tokens;
+    uint32_t hidden;      /* multiple of 128 */
+    uint32_t k_out;       /* <= 8 */
+    uint32_t seed;        /* Rademacher col seed */
+};
+
 struct Hix2GlimmerPackAuxArgs {
     uint64_t src_vas[8];  /* per-aux-layer f16[count, hidden] */
     uint64_t dst_va;      /* f16[count, num_aux * hidden] */

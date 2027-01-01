@@ -171,6 +171,12 @@ pub const Hi2V7Kernels = struct {
     gemv_p3tri_exp64_c17_sk4_m1: ?hal.KernelDesc = null,
     gemv_p3tri_exp64_c6_sk4_m4: ?hal.KernelDesc = null,
     gemv_p3tri_exp64_c17_sk4_m4: ?hal.KernelDesc = null,
+    gemv_p3tri_c5_sk8_m1_rpt2: ?hal.KernelDesc = null,
+    gemv_p3tri_c6_sk8_m1_rpt2: ?hal.KernelDesc = null,
+    gemv_p3tri_c17_sk8_m1_rpt2: ?hal.KernelDesc = null,
+    gemv_p3tri_c18_sk8_m1_rpt2: ?hal.KernelDesc = null,
+    gemv_p3tri_exp64_c6_sk8_m1_rpt2: ?hal.KernelDesc = null,
+    gemv_p3tri_exp64_c17_sk8_m1_rpt2: ?hal.KernelDesc = null,
     gemm_w4nl_perm_wmma: ?hal.KernelDesc = null,
     gemm_mxfp_e2m1_k2_wmma: ?hal.KernelDesc = null,
     gemm_mxfp_e2m1_k3_wmma: ?hal.KernelDesc = null,
@@ -275,6 +281,12 @@ pub const Hi2V7Kernels = struct {
         const gemv_p3tri_exp64_c17_sk4_m1 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_exp64_c17_sk4_m1") catch null else null;
         const gemv_p3tri_exp64_c6_sk4_m4 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_exp64_c6_sk4_m4") catch null else null;
         const gemv_p3tri_exp64_c17_sk4_m4 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_exp64_c17_sk4_m4") catch null else null;
+        const gemv_p3tri_c5_sk8_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_c5_sk8_m1_rpt2") catch null else null;
+        const gemv_p3tri_c6_sk8_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_c6_sk8_m1_rpt2") catch null else null;
+        const gemv_p3tri_c17_sk8_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_c17_sk8_m1_rpt2") catch null else null;
+        const gemv_p3tri_c18_sk8_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_c18_sk8_m1_rpt2") catch null else null;
+        const gemv_p3tri_exp64_c6_sk8_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_exp64_c6_sk8_m1_rpt2") catch null else null;
+        const gemv_p3tri_exp64_c17_sk8_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_exp64_c17_sk8_m1_rpt2") catch null else null;
         const moe_fwht_i8 = device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_fwht_i8") catch null;
         const moe_gemv_pair = device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair") catch null;
         const moe_gemv_pair_sk4 = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_sk4") catch null else null;
@@ -413,6 +425,12 @@ pub const Hi2V7Kernels = struct {
             .gemv_p3tri_exp64_c17_sk4_m1 = gemv_p3tri_exp64_c17_sk4_m1,
             .gemv_p3tri_exp64_c6_sk4_m4 = gemv_p3tri_exp64_c6_sk4_m4,
             .gemv_p3tri_exp64_c17_sk4_m4 = gemv_p3tri_exp64_c17_sk4_m4,
+            .gemv_p3tri_c5_sk8_m1_rpt2 = gemv_p3tri_c5_sk8_m1_rpt2,
+            .gemv_p3tri_c6_sk8_m1_rpt2 = gemv_p3tri_c6_sk8_m1_rpt2,
+            .gemv_p3tri_c17_sk8_m1_rpt2 = gemv_p3tri_c17_sk8_m1_rpt2,
+            .gemv_p3tri_c18_sk8_m1_rpt2 = gemv_p3tri_c18_sk8_m1_rpt2,
+            .gemv_p3tri_exp64_c6_sk8_m1_rpt2 = gemv_p3tri_exp64_c6_sk8_m1_rpt2,
+            .gemv_p3tri_exp64_c17_sk8_m1_rpt2 = gemv_p3tri_exp64_c17_sk8_m1_rpt2,
             .moe_fwht_i8 = moe_fwht_i8,
             .moe_gemv_pair = moe_gemv_pair,
             .moe_gemv_pair_sk4 = moe_gemv_pair_sk4,
@@ -1409,38 +1427,56 @@ pub fn launchMatmulWithScratch(
             const cu_count: u32 = if (gpu.simd_count > 0) @max(@as(u32, 1), gpu.simd_count / simd_per_cu) else 72;
             const grid_x: u32 = mat.rows / 16;
             const prefer_sk8 = (grid_x >= cu_count * 10);
-            const spec_opt: ?struct { kd: hal.KernelDesc, blk: u32 } = if (!is_soa and mat.blk_k == 0) switch (mat.uniform_cid) {
-                5 => if (prefer_sk8 and k.gemv_p3tri_c5_sk8_m1 != null) .{ .kd = k.gemv_p3tri_c5_sk8_m1.?, .blk = 256 } else null,
-                6 => if (k.gemv_p3tri_c6_sk4_m1) |sk| .{ .kd = sk, .blk = 128 } else null,
-                17 => if (k.gemv_p3tri_c17_sk4_m1) |sk| .{ .kd = sk, .blk = 128 } else null,
-                18 => if (k.gemv_p3tri_c18_sk4_m1) |sk| .{ .kd = sk, .blk = 128 } else null,
+            const rpt2_ok = !is_soa and (mat.rows % 32) == 0;
+            const rpt2_opt: ?hal.KernelDesc = if (rpt2_ok and mat.blk_k == 0) switch (mat.uniform_cid) {
+                5 => k.gemv_p3tri_c5_sk8_m1_rpt2,
+                6 => k.gemv_p3tri_c6_sk8_m1_rpt2,
+                17 => k.gemv_p3tri_c17_sk8_m1_rpt2,
+                18 => k.gemv_p3tri_c18_sk8_m1_rpt2,
                 else => null,
-            } else if (!is_soa and mat.blk_k == 64) switch (mat.uniform_cid) {
-                6 => if (k.gemv_p3tri_exp64_c6_sk4_m1) |sk| .{ .kd = sk, .blk = 128 } else null,
-                17 => if (k.gemv_p3tri_exp64_c17_sk4_m1) |sk| .{ .kd = sk, .blk = 128 } else null,
+            } else if (rpt2_ok and mat.blk_k == 64) switch (mat.uniform_cid) {
+                6 => k.gemv_p3tri_exp64_c6_sk8_m1_rpt2,
+                17 => k.gemv_p3tri_exp64_c17_sk8_m1_rpt2,
                 else => null,
             } else null;
-            if (spec_opt) |sp| {
-                kd = sp.kd;
-                block = .{ sp.blk, 1, 1 };
+            if (rpt2_opt) |rk| {
+                kd = rk;
+                block = .{ 256, 1, 1 };
+                grid = .{ mat.rows / 32, 1, 1 };
             } else {
-                const sk4_opt = if (mat.blk_k == 64) k.gemv_p3tri_exp64_sk4_m1 else k.gemv_p3tri_sk4_m1;
-                const sk8_opt = if (mat.blk_k == 64) k.gemv_p3tri_exp64_sk8_m1 else k.gemv_p3tri_sk8_m1;
-                // Derive split-K strictly from detected CU count & grid_x (zero hardcoded GPU constants):
-                // silicon cold-DRAM sweep shows SK=4 wins on smaller/medium rows and blk_k=64;
-                // SK=8 wins once grid_x >= 10x CUs on blk_k=0 (e.g., mlp.gate/up).
-                if (prefer_sk8 and sk8_opt != null and mat.blk_k == 0) {
-                    kd = sk8_opt.?;
-                    block = .{ 256, 1, 1 };
-                } else if (sk4_opt) |sk4_k| {
-                    kd = sk4_k;
-                    block = .{ 128, 1, 1 };
+                const spec_opt: ?struct { kd: hal.KernelDesc, blk: u32 } = if (!is_soa and mat.blk_k == 0) switch (mat.uniform_cid) {
+                    5 => if (prefer_sk8 and k.gemv_p3tri_c5_sk8_m1 != null) .{ .kd = k.gemv_p3tri_c5_sk8_m1.?, .blk = 256 } else null,
+                    6 => if (k.gemv_p3tri_c6_sk4_m1) |sk| .{ .kd = sk, .blk = 128 } else null,
+                    17 => if (k.gemv_p3tri_c17_sk4_m1) |sk| .{ .kd = sk, .blk = 128 } else null,
+                    18 => if (k.gemv_p3tri_c18_sk4_m1) |sk| .{ .kd = sk, .blk = 128 } else null,
+                    else => null,
+                } else if (!is_soa and mat.blk_k == 64) switch (mat.uniform_cid) {
+                    6 => if (k.gemv_p3tri_exp64_c6_sk4_m1) |sk| .{ .kd = sk, .blk = 128 } else null,
+                    17 => if (k.gemv_p3tri_exp64_c17_sk4_m1) |sk| .{ .kd = sk, .blk = 128 } else null,
+                    else => null,
+                } else null;
+                if (spec_opt) |sp| {
+                    kd = sp.kd;
+                    block = .{ sp.blk, 1, 1 };
                 } else {
-                    kd = sk8_opt.?;
-                    block = .{ 256, 1, 1 };
+                    const sk4_opt = if (mat.blk_k == 64) k.gemv_p3tri_exp64_sk4_m1 else k.gemv_p3tri_sk4_m1;
+                    const sk8_opt = if (mat.blk_k == 64) k.gemv_p3tri_exp64_sk8_m1 else k.gemv_p3tri_sk8_m1;
+                    // Derive split-K strictly from detected CU count & grid_x (zero hardcoded GPU constants):
+                    // silicon cold-DRAM sweep shows SK=4 wins on smaller/medium rows and blk_k=64;
+                    // SK=8 wins once grid_x >= 10x CUs on blk_k=0 (e.g., mlp.gate/up).
+                    if (prefer_sk8 and sk8_opt != null and mat.blk_k == 0) {
+                        kd = sk8_opt.?;
+                        block = .{ 256, 1, 1 };
+                    } else if (sk4_opt) |sk4_k| {
+                        kd = sk4_k;
+                        block = .{ 128, 1, 1 };
+                    } else {
+                        kd = sk8_opt.?;
+                        block = .{ 256, 1, 1 };
+                    }
                 }
+                grid = .{ grid_x, 1, 1 };
             }
-            grid = .{ grid_x, 1, 1 };
         } else if (p3tri_gemv_ok and mc >= 2 and mc <= 15 and
             ((mat.blk_k == 0 and (k.gemv_p3tri_sk4_m4 != null or k.gemv_p3tri_sk4_m8 != null)) or
                 (mat.blk_k == 64 and (k.gemv_p3tri_exp64_sk4_m4 != null or k.gemv_p3tri_exp64_sk4_m8 != null or

@@ -10,6 +10,7 @@
 #include "hix2_kir_mma.h"
 #include "hix2_kir_reduce.h"
 #include "hix2_wmma.h"
+#include "hix2_fwht.h"
 #include "../quant/hix2_fq4_quant_util.h"
 
 namespace {
@@ -1683,5 +1684,319 @@ void hix2_glimmer_pack_aux_f16(Hix2GlimmerPackAuxArgs a) {
         for (uint32_t i = tid; i < n_u32; i += 256u) {
             d2[i] = s2[i];
         }
+    }
+}
+
+namespace {
+__device__ __forceinline__ void glimmer_unpack_h2x2(uint2 pk, float out[4]) {
+    out[0] = hix2_h_bits2f(static_cast<uint16_t>(pk.x & 0xFFFFu));
+    out[1] = hix2_h_bits2f(static_cast<uint16_t>(pk.x >> 16));
+    out[2] = hix2_h_bits2f(static_cast<uint16_t>(pk.y & 0xFFFFu));
+    out[3] = hix2_h_bits2f(static_cast<uint16_t>(pk.y >> 16));
+}
+} // namespace
+
+// ---------------------------------------------------------------------------
+// 14. Fused HI2 v7 (FWHT-128 + Rademacher) RMSNorm -> INT8 (1-pass rotated LDS, H <= 8192)
+//     Grid: (m_tokens, 1, 1), Block: (256, 1, 1).
+//     Reuses Hix2GlimmerRmsNormQuantArgs: pad = seed, out_gsum_va = 0 (unused).
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256)
+void hix2_glimmer_rmsnorm_fwht_quant_i8(Hix2GlimmerRmsNormQuantArgs a) {
+    const uint32_t t = static_cast<uint32_t>(blockIdx.x);
+    if (t >= a.m_tokens || a.hidden == 0u || (a.hidden & 127u) != 0u || a.hidden > 8192u) return;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n_tiles = a.hidden >> 7;
+    const uint32_t seed = a.pad;
+    const uint64_t off = static_cast<uint64_t>(t) * a.hidden;
+
+    G_CPTR(uint16_t) __restrict__ x = reinterpret_cast<G_CPTR(uint16_t)>(a.x_va) + off;
+    G_CPTR(float) __restrict__ w = reinterpret_cast<G_CPTR(float)>(a.w_va);
+    G_PTR(int8_t) __restrict__ out_i8 = reinterpret_cast<G_PTR(int8_t)>(a.out_i8_va) + off;
+    G_PTR(float) __restrict__ out_sc = reinterpret_cast<G_PTR(float)>(a.out_sc_va);
+
+    __shared__ float s_sum[8];
+    __shared__ float s_max[8];
+    __shared__ float s_rot[8192];
+
+    // Pass 1: RMS sum of squares
+    float sq = 0.0f;
+    const uint32_t n_u4 = a.hidden >> 3;
+    G_CPTR(uint4) __restrict__ x4 = reinterpret_cast<G_CPTR(uint4)>(x);
+    for (uint32_t i = tid; i < n_u4; i += 256u) {
+        float xv[8];
+        hix2_kir::fq4_unpack_8_f16(x4[i], xv);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sq += xv[j] * xv[j];
+    }
+    const float inv_rms = rsqrtf(hix2_kir::block_sum_f32<256>(sq, tid, s_sum) / static_cast<float>(a.hidden) + a.eps);
+
+    // Pass 2: norm -> f16 round -> Rademacher -> FWHT-128 -> store rotated floats in LDS
+    float am = 0.0f;
+    for (uint32_t ti = wave; ti < n_tiles; ti += 8u) {
+        const uint32_t bc = (ti << 7) + (lane << 2);
+        const uint2 xv_pk = *reinterpret_cast<G_CPTR(uint2)>(x + bc);
+        float xv[4];
+        glimmer_unpack_h2x2(xv_pk, xv);
+        float wv[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        if (w != nullptr) {
+            const float4 w4 = *reinterpret_cast<G_CPTR(float4)>(w + bc);
+            wv[0] = w4.x; wv[1] = w4.y; wv[2] = w4.z; wv[3] = w4.w;
+        }
+        float rv[4];
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const float y = hix2_round_f16_f(xv[i] * inv_rms * wv[i]);
+            rv[i] = hix2_xor_sign(y, hix2_pw_sbit(seed, bc + i));
+        }
+        hix2_fwht128_wave32_regs(rv, lane);
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            s_rot[bc + i] = rv[i];
+            am = fmaxf(am, fabsf(rv[i]));
+        }
+    }
+
+    const float w_mx = hix2_kir::wave_max_f32(am);
+    if (lane == 0u) s_max[wave] = w_mx;
+    hix2_kir::kir_lds_barrier();
+    float tok_am = s_max[0];
+    #pragma unroll
+    for (int i = 1; i < 8; ++i) tok_am = fmaxf(tok_am, s_max[i]);
+    const float inv_sc = (tok_am > 0.0f) ? (127.0f * __builtin_amdgcn_rcpf(tok_am)) : 0.0f;
+    if (tid == 0u) out_sc[t] = tok_am * (1.0f / 127.0f);
+
+    for (uint32_t ti = wave; ti < n_tiles; ti += 8u) {
+        const uint32_t bc = (ti << 7) + (lane << 2);
+        *reinterpret_cast<G_PTR(uint32_t)>(out_i8 + bc) =
+            hix2_pack_i8x4_from_f(s_rot[bc + 0u], s_rot[bc + 1u], s_rot[bc + 2u], s_rot[bc + 3u], inv_sc);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 15. Fused Post-Add Residual + Next RMSNorm + FWHT-128 -> INT8 (H <= 8192)
+//     Grid: (m_tokens, 1, 1), Block: (256, 1, 1).
+//     Reuses Hix2GlimmerPostAddRmsNormQuantArgs: out_gsum_va carries seed.
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256)
+void hix2_glimmer_post_add_rmsnorm_fwht_quant_i8(Hix2GlimmerPostAddRmsNormQuantArgs a) {
+    const uint32_t t = static_cast<uint32_t>(blockIdx.x);
+    if (t >= a.m_tokens || a.hidden == 0u || (a.hidden & 127u) != 0u || a.hidden > 8192u) return;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n_tiles = a.hidden >> 7;
+    const uint32_t n_u4 = a.hidden >> 3;
+    const uint32_t seed = static_cast<uint32_t>(a.out_gsum_va);
+    const uint64_t off = static_cast<uint64_t>(t) * a.hidden;
+
+    G_CPTR(uint4) __restrict__ x4 = reinterpret_cast<G_CPTR(uint4)>(reinterpret_cast<G_CPTR(uint16_t)>(a.x_va) + off);
+    G_PTR(uint4) __restrict__ r4 = reinterpret_cast<G_PTR(uint4)>(reinterpret_cast<G_PTR(uint16_t)>(a.resid_va) + off);
+    G_CPTR(float4) __restrict__ wp4 = reinterpret_cast<G_CPTR(float4)>(a.w_post_va);
+    G_CPTR(float) __restrict__ wn = reinterpret_cast<G_CPTR(float)>(a.w_next_va);
+    G_PTR(int8_t) __restrict__ out_i8 = reinterpret_cast<G_PTR(int8_t)>(a.out_i8_va) + off;
+    G_PTR(float) __restrict__ out_sc = reinterpret_cast<G_PTR(float)>(a.out_sc_va);
+
+    __shared__ float s_sum[8];
+    __shared__ float s_max[8];
+    __shared__ float s_rot[8192];
+
+    float sq1 = 0.0f;
+    for (uint32_t i = tid; i < n_u4; i += 256u) {
+        float xv[8];
+        hix2_kir::fq4_unpack_8_f16(x4[i], xv);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sq1 += xv[j] * xv[j];
+    }
+    const float inv1 = rsqrtf(hix2_kir::block_sum_f32<256>(sq1, tid, s_sum) / static_cast<float>(a.hidden) + a.eps_post);
+
+    float sq2 = 0.0f;
+    for (uint32_t i = tid; i < n_u4; i += 256u) {
+        float xv[8], rv[8], wpv[8];
+        hix2_kir::fq4_unpack_8_f16(x4[i], xv);
+        hix2_kir::fq4_unpack_8_f16(r4[i], rv);
+        glimmer_load_w8(wp4, i, wpv);
+        uint32_t pk[4];
+        const uint32_t base_col = i << 3;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float y0 = hix2_round_f16_f(xv[j * 2 + 0] * inv1 * wpv[j * 2 + 0] + rv[j * 2 + 0]);
+            const float y1 = hix2_round_f16_f(xv[j * 2 + 1] * inv1 * wpv[j * 2 + 1] + rv[j * 2 + 1]);
+            pk[j] = hix2_kir::pack_h2_bits_rn(y0, y1);
+            s_rot[base_col + static_cast<uint32_t>(j * 2 + 0)] = y0;
+            s_rot[base_col + static_cast<uint32_t>(j * 2 + 1)] = y1;
+            sq2 += y0 * y0 + y1 * y1;
+        }
+        r4[i] = make_uint4(pk[0], pk[1], pk[2], pk[3]);
+    }
+    const float inv2 = rsqrtf(hix2_kir::block_sum_f32<256>(sq2, tid, s_sum) / static_cast<float>(a.hidden) + a.eps_next);
+    hix2_kir::kir_lds_barrier();
+
+    float am = 0.0f;
+    for (uint32_t ti = wave; ti < n_tiles; ti += 8u) {
+        const uint32_t bc = (ti << 7) + (lane << 2);
+        float rv[4];
+        float wv[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        if (wn != nullptr) {
+            const float4 w4 = *reinterpret_cast<G_CPTR(float4)>(wn + bc);
+            wv[0] = w4.x; wv[1] = w4.y; wv[2] = w4.z; wv[3] = w4.w;
+        }
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const float y = hix2_round_f16_f(s_rot[bc + i] * inv2 * wv[i]);
+            rv[i] = hix2_xor_sign(y, hix2_pw_sbit(seed, bc + i));
+        }
+        hix2_fwht128_wave32_regs(rv, lane);
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            s_rot[bc + i] = rv[i];
+            am = fmaxf(am, fabsf(rv[i]));
+        }
+    }
+
+    const float w_mx = hix2_kir::wave_max_f32(am);
+    if (lane == 0u) s_max[wave] = w_mx;
+    hix2_kir::kir_lds_barrier();
+    float tok_am = s_max[0];
+    #pragma unroll
+    for (int i = 1; i < 8; ++i) tok_am = fmaxf(tok_am, s_max[i]);
+    const float inv_sc = (tok_am > 0.0f) ? (127.0f * __builtin_amdgcn_rcpf(tok_am)) : 0.0f;
+    if (tid == 0u) out_sc[t] = tok_am * (1.0f / 127.0f);
+
+    for (uint32_t ti = wave; ti < n_tiles; ti += 8u) {
+        const uint32_t bc = (ti << 7) + (lane << 2);
+        *reinterpret_cast<G_PTR(uint32_t)>(out_i8 + bc) =
+            hix2_pack_i8x4_from_f(s_rot[bc + 0u], s_rot[bc + 1u], s_rot[bc + 2u], s_rot[bc + 3u], inv_sc);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 16. Fused SwiGLU + Outlier Strip (8-col capture only!) + FWHT-128 -> INT8
+//     Grid: (m_tokens, 1, 1), Block: (1024, 1, 1) (32 waves).
+//     1-pass register-resident fast path for hidden <= 20480 (160 tiles <= 5 tiles/wave).
+//     Eliminates swiglu + strip_outliers + fwht_quant_i8 (3 launches -> 1, zero 80 KB round-trip).
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(1024)
+void hix2_glimmer_swiglu_strip_fwht_quant_i8(Hix2GlimmerSwigluFwhtArgs a) {
+    const uint32_t t = static_cast<uint32_t>(blockIdx.x);
+    if (t >= a.m_tokens || a.hidden == 0u || (a.hidden & 127u) != 0u || a.k_out > 8u) return;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n_tiles = a.hidden >> 7;
+    const uint64_t off = static_cast<uint64_t>(t) * a.hidden;
+
+    G_CPTR(uint16_t) __restrict__ gp = reinterpret_cast<G_CPTR(uint16_t)>(a.gate_va) + off;
+    G_CPTR(uint16_t) __restrict__ up = reinterpret_cast<G_CPTR(uint16_t)>(a.up_va) + off;
+    G_PTR(int8_t) __restrict__ out_i8 = reinterpret_cast<G_PTR(int8_t)>(a.out_i8_va) + off;
+    G_PTR(float) __restrict__ out_sc = reinterpret_cast<G_PTR(float)>(a.out_sc_va);
+    G_PTR(uint16_t) __restrict__ out_raw = (a.out_raw_va != 0ull) ? (reinterpret_cast<G_PTR(uint16_t)>(a.out_raw_va) + off) : nullptr;
+    G_CPTR(uint16_t) __restrict__ out_idx = reinterpret_cast<G_CPTR(uint16_t)>(a.out_idx_va);
+
+    __shared__ uint16_t s_oi[8];
+    __shared__ float s_max[32];
+    const uint32_t k_out = (out_idx != nullptr) ? a.k_out : 0u;
+    if (tid < k_out) {
+        const uint32_t col = static_cast<uint32_t>(out_idx[tid]);
+        s_oi[tid] = static_cast<uint16_t>(col);
+        if (out_raw != nullptr && col < a.hidden) {
+            const float g = hix2_h_bits2f(gp[col]);
+            const float u = hix2_h_bits2f(up[col]);
+            const float y = hix2_round_f16_f((g * glimmer_sigmoid_f32(g)) * u);
+            out_raw[col] = static_cast<uint16_t>(hix2_kir::pack_h2_bits_rn(y, 0.0f) & 0xFFFFu);
+        }
+    }
+    hix2_kir::kir_lds_barrier();
+
+    uint32_t oi_u[8];
+    #pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        oi_u[j] = (j < k_out) ? static_cast<uint32_t>(s_oi[j]) : 0xFFFFFFFFu;
+    }
+
+    auto compute_tile = [&](uint32_t ti, float (&rv)[4]) __attribute__((always_inline)) {
+        const uint32_t bc = (ti << 7) + (lane << 2);
+        const uint2 gv_pk = *reinterpret_cast<G_CPTR(uint2)>(gp + bc);
+        const uint2 uv_pk = *reinterpret_cast<G_CPTR(uint2)>(up + bc);
+        float gv[4], uv[4];
+        glimmer_unpack_h2x2(gv_pk, gv);
+        glimmer_unpack_h2x2(uv_pk, uv);
+        bool tile_has_o = false;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            if ((oi_u[j] >> 7) == ti) tile_has_o = true;
+        }
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t col = bc + i;
+            float y = hix2_round_f16_f((gv[i] * glimmer_sigmoid_f32(gv[i])) * uv[i]);
+            if (tile_has_o) {
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    if (col == oi_u[j]) y = 0.0f;
+                }
+            }
+            rv[i] = hix2_xor_sign(y, hix2_pw_sbit(a.seed, col));
+        }
+        hix2_fwht128_wave32_regs(rv, lane);
+    };
+
+    float am = 0.0f;
+    if (n_tiles <= 160u) {
+        float regs[5][4];
+        #pragma unroll
+        for (uint32_t p = 0u; p < 5u; ++p) {
+            const uint32_t ti = wave + p * 32u;
+            if (ti < n_tiles) {
+                compute_tile(ti, regs[p]);
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) am = fmaxf(am, fabsf(regs[p][i]));
+            }
+        }
+        const float w_mx = hix2_kir::wave_max_f32(am);
+        if (lane == 0u) s_max[wave] = w_mx;
+        hix2_kir::kir_lds_barrier();
+        float tok_am = s_max[0];
+        #pragma unroll
+        for (int i = 1; i < 32; ++i) tok_am = fmaxf(tok_am, s_max[i]);
+        const float inv_sc = (tok_am > 0.0f) ? (127.0f * __builtin_amdgcn_rcpf(tok_am)) : 0.0f;
+        if (tid == 0u) out_sc[t] = tok_am * (1.0f / 127.0f);
+        #pragma unroll
+        for (uint32_t p = 0u; p < 5u; ++p) {
+            const uint32_t ti = wave + p * 32u;
+            if (ti < n_tiles) {
+                const uint32_t bc = (ti << 7) + (lane << 2);
+                *reinterpret_cast<G_PTR(uint32_t)>(out_i8 + bc) =
+                    hix2_pack_i8x4_from_f(regs[p][0], regs[p][1], regs[p][2], regs[p][3], inv_sc);
+            }
+        }
+        return;
+    }
+
+    for (uint32_t ti = wave; ti < n_tiles; ti += 32u) {
+        float rv[4];
+        compute_tile(ti, rv);
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) am = fmaxf(am, fabsf(rv[i]));
+    }
+    const float w_mx = hix2_kir::wave_max_f32(am);
+    if (lane == 0u) s_max[wave] = w_mx;
+    hix2_kir::kir_lds_barrier();
+    float tok_am = s_max[0];
+    #pragma unroll
+    for (int i = 1; i < 32; ++i) tok_am = fmaxf(tok_am, s_max[i]);
+    const float inv_sc = (tok_am > 0.0f) ? (127.0f * __builtin_amdgcn_rcpf(tok_am)) : 0.0f;
+    if (tid == 0u) out_sc[t] = tok_am * (1.0f / 127.0f);
+    for (uint32_t ti = wave; ti < n_tiles; ti += 32u) {
+        const uint32_t bc = (ti << 7) + (lane << 2);
+        float rv[4];
+        compute_tile(ti, rv);
+        *reinterpret_cast<G_PTR(uint32_t)>(out_i8 + bc) =
+            hix2_pack_i8x4_from_f(rv[0], rv[1], rv[2], rv[3], inv_sc);
     }
 }

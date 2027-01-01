@@ -1410,6 +1410,48 @@ fn buildAllHipModulesForArch(
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
         .{
+            .name = "hix2_v7_gemv_p3tri_c5_sk8_m1_rpt2",
+            .max_vgprs = if (is_rdna3) "84" else "72",
+            .max_sgprs = "48",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v7_gemv_p3tri_c6_sk8_m1_rpt2",
+            .max_vgprs = if (is_rdna3) "88" else "72",
+            .max_sgprs = "48",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v7_gemv_p3tri_c17_sk8_m1_rpt2",
+            .max_vgprs = "76",
+            .max_sgprs = "48",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v7_gemv_p3tri_c18_sk8_m1_rpt2",
+            .max_vgprs = if (is_rdna3) "88" else "72",
+            .max_sgprs = "48",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v7_gemv_p3tri_exp64_c6_sk8_m1_rpt2",
+            .max_vgprs = "64",
+            .max_sgprs = "48",
+            .require_insns = &.{DOT4_I8},
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
+            .name = "hix2_v7_gemv_p3tri_exp64_c17_sk8_m1_rpt2",
+            .max_vgprs = "84",
+            .max_sgprs = "48",
+            .require_insns = &.{ "v_perm_b32", DOT4_I8 },
+            .forbid_insns = &.{"flat_load_|flat_store_"},
+        },
+        .{
             .name = "hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32",
             .max_vgprs = "112",
             .max_sgprs = "104",
@@ -1739,6 +1781,9 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_glimmer_rmsnorm_quant_fq4", .max_vgprs = "64", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
         .{ .name = "hix2_glimmer_post_add_rmsnorm_quant_fq4", .max_vgprs = "80", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
         .{ .name = "hix2_glimmer_swiglu_quant_fq4", .max_vgprs = "80", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_glimmer_rmsnorm_fwht_quant_i8", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_glimmer_post_add_rmsnorm_fwht_quant_i8", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_glimmer_swiglu_strip_fwht_quant_i8", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_glimmer_pack_aux_f16", .max_vgprs = "32", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
     });
 

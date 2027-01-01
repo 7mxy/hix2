@@ -1596,6 +1596,15 @@ pub const Runner = struct {
         return false;
     }
 
+    fn canFuseHi2V7Act(self: *const Runner, mat: types.Mat, max_cols: u32, allow_outliers: bool) bool {
+        if (self.k.is_metal or self.k.hi2_v7 == null) return false;
+        if (mat != .hi2v7) return false;
+        const v7 = mat.hi2v7;
+        return v7.rot_in == 128 and v7.col_off == 0 and v7.inv_col_scale_va == 0 and
+            (v7.cols & 127) == 0 and v7.cols <= max_cols and
+            (allow_outliers or v7.k_out == 0);
+    }
+
     pub fn canShareActivationQuant(a: types.Mat, b: types.Mat) bool {
         if (@as(std.meta.Tag(types.Mat), a) != @as(std.meta.Tag(types.Mat), b)) return false;
         return switch (a) {
@@ -1974,6 +1983,28 @@ pub const Runner = struct {
                     // Overlap draft-only FP16 RMSNorm (reads h_resid, writes h_norm[V..]) with fq4_multi4.
                     try self.submitKernel(self.k.rmsnorm, .{ op.draft_len, 1, 1 }, .{ 256, 1, 1 }, &d_rn, .{ .barrier = false });
                 }
+            } else if (!layer_has_qkv_lora and self.k.rmsnorm_fwht_quant_i8 != null and
+                self.canFuseHi2V7Act(lw.q_proj, 8192, false) and
+                canShareActivationQuant(lw.q_proj, lw.k_proj) and
+                canShareActivationQuant(lw.k_proj, lw.v_proj) and
+                canShareActivationQuant(lw.v_proj, lw.gate_proj))
+            {
+                const rn_fwht = abi.Hix2GlimmerRmsNormQuantArgs{
+                    .x_va = self.scratch.h_resid.va,
+                    .w_va = lw.input_norm_va,
+                    .out_i8_va = self.scratch.act_i8.va,
+                    .out_sc_va = self.scratch.act_sc.va,
+                    .out_gsum_va = 0,
+                    .m_tokens = m_tokens,
+                    .hidden = H,
+                    .eps = mc.rms_norm_eps,
+                    .pad = lw.q_proj.hi2v7.col_seed,
+                };
+                try self.submitKernel(self.k.rmsnorm_fwht_quant_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &rn_fwht, .{ .barrier = true });
+                try self.launchMatPreQuanted(lw.q_proj, self.scratch.h_norm.va, self.scratch.q_buf.va, m_tokens, false, .{ .barrier = true });
+                try self.launchMatPreQuanted(lw.k_proj, self.scratch.h_norm.va, self.scratch.k_buf.va, m_tokens, false, .{ .barrier = false });
+                try self.launchMatPreQuanted(lw.v_proj, self.scratch.h_norm.va, self.scratch.v_buf.va, m_tokens, false, .{ .barrier = false });
+                try self.launchMatPreQuanted(lw.gate_proj, self.scratch.h_norm.va, self.scratch.attn_gate.va, m_tokens, false, .{ .barrier = false });
             } else {
                 const in_rn = abi.Hix2GlimmerRmsNormArgs{
                     .x_va = self.scratch.h_resid.va,
@@ -2349,6 +2380,27 @@ pub const Runner = struct {
                     try self.launchMatPreQuanted(lw.mlp_gate, self.scratch.h_norm.va, self.scratch.mlp_gate.va, m_tokens, false, .{ .barrier = true });
                     try self.launchMatPreQuanted(lw.mlp_up, self.scratch.h_norm.va, self.scratch.mlp_up.va, m_tokens, false, .{ .barrier = false });
                 }
+            } else if (self.k.post_add_rmsnorm_fwht_quant_i8 != null and
+                !fuse_fitq2_dual and
+                self.canFuseHi2V7Act(lw.mlp_gate, 8192, false) and
+                canShareActivationQuant(lw.mlp_gate, lw.mlp_up))
+            {
+                const pa_fwht = abi.Hix2GlimmerPostAddRmsNormQuantArgs{
+                    .x_va = self.scratch.ffn_out.va,
+                    .w_post_va = lw.post_attn_norm_va,
+                    .resid_va = self.scratch.h_resid.va,
+                    .w_next_va = lw.pre_ffn_norm_va,
+                    .out_i8_va = self.scratch.act_i8.va,
+                    .out_sc_va = self.scratch.act_sc.va,
+                    .out_gsum_va = @as(u64, lw.mlp_gate.hi2v7.col_seed),
+                    .m_tokens = m_tokens,
+                    .hidden = H,
+                    .eps_post = mc.post_norm_eps,
+                    .eps_next = mc.rms_norm_eps,
+                };
+                try self.submitKernel(self.k.post_add_rmsnorm_fwht_quant_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &pa_fwht, .{ .barrier = true });
+                try self.launchMatPreQuanted(lw.mlp_gate, self.scratch.h_norm.va, self.scratch.mlp_gate.va, m_tokens, false, .{ .barrier = true });
+                try self.launchMatPreQuanted(lw.mlp_up, self.scratch.h_norm.va, self.scratch.mlp_up.va, m_tokens, false, .{ .barrier = false });
             } else {
                 const pa_fused = abi.Hix2GlimmerPostAddRmsNormArgs{
                     .x_va = self.scratch.ffn_out.va,
@@ -2408,6 +2460,26 @@ pub const Runner = struct {
                 };
                 try self.submitKernel(self.k.swiglu_quant_fq4, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &sgq, .{ .barrier = true });
                 try self.launchMatPreQuanted(lw.mlp_down, self.scratch.mlp_hid.va, self.scratch.ffn_out.va, m_tokens, false, .{ .barrier = true });
+            } else if (self.k.swiglu_strip_fwht_quant_i8 != null and
+                self.canFuseHi2V7Act(lw.mlp_down, 20480, true) and
+                lw.mlp_down.hi2v7.k_out <= 8 and
+                (lw.mlp_down.hi2v7.k_out == 0 or (self.scratch.hi2v7_x_clean.va != 0 and lw.mlp_down.hi2v7.out_idx_va != 0)))
+            {
+                const down_v7 = lw.mlp_down.hi2v7;
+                const sw_fwht = abi.Hix2GlimmerSwigluFwhtArgs{
+                    .gate_va = self.scratch.mlp_gate.va,
+                    .up_va = self.scratch.mlp_up.va,
+                    .out_i8_va = self.scratch.act_i8.va,
+                    .out_sc_va = self.scratch.act_sc.va,
+                    .out_raw_va = if (down_v7.k_out > 0) self.scratch.hi2v7_x_clean.va else 0,
+                    .out_idx_va = down_v7.out_idx_va,
+                    .m_tokens = m_tokens,
+                    .hidden = I,
+                    .k_out = down_v7.k_out,
+                    .seed = down_v7.col_seed,
+                };
+                try self.submitKernel(self.k.swiglu_strip_fwht_quant_i8.?, .{ m_tokens, 1, 1 }, .{ 1024, 1, 1 }, &sw_fwht, .{ .barrier = true });
+                try self.launchMatPreQuanted(lw.mlp_down, self.scratch.hi2v7_x_clean.va, self.scratch.ffn_out.va, m_tokens, false, .{ .barrier = true });
             } else {
                 const n_mlp: u64 = @as(u64, m_tokens) * I;
                 const sg = abi.Hix2GlimmerSwigluArgs{
@@ -2472,6 +2544,22 @@ pub const Runner = struct {
                     .pad = 0,
                 };
                 try self.submitKernel(self.k.rmsnorm_quant_fq4, .{ n_rows, 1, 1 }, .{ 256, 1, 1 }, &fnq, .{ .barrier = true });
+                try self.launchMatPreQuanted(self.w.lm_head, self.scratch.h_norm.va, dst_logits_va, n_rows, true, .{ .barrier = true });
+            } else if (self.k.rmsnorm_fwht_quant_i8 != null and
+                self.canFuseHi2V7Act(self.w.lm_head, 8192, false))
+            {
+                const fn_fwht = abi.Hix2GlimmerRmsNormQuantArgs{
+                    .x_va = src_va,
+                    .w_va = self.w.final_norm_va,
+                    .out_i8_va = self.scratch.act_i8.va,
+                    .out_sc_va = self.scratch.act_sc.va,
+                    .out_gsum_va = 0,
+                    .m_tokens = n_rows,
+                    .hidden = H,
+                    .eps = mc.rms_norm_eps,
+                    .pad = self.w.lm_head.hi2v7.col_seed,
+                };
+                try self.submitKernel(self.k.rmsnorm_fwht_quant_i8.?, .{ n_rows, 1, 1 }, .{ 256, 1, 1 }, &fn_fwht, .{ .barrier = true });
                 try self.launchMatPreQuanted(self.w.lm_head, self.scratch.h_norm.va, dst_logits_va, n_rows, true, .{ .barrier = true });
             } else {
                 const fn_rn = abi.Hix2GlimmerRmsNormArgs{

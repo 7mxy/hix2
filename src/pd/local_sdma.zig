@@ -1,6 +1,12 @@
 const std = @import("std");
 const hal = @import("../hal/hal.zig");
-const sdma = @import("../hal/sdma.zig");
+pub const transport = @import("transport.zig");
+
+/// Transport identifier for this intra-node SDMA PD backend.
+pub const transport_kind: transport.PdTransportKind = .local_sdma;
+
+/// Shared segment type alias (layout-identical to `hal.SdmaCopySeg`).
+pub const PdSegment = transport.PdSegment;
 
 /// Default cold-prompt token threshold for intra-node SDMA PD routing.
 /// Prompts shorter than this (or with warm Decode radix hits) stay on Decode.
@@ -107,43 +113,12 @@ pub const PeerArenaPair = struct {
 };
 
 /// Appends `(dst_va, src_va, nbytes)` to `segs`, coalescing adjacent ranges via
-/// `hal.sdma.appendCoalescedSeg`.
-pub fn appendSeg(
-    segs: *std.ArrayList(hal.SdmaCopySeg),
-    allocator: std.mem.Allocator,
-    dst_va: u64,
-    src_va: u64,
-    nbytes: u64,
-) hal.Error!void {
-    return sdma.appendCoalescedSeg(segs, allocator, dst_va, src_va, nbytes);
-}
+/// `pd.transport.appendCoalescedSeg`.
+pub const appendSeg = transport.appendCoalescedSeg;
 
 /// Sorts disjoint copy segments by `src_va` and merges adjacent `(src_va, dst_va)`
-/// runs in place. Recovers full SDMA coalescing even when LIFO block free-lists
-/// hand out reversed or fragmented KV block mappings.
-pub fn sortAndCoalesceSegs(segs: *std.ArrayList(hal.SdmaCopySeg)) void {
-    const items = segs.items;
-    if (items.len < 2) return;
-    std.mem.sort(hal.SdmaCopySeg, items, {}, struct {
-        fn lessThan(_: void, a: hal.SdmaCopySeg, b: hal.SdmaCopySeg) bool {
-            return a.src_va < b.src_va;
-        }
-    }.lessThan);
-    var out_n: usize = 0;
-    for (items) |cur| {
-        if (cur.nbytes == 0) continue;
-        if (out_n > 0) {
-            const prev = &items[out_n - 1];
-            if (prev.src_va + prev.nbytes == cur.src_va and prev.dst_va + prev.nbytes == cur.dst_va) {
-                prev.nbytes += cur.nbytes;
-                continue;
-            }
-        }
-        items[out_n] = cur;
-        out_n += 1;
-    }
-    segs.items.len = out_n;
-}
+/// runs in place via `pd.transport.sortAndCoalesceSegs`.
+pub const sortAndCoalesceSegs = transport.sortAndCoalesceSegs;
 
 test "decideRoute keeps short, image, and warm-prefix prompts on Decode" {
     try std.testing.expectEqual(RouteTarget.decode_local, decideRoute(512, 1024, 0, false));

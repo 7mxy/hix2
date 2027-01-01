@@ -47,6 +47,7 @@ const df_weights = @import("../loader/dflash2_weights.zig");
 const qwen4_runner = @import("../model/qwen4/runner.zig");
 const qwen4_pd_local = @import("../model/qwen4/pd_local.zig");
 const local_sdma = @import("../pd/local_sdma.zig");
+const pd_transport = @import("../pd/transport.zig");
 const qwen4_types = @import("../model/qwen4/types.zig");
 const glp_runtime = @import("../model/glp_runtime.zig");
 const qwen4_e2e_test = @import("../model/qwen4/e2e_test.zig");
@@ -769,6 +770,7 @@ pub const CommonServeOpts = struct {
     pp_world: u32 = 1,
     pp_splits_csv: ?[]const u8 = null,
     pd_local: bool = false,
+    pd_transport: pd_transport.PdTransportKind = .auto,
     pd_threshold_tokens: ?u64 = null,
     gpu_ids: []const u32 = &.{0},
     gpu_mem_util: f64,

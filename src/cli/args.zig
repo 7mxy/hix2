@@ -15,6 +15,7 @@ const live_autotune = @import("../gpu/live_autotune.zig");
 const ppl = @import("../model/lfm3/ppl.zig");
 const cli_quality = @import("quality.zig");
 const cli_init_config = @import("init_config.zig");
+const pd_transport = @import("../pd/transport.zig");
 
 pub const MAX_ROUTER_WORKERS: usize = 64;
 
@@ -67,6 +68,7 @@ pub const CliConfig = struct {
     pp_world: u32 = 1,
     pp_splits_csv: ?[]const u8 = null,
     pd_local: bool = false,
+    pd_transport: pd_transport.PdTransportKind = .auto,
     pd_threshold_tokens: ?u64 = null,
     hsaco_dir_opt: ?[]const u8 = null,
     sdma_enabled: bool = false,
@@ -427,44 +429,44 @@ fn isKnownOption(s: []const u8) bool {
     const sp = splitFlagEq(s);
     if (std.mem.eql(u8, sp.flag, "--preset")) return true;
     const known = [_][]const u8{
-        "-h",                    "--help",                   "--model",
-        "--revision",            "--cache-dir",              "--hf-token",
-        "--offline",             "--tokenizer",              "--gpus",
-        "--tp",                  "--pp",                     "--pp-splits",
-        "--pd-local",            "--pd-threshold-tokens",    "--arch",
-        "--backend",             "--cpu-isa",                "--cpu-threads",
-        "--hsaco-dir",           "--sdma",                   "--no-sdma",
-        "--decode-qos",          "--p2p",                    "--p2p-cached",
-        "--wmma",                "--no-wmma",                "--host",
-        "--port",                "--served-model-name",      "--max-seq-len",
-        "--max-active-seqs",     "--kv-cache",               "--moe-act",
-        "--kv-resident",         "--kv-host-tokens",         "--kv-o1",
-        "--kv-o1-budget",        "--gpu-memory-utilization", "--ram-budget-mb",
-        "--moe-offload-pct",     "--spill-dir",              "--moe-ssd-cache",
-        "--nvme-offload",        "--speculator",             "--spec-suffix",
-        "--mtp-steps",           "--no-vision",              "--lm-head-i8",
-        "--spotlight",           "--spotlight-head",         "--allow-no-engram",
-        "--mtp-model",           "--dflash2-model",          "--draft-model",
-        "--solospec-adapter",    "--solospec-lossy-topk",    "--solospec-litetree",
-        "--solospec-block",      "--prune-safetensors",      "--iters",
-        "--ref",                 "--prefill-len",            "--prefill-chunk",
-        "--prefill-span",        "--approx-prefill",         "--golden-dir",
-        "--vision-golden-dir",   "--video-golden-dir",       "--audio-golden-dir",
-        "--speech-golden-dir",   "--profile",                "--autotune",
-        "--tune-cache-dir",      "--base",                   "--quant",
-        "--text",                "--max-tokens",             "--out",
-        "--target-bpw",          "--activation",             "--gate-tier",
-        "--bootstrap",           "--min-tokens",             "--steer-file",
-        "--steer-alpha",         "--steer-layers",           "--steer-allow-hook-mismatch",
-        "--capture-resid-dir",   "--host-embed",             "--no-host-embed",
-        "--host-vision",         "--no-host-vision",         "--expert-profile",
-        "--expert-profile-save", "--no-expert-profile-save", "--corpus",
-        "--moe-topk",            "--moe-token-alpha",        "--moe-adaptive-skip",
-        "--url",                 "--spotlight-url",          "--write",
-        "--force",               "--prompt",                 "--duration",
-        "--steps",               "--guidance",               "--seed",
-        "--scheduler",           "--format",                 "--codec",
-        "--encode-backend",
+        "-h",                          "--help",                "--model",
+        "--revision",                  "--cache-dir",           "--hf-token",
+        "--offline",                   "--tokenizer",           "--gpus",
+        "--tp",                        "--pp",                  "--pp-splits",
+        "--pd-local",                  "--pd-threshold-tokens", "--arch",
+        "--pd-transport",              "--backend",             "--cpu-isa",
+        "--cpu-threads",               "--hsaco-dir",           "--sdma",
+        "--no-sdma",                   "--decode-qos",          "--p2p",
+        "--p2p-cached",                "--wmma",                "--no-wmma",
+        "--host",                      "--port",                "--served-model-name",
+        "--max-seq-len",               "--max-active-seqs",     "--kv-cache",
+        "--moe-act",                   "--kv-resident",         "--kv-host-tokens",
+        "--kv-o1",                     "--kv-o1-budget",        "--gpu-memory-utilization",
+        "--ram-budget-mb",             "--moe-offload-pct",     "--spill-dir",
+        "--moe-ssd-cache",             "--nvme-offload",        "--speculator",
+        "--spec-suffix",               "--mtp-steps",           "--no-vision",
+        "--lm-head-i8",                "--spotlight",           "--spotlight-head",
+        "--allow-no-engram",           "--mtp-model",           "--dflash2-model",
+        "--draft-model",               "--solospec-adapter",    "--solospec-lossy-topk",
+        "--solospec-litetree",         "--solospec-block",      "--prune-safetensors",
+        "--iters",                     "--ref",                 "--prefill-len",
+        "--prefill-chunk",             "--prefill-span",        "--approx-prefill",
+        "--golden-dir",                "--vision-golden-dir",   "--video-golden-dir",
+        "--audio-golden-dir",          "--speech-golden-dir",   "--profile",
+        "--autotune",                  "--tune-cache-dir",      "--base",
+        "--quant",                     "--text",                "--max-tokens",
+        "--out",                       "--target-bpw",          "--activation",
+        "--gate-tier",                 "--bootstrap",           "--min-tokens",
+        "--steer-file",                "--steer-alpha",         "--steer-layers",
+        "--steer-allow-hook-mismatch", "--capture-resid-dir",   "--host-embed",
+        "--no-host-embed",             "--host-vision",         "--no-host-vision",
+        "--expert-profile",            "--expert-profile-save", "--no-expert-profile-save",
+        "--corpus",                    "--moe-topk",            "--moe-token-alpha",
+        "--moe-adaptive-skip",         "--url",                 "--spotlight-url",
+        "--write",                     "--force",               "--prompt",
+        "--duration",                  "--steps",               "--guidance",
+        "--seed",                      "--scheduler",           "--format",
+        "--codec",                     "--encode-backend",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -740,6 +742,22 @@ fn parseCommonOption(c: *CliConfig, arg: []const u8, arg_it: anytype, cli_model_
         c.pp_splits_csv = raw_sp;
     } else if (std.mem.eql(u8, sp.flag, "--pd-local")) {
         c.pd_local = true;
+    } else if (std.mem.eql(u8, sp.flag, "--pd-transport")) {
+        const raw_tr = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        c.pd_transport = pd_transport.PdTransportKind.parse(raw_tr) catch {
+            try out.print(
+                "Error: unknown --pd-transport '{s}' (expected auto, local-sdma, rdma-dmabuf, zcrx-dmabuf, homa, or tcp-uring)\n",
+                .{raw_tr},
+            );
+            return error.InvalidArgs;
+        };
+        if (c.pd_transport.isNetwork()) {
+            try out.print(
+                "Error: --pd-transport {s} is experimental / test-later (multi-node hardware pending) and is not yet implemented\n",
+                .{c.pd_transport.cliName()},
+            );
+            return error.InvalidArgs;
+        }
     } else if (std.mem.eql(u8, sp.flag, "--pd-threshold-tokens")) {
         const raw_thr = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         c.pd_threshold_tokens = std.fmt.parseInt(u64, raw_thr, 10) catch {
@@ -1686,6 +1704,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --pp <n>                          Pipeline parallel stages (TP = num_gpus / PP, default: 1)
             \\  --pp-splits <csv>                 Explicit per-stage layer counts (e.g. 14,13,13; default: auto-balanced)
             \\  --pd-local                        Single-instance SDMA PCIe PD (splits --gpus into 2x TP pairs; default: off)
+            \\  --pd-transport <mode>             PD transport: auto|local-sdma (qualified), rdma-dmabuf|zcrx-dmabuf|homa|tcp-uring (test-later)
             \\  --pd-threshold-tokens <N>         Cold prompt token threshold for --pd-local offload (default: 1024)
             \\  --arch <gfx...>                   Restrict runtime GPU arch selection
             \\  --backend <kfd|hip|metal|vulkan|cpu> HAL backend (default: metal on macOS, cpu on Windows, kfd on Linux)
@@ -1984,6 +2003,10 @@ pub fn resolveGpuList(c: *CliConfig, allocator: std.mem.Allocator, out: anytype)
         if (c.pd_local and !c.sdma_explicit) {
             c.sdma_enabled = true;
         }
+        if (!c.pd_local and c.pd_transport == .local_sdma) {
+            try out.print("Error: --pd-transport local-sdma requires --pd-local\n", .{});
+            return error.InvalidArgs;
+        }
     } else {
         if (c.tp_world_opt) |req_tp| {
             if (req_tp > 1) {
@@ -1997,6 +2020,10 @@ pub fn resolveGpuList(c: *CliConfig, allocator: std.mem.Allocator, out: anytype)
         }
         if (c.pd_local) {
             try out.print("Error: --pd-local requires explicit --gpus <id,id,...> (e.g. --gpus 0,1,2,3)\n", .{});
+            return error.InvalidArgs;
+        }
+        if (c.pd_transport == .local_sdma) {
+            try out.print("Error: --pd-transport local-sdma requires --pd-local and explicit --gpus <id,id,...>\n", .{});
             return error.InvalidArgs;
         }
         if (c.run_test_qwen4_tp or c.run_test_tp or c.run_test_p2p) {
@@ -3698,5 +3725,33 @@ test "applyArgs parses --pd-local and --pd-threshold-tokens and validates topolo
         try applyArgs(&c, &it, &dw);
         dw = std.Io.Writer.fixed(&discard_buf);
         try std.testing.expectError(error.InvalidArgs, resolveGpuList(&c, alloc, &dw));
+    }
+}
+
+test "applyArgs parses --pd-transport and fails loudly on test-later network modes" {
+    const alloc = std.testing.allocator;
+    var discard_buf: [1024]u8 = undefined;
+    var dw = std.Io.Writer.fixed(&discard_buf);
+
+    {
+        var c = CliConfig{};
+        var it = SliceArgIter{ .items = &.{ "serve", "/tmp/q4", "--gpus", "0,1,2,3", "--pd-local", "--pd-transport", "local-sdma" } };
+        try applyArgs(&c, &it, &dw);
+        const ids = try resolveGpuList(&c, alloc, &dw);
+        defer alloc.free(ids);
+        try std.testing.expectEqual(pd_transport.PdTransportKind.local_sdma, c.pd_transport);
+    }
+    {
+        var c = CliConfig{};
+        var it = SliceArgIter{ .items = &.{ "serve", "/tmp/q4", "--gpus", "0,1,2,3", "--pd-transport=local-sdma" } };
+        try applyArgs(&c, &it, &dw);
+        dw = std.Io.Writer.fixed(&discard_buf);
+        try std.testing.expectError(error.InvalidArgs, resolveGpuList(&c, alloc, &dw));
+    }
+    for (&[_][]const u8{ "rdma-dmabuf", "zcrx-dmabuf", "homa", "tcp-uring", "nixl" }) |mode| {
+        var c = CliConfig{};
+        var it = SliceArgIter{ .items = &.{ "serve", "/tmp/q4", "--gpus", "0,1,2,3", "--pd-local", "--pd-transport", mode } };
+        dw = std.Io.Writer.fixed(&discard_buf);
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c, &it, &dw));
     }
 }

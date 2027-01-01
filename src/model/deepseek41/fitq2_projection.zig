@@ -32,6 +32,31 @@ test "supportsOrderedVerifyRows preserves m<=8 default and unlocks m=2..16 when 
     try t.expect(!supportsOrderedVerifyRows(17, true));
 }
 
+// Plain8 scalar decode uses eight split-K waves. Each blockIdx.y owns
+// one token, so ordered verification can preserve that same reduction.
+fn plain8R8Grid(code: u32, k: u32, n: u32, tokens: u32, ordered: bool, available: bool) ?[3]u32 {
+    if (code != abi.HIX2_FITQ_CODE_V2_PLAIN8 or !available) return null;
+    if (tokens != 1 and !ordered) return null;
+    if (k < 512 or (k & 15) != 0 or (n & 15) != 0) return null;
+    return .{ (n + 7) / 8, tokens, 1 };
+}
+
+test "Plain8 ordered verification uses the scalar R8 grid for every token" {
+    const plain8 = abi.HIX2_FITQ_CODE_V2_PLAIN8;
+    try std.testing.expectEqual([3]u32{ 800, 1, 1 }, plain8R8Grid(plain8, 6144, 6400, 1, false, true).?);
+    for (2..17) |m| {
+        const rows: u32 = @intCast(m);
+        const ordered = supportsOrderedVerifyRows(rows, true);
+        try std.testing.expectEqual([3]u32{ 800, rows, 1 }, plain8R8Grid(plain8, 6144, 6400, rows, ordered, true).?);
+        try std.testing.expect(plain8R8Grid(plain8, 6144, 6400, rows, false, true) == null);
+    }
+    try std.testing.expect(plain8R8Grid(plain8, 6144, 6400, 8, true, false) == null);
+    try std.testing.expect(plain8R8Grid(plain8, 256, 6400, 8, true, true) == null);
+    try std.testing.expect(plain8R8Grid(plain8, 513, 6400, 8, true, true) == null);
+    try std.testing.expect(plain8R8Grid(plain8, 512, 6401, 8, true, true) == null);
+    try std.testing.expect(plain8R8Grid(abi.HIX2_FITQ_CODE_FQ4, 512, 6400, 8, true, true) == null);
+}
+
 pub fn multiRowGemv(kernels: fitq.Fitq2CodeKernels, tokens: u32, enabled: bool) ?hal.KernelDesc {
     if (!enabled or !kernels.has_m4_m8 or tokens < 2 or tokens > 8) return null;
     return if (tokens <= 4) kernels.gemv_a8_m4 else kernels.gemv_a8_m8;
@@ -542,11 +567,11 @@ pub const Projection = struct {
                 try submitTiles(device, q, kernel, gemv, n, k, false, if (self.reuse8 or dispatch == .reuse8) matmul.verify_reuse8 else null, self.desc.code == abi.HIX2_FITQ_CODE_V2_PLAIN8, if (self.grid24) matmul.verify_grid24 else null, opts);
             } else if (multi) |mk| {
                 try device.submitKernelEx(q, mk, .{ (n + 63) / 64, 1, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gemv), null, opts);
-            } else if (tokens == 1 and self.desc.code == abi.HIX2_FITQ_CODE_V2_PLAIN8 and k >= 512 and (k & 15) == 0 and (n & 15) == 0 and matmul.gemv_a8_r8_sk8 != null) {
+            } else if (plain8R8Grid(self.desc.code, k, n, tokens, ordered, matmul.gemv_a8_r8_sk8 != null)) |grid| {
                 try device.submitKernelEx(
                     q,
                     matmul.gemv_a8_r8_sk8.?,
-                    .{ (n + 7) / 8, 1, 1 },
+                    grid,
                     .{ 256, 1, 1 },
                     0,
                     std.mem.asBytes(&gemv),

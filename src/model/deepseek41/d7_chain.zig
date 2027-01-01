@@ -15,6 +15,7 @@
 //! `m_tokens > 8u`) and `dsv41_rkv_mla.hip` (`slot_m <= 8`).
 
 const std = @import("std");
+const suffix_recycle = @import("../../spec/suffix_recycle.zig");
 
 pub const MAX_BASE_DRAFT: usize = 7;
 pub const MAX_EXT_DRAFT: usize = 8;
@@ -44,6 +45,10 @@ pub const ChainCaps = struct {
     /// Minimum matching context tokens preceding `block1_drafts` before emitting
     /// a suffix continuation.
     min_match_len: usize = 3,
+    /// Optional line-number-prefix filter reused from `suffix_recycle` so coding
+    /// edits match tool-output history whose lines carry `12: ` / `42 | ` prefixes.
+    /// `null` preserves exact raw token matching.
+    line_prefix_filter: ?suffix_recycle.LinePrefixTokenFilter = null,
 };
 
 pub const ChainPlan = struct {
@@ -150,6 +155,167 @@ pub fn lookupSuffixExtension(
     return best_len;
 }
 
+/// Zero-allocation line-number-stripped suffix lookup over `history` (bounded by
+/// `MAX_SCAN_WINDOW` and `MAX_PROBE_CTX`). Reuses `suffix_recycle`'s line-prefix
+/// matcher and monotonicity check so coding-agent file edits preserve matches
+/// when tool outputs carry `12: ` / `  42 | ` / `123\t` line prefixes.
+///
+/// Only the host draft lookup skips prefixes; the caller's KV/history tokens
+/// remain untouched and target verification keeps outputs 100% lossless.
+pub fn lookupSuffixExtensionLineStripped(
+    history: []const u32,
+    anchor: u32,
+    block1_drafts: []const u32,
+    max_ext: usize,
+    min_match_len: usize,
+    filter: suffix_recycle.LinePrefixTokenFilter,
+    out_ext: []u32,
+) usize {
+    const cap = @min(max_ext, @min(out_ext.len, MAX_EXT_DRAFT));
+    if (cap == 0 or block1_drafts.len == 0 or min_match_len == 0) return 0;
+    if (history.len < min_match_len + 1) return 0;
+    if (history[history.len - 1] != anchor) return 0;
+
+    // Limit scan strictly to the trailing MAX_SCAN_WINDOW slice.
+    const scan_start: usize = if (history.len > MAX_SCAN_WINDOW)
+        history.len - MAX_SCAN_WINDOW
+    else
+        0;
+    const scan_slice = history[scan_start..];
+    if (filter.require_monotonic and !suffix_recycle.hasMonotonicLineNumberTokens(scan_slice, filter)) {
+        return lookupSuffixExtension(history, anchor, block1_drafts, max_ext, min_match_len, out_ext);
+    }
+
+    // Strip line-number prefixes from the bounded trailing query context ending
+    // immediately before `anchor` (up to `MAX_PROBE_CTX` normalized tokens).
+    var rev_query: [MAX_PROBE_CTX]u32 = undefined;
+    var q_len: usize = 0;
+    {
+        // Strip the current query tail ending at `history.len - 1` (before anchor).
+        var q_buf: [MAX_PROBE_CTX * 2]u32 = undefined;
+        const q_raw_start = if (scan_slice.len - 1 > q_buf.len) scan_slice.len - 1 - q_buf.len else 0;
+        const q_raw = scan_slice[q_raw_start .. scan_slice.len - 1];
+        var q_norm_len: usize = 0;
+        var at_bol = (q_raw_start == 0) or filter.is_newline(filter.ctx, scan_slice[q_raw_start - 1]);
+        var qi: usize = 0;
+        while (qi < q_raw.len) {
+            if (at_bol) {
+                if (suffix_recycle.matchLinePrefixTokenSpan(q_raw, qi, filter)) |sp| {
+                    qi += sp.len;
+                    at_bol = false;
+                    continue;
+                }
+            }
+            const tok = q_raw[qi];
+            if (q_norm_len < q_buf.len) {
+                q_buf[q_norm_len] = tok;
+                q_norm_len += 1;
+            } else {
+                std.mem.copyForwards(u32, q_buf[0 .. q_buf.len - 1], q_buf[1..q_buf.len]);
+                q_buf[q_buf.len - 1] = tok;
+            }
+            at_bol = filter.is_newline(filter.ctx, tok);
+            qi += 1;
+        }
+        q_len = @min(q_norm_len, MAX_PROBE_CTX);
+        for (0..q_len) |k| rev_query[k] = q_buf[q_norm_len - 1 - k];
+    }
+
+    // Stream forward across `scan_slice[0 .. scan_slice.len - 1]` skipping line
+    // prefixes while tracking a ring of the last `MAX_PROBE_CTX + 1` body tokens
+    // and matching `[anchor, block1_drafts...]` directly.
+    const b1_len = block1_drafts.len;
+    const end_exc = scan_slice.len - 1;
+    var best_matched: usize = min_match_len - 1;
+    var best_len: usize = 0;
+    var best_buf: [MAX_EXT_DRAFT]u32 = @splat(0);
+
+    var ctx_ring: [MAX_PROBE_CTX]u32 = undefined;
+    var ctx_count: usize = 0;
+    var ctx_head: usize = 0; // next write slot
+    var body_at_bol = true;
+    var idx: usize = 0;
+    while (idx < end_exc) {
+        if (body_at_bol) {
+            if (suffix_recycle.matchLinePrefixTokenSpan(scan_slice, idx, filter)) |sp| {
+                idx += sp.len;
+                body_at_bol = false;
+                continue;
+            }
+        }
+        const tok = scan_slice[idx];
+        if (tok == anchor) {
+            // Try matching `block1_drafts` starting right after `idx` (skipping prefixes).
+            var p = idx + 1;
+            var p_bol = filter.is_newline(filter.ctx, tok);
+            var b_matched: usize = 0;
+            while (b_matched < b1_len and p < end_exc) {
+                if (p_bol) {
+                    if (suffix_recycle.matchLinePrefixTokenSpan(scan_slice, p, filter)) |sp| {
+                        p += sp.len;
+                        p_bol = false;
+                        continue;
+                    }
+                }
+                if (scan_slice[p] != block1_drafts[b_matched]) break;
+                p_bol = filter.is_newline(filter.ctx, scan_slice[p]);
+                p += 1;
+                b_matched += 1;
+            }
+            if (b_matched == b1_len) {
+                var matched: usize = 1; // anchor matched
+                const max_ctx = @min(ctx_count, q_len);
+                while (matched - 1 < max_ctx) : (matched += 1) {
+                    const ring_idx = (ctx_head + MAX_PROBE_CTX - matched) % MAX_PROBE_CTX;
+                    if (ctx_ring[ring_idx] != rev_query[matched - 1]) break;
+                }
+                if (matched >= min_match_len and matched >= best_matched) {
+                    var cand: [MAX_EXT_DRAFT]u32 = undefined;
+                    var cand_len: usize = 0;
+                    var e = p;
+                    var e_bol = p_bol;
+                    while (cand_len < cap and e < end_exc) {
+                        if (e_bol) {
+                            if (suffix_recycle.matchLinePrefixTokenSpan(scan_slice, e, filter)) |sp| {
+                                e += sp.len;
+                                e_bol = false;
+                                continue;
+                            }
+                        }
+                        const etok = scan_slice[e];
+                        cand[cand_len] = etok;
+                        cand_len += 1;
+                        e_bol = filter.is_newline(filter.ctx, etok);
+                        e += 1;
+                    }
+                    if (cand_len > 0) {
+                        if (matched > best_matched) {
+                            best_matched = matched;
+                            best_len = cand_len;
+                            @memcpy(best_buf[0..cand_len], cand[0..cand_len]);
+                        } else {
+                            var agree: usize = 0;
+                            const lim = @min(best_len, cand_len);
+                            while (agree < lim and best_buf[agree] == cand[agree]) : (agree += 1) {}
+                            best_len = agree;
+                        }
+                    }
+                }
+            }
+        }
+        ctx_ring[ctx_head] = tok;
+        ctx_head = (ctx_head + 1) % MAX_PROBE_CTX;
+        if (ctx_count < MAX_PROBE_CTX) ctx_count += 1;
+        body_at_bol = filter.is_newline(filter.ctx, tok);
+        idx += 1;
+    }
+
+    if (best_len > 0) {
+        @memcpy(out_ext[0..best_len], best_buf[0..best_len]);
+    }
+    return best_len;
+}
+
 /// Plans a lossless chained draft (`base + optional suffix tail`) strictly within
 /// hardware, context, generation, confidence, and cold-cost ceilings.
 pub fn planChainedDraft(
@@ -178,14 +344,25 @@ pub fn planChainedDraft(
         max_draft_avail > base_len;
     if (can_extend) {
         const want_ext = @min(MAX_EXT_DRAFT, max_draft_avail - base_len);
-        ext_len = lookupSuffixExtension(
-            history,
-            anchor,
-            out_drafts[0..base_len],
-            want_ext,
-            caps.min_match_len,
-            out_drafts[base_len .. base_len + want_ext],
-        );
+        ext_len = if (caps.line_prefix_filter) |filter|
+            lookupSuffixExtensionLineStripped(
+                history,
+                anchor,
+                out_drafts[0..base_len],
+                want_ext,
+                caps.min_match_len,
+                filter,
+                out_drafts[base_len .. base_len + want_ext],
+            )
+        else
+            lookupSuffixExtension(
+                history,
+                anchor,
+                out_drafts[0..base_len],
+                want_ext,
+                caps.min_match_len,
+                out_drafts[base_len .. base_len + want_ext],
+            );
     }
 
     const total = base_len + ext_len;
@@ -357,4 +534,93 @@ test "d7_chain verifyGreedyChain matches step-by-step target decoding across m=2
             try t.expectEqual(target_argmax[mismatch_at], vr.bonus_or_fix_tok);
         }
     }
+}
+
+test "d7_chain lookupSuffixExtensionLineStripped matches shifted tool output to raw code edits" {
+    const t = std.testing;
+    const NL: u32 = 999;
+    const SEP: u32 = 998;
+    const SP: u32 = 997;
+    const IND: u32 = 996;
+    const filter: suffix_recycle.LinePrefixTokenFilter = .{
+        .is_newline = struct {
+            fn f(_: ?*const anyopaque, tok: u32) bool {
+                return tok == NL;
+            }
+        }.f,
+        .is_digit = struct {
+            fn f(_: ?*const anyopaque, tok: u32) bool {
+                return tok >= 100 and tok <= 109;
+            }
+        }.f,
+        .is_sep = struct {
+            fn f(_: ?*const anyopaque, tok: u32) bool {
+                return tok == SEP;
+            }
+        }.f,
+        .is_space = struct {
+            fn f(_: ?*const anyopaque, tok: u32) bool {
+                return tok == SP;
+            }
+        }.f,
+        .is_indent = struct {
+            fn f(_: ?*const anyopaque, tok: u32) bool {
+                return tok == IND;
+            }
+        }.f,
+        .require_monotonic = true,
+        .parse_digit = struct {
+            fn f(_: ?*const anyopaque, tok: u32) ?u8 {
+                return if (tok >= 100 and tok <= 109) @intCast(tok - 100) else null;
+            }
+        }.f,
+    };
+
+    const b1 = [_]u32{ 20, 21, 22, NL, 23, 24, 25 };
+    const history = [_]u32{
+        // Tool output with monotonic line numbers 12:, 13:, 14:
+        IND, 101, 102, SEP, SP,  1,   2,  3,  NL,
+        IND, 101, 103, SEP, SP,  20,  21, 22, NL,
+        IND, 101, 104, SEP, SP,  23,  24, 25, 30,
+        31,  NL,  IND, 101, 105, SEP, SP, 32, 33,
+        NL,
+        // Separator then raw unnumbered code edit context `[1, 2, 3, NL]`
+         777, 1,   2,   3,   NL,
+    };
+    var ext_out: [MAX_EXT_DRAFT]u32 = undefined;
+    // Raw lookup fails because line prefixes sit between NL and body tokens.
+    try t.expectEqual(@as(usize, 0), lookupSuffixExtension(&history, NL, &b1, 8, 3, &ext_out));
+    // Line-stripped lookup skips `14:` / `15:` prefixes and recovers all 6 body
+    // tokens (plus trailing separator tokens when `max_ext = 8`).
+    const n6 = lookupSuffixExtensionLineStripped(&history, NL, &b1, 6, 3, filter, &ext_out);
+    try t.expectEqual(@as(usize, 6), n6);
+    try t.expectEqualSlices(u32, &.{ 30, 31, NL, 32, 33, NL }, ext_out[0..n6]);
+
+    // End-to-end through planChainedDraft when hip_verify_m16 is enabled.
+    var chain_out: [MAX_CHAIN_DRAFT]u32 = undefined;
+    const plan = planChainedDraft(&history, NL, &b1, true, .{
+        .hip_verify_m16 = true,
+        .verify_logits_cap = 16,
+        .max_verify_tokens = 16,
+        .window_cap = 16,
+        .max_chunk = 16,
+        .rem_gen_avail = 64,
+        .rem_ctx_avail = 64,
+        .ordered_verify = true,
+        .line_prefix_filter = filter,
+    }, &chain_out);
+    try t.expectEqual(@as(usize, 7), plan.base_len);
+    try t.expectEqual(@as(usize, 8), plan.ext_len);
+    try t.expectEqual(@as(usize, 15), plan.total_draft);
+    try t.expect(plan.used_suffix_ext);
+    try t.expectEqualSlices(u32, &.{ 30, 31, NL, 32, 33, NL, 777, 1 }, chain_out[7..15]);
+
+    // Non-monotonic numbered lines (1: / 5:) fall back to raw matching untouched.
+    const non_mono = [_]u32{
+        101, SEP, SP, 1,  2,   3,  NL,
+        105, SEP, SP, 20, 21,  22, NL,
+        23,  24,  25, 30, 777, 1,  2,
+        3,   NL,
+    };
+    try t.expectEqual(@as(usize, 0), lookupSuffixExtensionLineStripped(&non_mono, NL, &b1, 8, 3, filter, &ext_out));
 }

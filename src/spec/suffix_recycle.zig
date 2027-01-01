@@ -431,22 +431,18 @@ pub const SuffixAutomaton = struct {
     /// Does NOT modify the caller's real KV/context tokens; target verification keeps
     /// outputs 100% lossless.
     pub fn observeSliceLineStripped(self: *SuffixAutomaton, toks: []const u32, filter: LinePrefixTokenFilter) usize {
+        if (filter.require_monotonic and !hasMonotonicLineNumberTokens(toks, filter)) {
+            self.observeSlice(toks);
+            return 0;
+        }
         var stripped: usize = 0;
         var at_bol = true;
         var i: usize = 0;
         while (i < toks.len) {
             if (at_bol) {
-                var j = i;
-                while (j < toks.len and filter.is_indent(filter.ctx, toks[j])) : (j += 1) {}
-                var digits_seen: usize = 0;
-                while (j < toks.len and digits_seen < 7 and filter.is_digit(filter.ctx, toks[j])) : (j += 1) {
-                    digits_seen += 1;
-                }
-                if (digits_seen > 0 and j < toks.len and filter.is_sep(filter.ctx, toks[j])) {
-                    j += 1;
-                    if (j < toks.len and filter.is_space(filter.ctx, toks[j])) j += 1;
-                    stripped += j - i;
-                    i = j;
+                if (matchLinePrefixTokenSpan(toks, i, filter)) |sp| {
+                    stripped += sp.len;
+                    i += sp.len;
                     at_bol = false;
                     continue;
                 }
@@ -1186,7 +1182,82 @@ pub const LinePrefixTokenFilter = struct {
     is_sep: *const fn (ctx: ?*const anyopaque, tok: u32) bool,
     is_space: *const fn (ctx: ?*const anyopaque, tok: u32) bool,
     is_indent: *const fn (ctx: ?*const anyopaque, tok: u32) bool,
+    /// When `true` and `parse_digit != null`, strips line-number prefixes only
+    /// if the slice contains at least 2 consecutive lines incrementing by `+1`
+    /// (matching `stripLineNumberPrefixesAlloc(..., force = false)` semantics so
+    /// `case 1:`, JSON keys, and isolated numbered prose stay intact).
+    require_monotonic: bool = false,
+    parse_digit: ?*const fn (ctx: ?*const anyopaque, tok: u32) ?u8 = null,
 };
+
+pub const LinePrefixTokenSpan = struct {
+    len: usize,
+    number: ?u64,
+};
+
+/// Matches a leading editor/tool line-number prefix (`12: `, `   42 | `, `123\t`)
+/// at `toks[start..]`. Returns `null` when no valid prefix starts at `start`.
+pub fn matchLinePrefixTokenSpan(
+    toks: []const u32,
+    start: usize,
+    filter: LinePrefixTokenFilter,
+) ?LinePrefixTokenSpan {
+    var j = start;
+    while (j < toks.len and filter.is_indent(filter.ctx, toks[j])) : (j += 1) {}
+    var digits_seen: usize = 0;
+    var num: u64 = 0;
+    var num_valid = filter.parse_digit != null;
+    while (j < toks.len and digits_seen < 7 and filter.is_digit(filter.ctx, toks[j])) : (j += 1) {
+        if (num_valid) {
+            if (filter.parse_digit.?(filter.ctx, toks[j])) |d| {
+                num = num * 10 + @as(u64, d);
+            } else {
+                num_valid = false;
+            }
+        }
+        digits_seen += 1;
+    }
+    if (digits_seen == 0 or j >= toks.len or !filter.is_sep(filter.ctx, toks[j])) return null;
+    j += 1;
+    if (j < toks.len and filter.is_space(filter.ctx, toks[j])) j += 1;
+    return .{
+        .len = j - start,
+        .number = if (num_valid) num else null,
+    };
+}
+
+/// Returns `true` when `toks` contains at least 2 consecutive lines whose
+/// parsed line-number prefixes increment by `+1`. Zero allocations.
+pub fn hasMonotonicLineNumberTokens(toks: []const u32, filter: LinePrefixTokenFilter) bool {
+    if (filter.parse_digit == null) return false;
+    var prev_num: ?u64 = null;
+    var at_bol = true;
+    var i: usize = 0;
+    while (i < toks.len) {
+        if (at_bol) {
+            if (matchLinePrefixTokenSpan(toks, i, filter)) |sp| {
+                if (sp.number) |n| {
+                    if (prev_num) |pn| {
+                        if (n == pn +| 1) return true;
+                    }
+                    prev_num = n;
+                } else {
+                    prev_num = null;
+                }
+                i += sp.len;
+                at_bol = false;
+                continue;
+            }
+            prev_num = null;
+            at_bol = false;
+        }
+        if (filter.is_newline(filter.ctx, toks[i])) {
+            at_bol = true;
+        }
+        i += 1;
+    }
+    return false;
+}
 
 const LinePrefixSpan = struct {
     prefix_end: usize,
@@ -1800,4 +1871,24 @@ test "suffix_recycle stripLineNumberPrefixesAlloc strips monotonic editor prefix
     const prop = sam.propose(&.{ 10, 20, 999 }, &draft);
     try std.testing.expectEqual(@as(usize, 3), prop.match_len);
     try std.testing.expectEqualSlices(u32, &.{ 30, 40, 50, 999 }, draft[0..prop.len]);
+
+    // Monotonic guard preserves non-monotonic numbered prose/JSON keys while
+    // stripping consecutive +1 editor prefixes.
+    var mono_filter = filter;
+    mono_filter.require_monotonic = true;
+    mono_filter.parse_digit = struct {
+        fn f(_: ?*const anyopaque, t: u32) ?u8 {
+            return if (t >= 100 and t <= 109) @intCast(t - 100) else null;
+        }
+    }.f;
+    try std.testing.expect(hasMonotonicLineNumberTokens(&prompt, mono_filter));
+    const non_mono_toks = [_]u32{
+        101, 998, 997, 10, 999,
+        105, 998, 997, 20, 999,
+    };
+    try std.testing.expect(!hasMonotonicLineNumberTokens(&non_mono_toks, mono_filter));
+    sam.reset();
+    try std.testing.expectEqual(@as(usize, 0), sam.observeSliceLineStripped(&non_mono_toks, mono_filter));
+    sam.reset();
+    try std.testing.expectEqual(@as(usize, 10), sam.observeSliceLineStripped(&prompt, mono_filter));
 }

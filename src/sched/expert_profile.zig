@@ -1192,6 +1192,157 @@ test "TrailingPrefillHeat promotes tail-chunk experts without altering raw count
     try t.expectEqual(@as(u64, 0), prof.layerCountsSlice(.prefill, 0)[7]);
 }
 
+/// Chunk-adaptive recency window over `TrailingPrefillHeat` so long prefills
+/// (`64K`-`256K+` tokens) track prompt-tail routing heat instead of diluting
+/// into early-prompt averages, without altering persisted raw `ExpertProfile`
+/// counts or baking in host-specific constants.
+pub const TrailingPrefillWindow = struct {
+    heat: TrailingPrefillHeat,
+    window_tokens: u64,
+    total_tokens_seen: u64 = 0,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        num_layers: usize,
+        n_routed_experts: usize,
+        window_tokens: u64,
+    ) !TrailingPrefillWindow {
+        return .{
+            .heat = try TrailingPrefillHeat.init(allocator, num_layers, n_routed_experts),
+            .window_tokens = window_tokens,
+        };
+    }
+
+    pub fn deinit(self: *TrailingPrefillWindow) void {
+        self.heat.deinit();
+        self.* = undefined;
+    }
+
+    pub fn reset(self: *TrailingPrefillWindow) void {
+        self.heat.reset();
+        self.total_tokens_seen = 0;
+    }
+
+    /// Computes an exponential right-shift decay from the caller's chunk and
+    /// window sizes so roughly the last `window_tokens` dominate.
+    /// - `window_tokens == 0`: no decay (`0`).
+    /// - `chunk_tokens >= window_tokens`: reset prior chunks (`64`).
+    /// - `chunk_tokens * 2 >= window_tokens`: halve prior chunks (`1`).
+    /// - Otherwise: halve every time accumulated tokens cross a window boundary.
+    pub fn deriveDecayShift(chunk_tokens: u64, window_tokens: u64) u8 {
+        if (window_tokens == 0 or chunk_tokens == 0) return 0;
+        if (chunk_tokens >= window_tokens) return 64;
+        if (chunk_tokens *| 2 >= window_tokens) return 1;
+        return 0;
+    }
+
+    /// Advances to a new prefill chunk of `chunk_tokens`, decaying prior counts
+    /// automatically when the trailing window advances.
+    pub fn beginPrefillChunk(self: *TrailingPrefillWindow, chunk_tokens: u64) void {
+        var shift = deriveDecayShift(chunk_tokens, self.window_tokens);
+        if (shift == 0 and self.window_tokens > 0 and chunk_tokens > 0 and self.total_tokens_seen > 0) {
+            const prev_bucket = (self.total_tokens_seen - 1) / self.window_tokens;
+            const next_bucket = (self.total_tokens_seen +| (chunk_tokens - 1)) / self.window_tokens;
+            if (next_bucket > prev_bucket) {
+                const steps = (next_bucket - prev_bucket) *| 2;
+                shift = if (steps >= 64) 64 else @intCast(steps);
+            }
+        }
+        self.heat.beginChunk(shift);
+        self.total_tokens_seen +|= chunk_tokens;
+    }
+
+    pub fn recordLayerSlice(
+        self: *TrailingPrefillWindow,
+        layer: usize,
+        expert_ids: []const u32,
+        perm: ?[]const u32,
+        weight: u64,
+    ) void {
+        self.heat.recordSliceMapped(layer, expert_ids, perm, weight);
+    }
+
+    /// Computes the trailing-window multiplier directly from the observed
+    /// global-prefill vs trailing-window activation mass ratio (times `2`), so
+    /// a dominant prompt-tail expert always promotes above stale early-prompt
+    /// averages regardless of `64K`-`256K+` length, while leaving raw persisted
+    /// counts untouched and preserving decode-count priority.
+    pub fn computeEffectiveWeight(
+        self: *const TrailingPrefillWindow,
+        profile: *const ExpertProfile,
+        phase_weights: PhaseWeights,
+    ) u64 {
+        if (!self.heat.has_counts or phase_weights.prefill == 0) return 0;
+        var global_sum: u64 = 0;
+        for (profile.prefill_counts) |c| global_sum +|= c;
+        var trail_sum: u64 = 0;
+        for (self.heat.counts) |c| trail_sum +|= c;
+        if (trail_sum == 0) return 0;
+        if (global_sum == 0) return phase_weights.prefill;
+        const ratio = @max(@as(u64, 1), (global_sum +| (trail_sum - 1)) / trail_sum);
+        return (ratio *| 2) *| phase_weights.prefill;
+    }
+
+    /// Recomputes `profile.order_rows` with the scaled trailing window while
+    /// keeping raw persisted `profile.{prefill,decode,draft}_counts` untouched.
+    pub fn promoteOrder(
+        self: *const TrailingPrefillWindow,
+        profile: *ExpertProfile,
+        phase_weights: PhaseWeights,
+    ) !void {
+        const eff_weight = self.computeEffectiveWeight(profile, phase_weights);
+        try profile.recomputeOrderWithTrailingHeat(phase_weights, &self.heat, eff_weight);
+    }
+};
+
+test "TrailingPrefillWindow resists 64K-256K dilution and preserves raw counts" {
+    const t = std.testing;
+    var prof = try ExpertProfile.init(t.allocator, "deepseek41", 1, 8, 4);
+    defer prof.deinit();
+
+    // Simulate a 256K prefill where expert 0 dominates early chunks (248K tokens)
+    // and local expert 2 (canonical 6) dominates the final 8K tail window.
+    var win = try TrailingPrefillWindow.init(t.allocator, 1, 8, 8192);
+    defer win.deinit();
+    const perm = [_]u32{ 0, 1, 6, 3, 4, 5, 2, 7 };
+
+    const chunk_toks: u64 = 2048;
+    const total_chunks: usize = 128; // 262,144 tokens
+    for (0..total_chunks) |ci| {
+        win.beginPrefillChunk(chunk_toks);
+        if (ci < 124) {
+            prof.recordSliceMapped(.prefill, 0, &.{0}, &perm, chunk_toks);
+            win.recordLayerSlice(0, &.{0}, &perm, chunk_toks);
+        } else {
+            prof.recordSliceMapped(.prefill, 0, &.{2}, &perm, chunk_toks);
+            win.recordLayerSlice(0, &.{2}, &perm, chunk_toks);
+        }
+        prof.recordPhaseTokens(.prefill, chunk_toks);
+    }
+
+    // Standard global ordering averages 256K tokens -> early expert 0 wins.
+    try prof.recomputeOrder();
+    try t.expectEqual(@as(u32, 0), prof.order()[0][0]);
+
+    // Trailing window scales dynamically from global/tail mass ratio (x2) and
+    // promotes tail expert 6 above diluted early expert 0.
+    try t.expect(win.computeEffectiveWeight(&prof, DEFAULT_PHASE_WEIGHTS) >= 2 * DEFAULT_PHASE_WEIGHTS.prefill);
+    try win.promoteOrder(&prof, DEFAULT_PHASE_WEIGHTS);
+    try t.expectEqual(@as(u32, 6), prof.order()[0][0]);
+    try t.expectEqual(@as(u32, 0), prof.order()[0][1]);
+
+    // Raw persisted prefill_counts remain strictly untouched.
+    try t.expectEqual(@as(u64, 124 * chunk_toks), prof.layerCountsSlice(.prefill, 0)[0]);
+    try t.expectEqual(@as(u64, 4 * chunk_toks), prof.layerCountsSlice(.prefill, 0)[6]);
+
+    // Edge cases for deriveDecayShift.
+    try t.expectEqual(@as(u8, 0), TrailingPrefillWindow.deriveDecayShift(2048, 0));
+    try t.expectEqual(@as(u8, 0), TrailingPrefillWindow.deriveDecayShift(0, 8192));
+    try t.expectEqual(@as(u8, 64), TrailingPrefillWindow.deriveDecayShift(8192, 4096));
+    try t.expectEqual(@as(u8, 1), TrailingPrefillWindow.deriveDecayShift(4096, 8192));
+    try t.expectEqual(@as(u8, 0), TrailingPrefillWindow.deriveDecayShift(2048, 8192));
+}
+
 /// Strict `<0.5 s` startup microbench contract (`768x1` decode + `768x32` prefill)
 /// used to auto-balance the CPU vs PCIe MoE offload split without GPU locks in unit tests.
 pub const BOOT_BENCH_MAX_NS: u64 = 500_000_000;

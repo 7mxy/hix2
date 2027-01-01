@@ -5426,9 +5426,6 @@ pub const MtpRuntime = struct {
         if (cands.len >= 3 and engine.rankAt(0).k.is_metal) {
             return false;
         }
-        if (self.batch_cost_guard.shouldBypass(cands.len)) {
-            return false;
-        }
         try self.drainAsyncPrefill(engine);
         const B: usize = cands.len;
         const w: usize = @intCast(engine.tp_world);
@@ -5455,6 +5452,7 @@ pub const MtpRuntime = struct {
             const max_room: usize = @min(rem_toks, rem_seq);
             if (max_room <= 1 or sl.processed_pos + (@as(usize, self.max_draft_cap) + 1) + 2 >= engine.cfg.max_seq_len) return false;
         }
+        if (self.batch_cost_guard.shouldBypass(B)) return false;
 
         try self.syncAllDirtyBankToLive(engine);
         for (cands) |c| {

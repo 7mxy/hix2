@@ -4195,6 +4195,19 @@ pub const Qwen4Engine = struct {
                     mt.batch_cost_guard.observeArAndLog(ar_decode_emitted, ar_total_ns, ar_decode_emitted);
                 }
             }
+        } else if (inf.pf_toks_this_step == 0 and inf.n_decode >= 2) {
+            if (self.mtp) |*mt| {
+                if (mt.batch_cost_guard.isBypassed(inf.n_decode)) {
+                    if (ar_decode_emitted >= 2 and step_ns > 0) {
+                        mt.batch_cost_guard.observeArAndLog(inf.n_decode, step_ns, ar_decode_emitted);
+                    }
+                    for (inf.candsSlice()) |c| {
+                        const ms = &mt.slots[c.slot_idx];
+                        ms.next_draft_valid = false;
+                        ms.cooldown_pending = 0;
+                    }
+                }
+            }
         }
         self.finishStepTelemetry();
     }
@@ -4643,7 +4656,24 @@ pub const Qwen4Engine = struct {
             return retired_any;
         }
 
-        const need_mtp_sync = if (self.mtp) |*mt| (!mt.force_k0_verify or pf_toks_this_step > 0) else false;
+        const mtp_batch_bypassed = if (self.mtp) |*mt| blk: {
+            if (pf_toks_this_step != 0 or n_decode < 2) break :blk false;
+            if (mt.batch_cost_guard.isBypassed(n_decode)) break :blk true;
+            // Once a bypassed batch skipped syncBatchStep, those slots' `synced_pos`
+            // lags `processed_pos` (they cannot resume MTP without a fresh prefill).
+            // Never burn a wasted syncBatchStep on an all-unsynced batch if the EMA oscillates.
+            var all_unsynced = true;
+            for (self.batch_cands[0..n_batch]) |c| {
+                if (!c.is_decode) continue;
+                const ms = &mt.slots[c.slot_idx];
+                if (!(ms.cooldown_pending == 0 and !ms.next_draft_valid and ms.synced_pos < c.pos_start)) {
+                    all_unsynced = false;
+                    break;
+                }
+            }
+            break :blk all_unsynced;
+        } else false;
+        const need_mtp_sync = if (self.mtp) |*mt| (!mt.force_k0_verify or pf_toks_this_step > 0) and !mtp_batch_bypassed else false;
         const need_df2_prefill_sync = if (self.dflash2) |*df| blk: {
             if (pf_toks_this_step == 0) break :blk false;
             for (self.batch_cands[0..n_batch]) |c| {

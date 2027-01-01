@@ -368,6 +368,11 @@ pub const BatchSpecCostGuard = struct {
         return 2;
     }
 
+    pub fn isBypassed(self: *const BatchSpecCostGuard, batch_size: usize) bool {
+        const idx = regimeIndex(batch_size) orelse return false;
+        return self.regimes[idx].bypassed;
+    }
+
     pub fn shouldBypass(self: *BatchSpecCostGuard, batch_size: usize) bool {
         const idx = regimeIndex(batch_size) orelse return false;
         const r = &self.regimes[idx];

@@ -46,8 +46,11 @@ enum {
     HIX2_DS41_FITQ2_STAGE_MAX_SLOTS = 32,
     HIX2_DS41_FITQ2_STAGE_MAX_PAIRS = 128,
     HIX2_DS41_FITQ2_STAGE_PROFILE_FLAG = 256,
-    HIX2_DS41_FITQ2_STAGE_PROFILE_BYTES_INDEX = 1 + HIX2_DS41_FITQ2_STAGE_MAX_SLOTS + HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS,
-    HIX2_DS41_FITQ2_STAGE_PROFILE_WORDS = 64
+    HIX2_DS41_FITQ2_KV_LOAN_CONTEXTS = 4,
+    HIX2_DS41_FITQ2_KV_LOAN_PER_CONTEXT = 8,
+    HIX2_DS41_FITQ2_KV_LOAN_SLOTS = HIX2_DS41_FITQ2_KV_LOAN_CONTEXTS * HIX2_DS41_FITQ2_KV_LOAN_PER_CONTEXT,
+    HIX2_DS41_FITQ2_STAGE_PROFILE_BYTES_INDEX = 1 + HIX2_DS41_FITQ2_STAGE_MAX_SLOTS + HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS + HIX2_DS41_FITQ2_KV_LOAN_SLOTS,
+    HIX2_DS41_FITQ2_STAGE_PROFILE_WORDS = 96
 };
 
 struct Hix2Ds41Fitq2DecodeLoanArgs {
@@ -63,18 +66,12 @@ struct Hix2Ds41Fitq2DecodeLoanArgs {
 /* Extra adaptive pages in KV contexts that no conversation is using.
  * Each context owns the same slot numbers for its whole life, so lending or
  * reclaiming one never moves another one's pages. */
-enum {
-    HIX2_DS41_FITQ2_KV_LOAN_CONTEXTS = 4,
-    HIX2_DS41_FITQ2_KV_LOAN_PER_CONTEXT = 4,
-    HIX2_DS41_FITQ2_KV_LOAN_SLOTS = HIX2_DS41_FITQ2_KV_LOAN_CONTEXTS * HIX2_DS41_FITQ2_KV_LOAN_PER_CONTEXT
-};
-
 struct Hix2Ds41Fitq2KvLoanArgs {
     struct Hix2Ds41Fitq2DecodeLoanArgs loan;
     uint64_t kv_tags_va;                                        /* uint64_t[KV_LOAN_SLOTS] for this layer */
     uint64_t kv_va[HIX2_DS41_FITQ2_KV_LOAN_CONTEXTS];           /* this layer's first page, 0 when not lent */
     uint64_t kv_generation[HIX2_DS41_FITQ2_KV_LOAN_CONTEXTS];   /* changes each time a context is lent */
-    uint32_t kv_pages;                                          /* pages of this layer per context */
+    uint8_t kv_pages[HIX2_DS41_FITQ2_KV_LOAN_CONTEXTS];         /* per-context pages of this layer */
     uint32_t pad0;
 };
 

@@ -2288,23 +2288,36 @@ pub const DeepSeek41Engine = struct {
         try t.expect(admissionKey(&slots[1], false) > admissionKey(&slots[0], false));
     }
 
+    fn hasActivePrefill(self: *const DeepSeek41Engine) bool {
+        if (self.waiting.items.len != 0) return true;
+        for (self.slots) |*sl| {
+            if (sl.in_use and sl.processed_pos < sl.orig_prompt_len) return true;
+        }
+        return false;
+    }
+
     fn lendIdleKv(self: *DeepSeek41Engine) void {
-        if (self.kv_loan == 0 or self.waiting.items.len != 0 or !self.hasReadyDecode()) return;
-        while (nextKvLoan(self.slots, self.kv_loan)) |i| {
-            const sl = &self.slots[i];
-            if (!self.rn.lendKv(&sl.kv, i)) {
-                std.debug.print("[fitq2-kv-loan] off: this model or layout cannot use idle contexts\n", .{});
-                self.kv_loan = 0;
-                return;
+        if (self.waiting.items.len != 0 or !self.hasReadyDecode()) return;
+        if (self.kv_loan != 0) {
+            while (nextKvLoan(self.slots, self.kv_loan)) |i| {
+                const sl = &self.slots[i];
+                if (!self.rn.lendKv(&sl.kv, i)) {
+                    std.debug.print("[fitq2-kv-loan] off: this model or layout cannot use idle contexts\n", .{});
+                    self.kv_loan = 0;
+                    break;
+                }
+                // The rows are gone, so this conversation can no longer be resumed.
+                sl.processed_pos = 0;
+                sl.steer_cache_salt = 0;
+                sl.mtp_window_valid_from = 0;
+                self.clearSlotPendingCkpts(sl);
+                sl.ngram.reset();
+                resetSlotMtpKv(sl);
+                sl.history.clearRetainingCapacity();
             }
-            // The rows are gone, so this conversation can no longer be resumed.
-            sl.processed_pos = 0;
-            sl.steer_cache_salt = 0;
-            sl.mtp_window_valid_from = 0;
-            self.clearSlotPendingCkpts(sl);
-            sl.ngram.reset();
-            resetSlotMtpKv(sl);
-            sl.history.clearRetainingCapacity();
+        }
+        if (self.rn.fitq2_scratch_loan_slot == null and !self.hasActivePrefill()) {
+            _ = self.rn.lendScratchLoan();
         }
     }
 

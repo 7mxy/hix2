@@ -2558,9 +2558,14 @@ pub const Runner = struct {
     fitq2_ev_delta_last: u64 = 0,
     fitq2_ev_last_poll_ns: i128 = 0,
     fitq2_ev_freeze_logged: bool = false,
-    // Expert pages in idle KV contexts, one plan and one lease set per rank.
+    // Expert pages in idle KV contexts and idle spanned prompt-arena tail,
+    // with independent per-rank plans so the prompt-arena slot can use up to
+    // KvLoan.max_pages per layer even when KV contexts fit fewer.
     fitq2_kv_plans: [4]?fitq2_experts.KvLoan.Plan = @splat(null),
+    fitq2_scratch_plans: [4]?fitq2_experts.KvLoan.Plan = @splat(null),
     fitq2_kv_leases: [4]fitq2_experts.KvLoan.Leases = @splat(.{}),
+    fitq2_scratch_loan_slot: ?usize = null,
+    fitq2_scratch_loan_logged: bool = false,
     fitq2_preserve_hot: bool = false,
     fitq2_preserved: [4]u64 = @splat(0),
     fitq2_host_reduce: bool = false,
@@ -5035,6 +5040,99 @@ pub const Runner = struct {
         );
     }
 
+    fn ensureLoanPlan(self: *Runner, dst: *[4]?fitq2_experts.KvLoan.Plan, is_scratch: bool, ri: usize, max_bytes: u64) ?*const fitq2_experts.KvLoan.Plan {
+        const Loan = fitq2_experts.KvLoan;
+        const rk = &self.ranks[ri];
+        if (dst[ri] == null) {
+            var strides: [40]u32 = undefined;
+            for (rk.w.layers, &strides) |*lay, *stride| {
+                if (lay.experts != .fitq2) return null;
+                stride.* = (lay.experts.fitq2.packed_loan orelse return null).stride;
+            }
+            // Strict precedence (KV slots): explicit HIX2_DS41_FITQ2_KV_PAGES_{0,3} > profile-weighted > uniform.
+            const uniform_default = Loan.Plan.init(&strides, max_bytes);
+            const digits = if (is_scratch) null else switch (ri) {
+                0 => util.env.getSlice(util.env.Names.ds41_fitq2_kv_pages_0),
+                3 => util.env.getSlice(util.env.Names.ds41_fitq2_kv_pages_3),
+                else => null,
+            };
+            const mode_tag: []const u8 = if (digits != null)
+                "custom"
+            else if (rk.w.fitq2_kv_cold_weights != null)
+                "weighted"
+            else
+                "uniform";
+            const plan = if (digits) |spec| Loan.Plan.custom(&strides, uniform_default.used, spec) orelse {
+                std.debug.print("[fitq2-kv-loan] refused invalid page plan for rank {d}\n", .{ri});
+                return null;
+            } else if (rk.w.fitq2_kv_cold_weights) |*cw|
+                Loan.Plan.initWeighted(&strides, max_bytes, cw)
+            else
+                uniform_default;
+            if (plan.total == 0) return null;
+            if (!is_scratch) {
+                std.debug.print("[fitq2-kv-loan] rank={d} mode={s} context_pages={d} context_bytes={d} per_layer={any}\n", .{ ri, mode_tag, plan.total, plan.used, plan.pages });
+            }
+            dst[ri] = plan;
+        }
+        return &dst[ri].?;
+    }
+
+    /// Idle tail of the spanned residual arena (`span_res_va[1..span_cap)`).
+    /// Slot 0 backs single-chunk `res_va` during decode; slots `1..span_cap` are
+    /// overwritten from layer-0 embeddings whenever `forwardSpanStepOpts` runs.
+    fn scratchLoanRange(self: *const Runner, rank: usize) ?struct { va: u64, bytes: u64 } {
+        if (rank >= self.ranks.len) return null;
+        const rk = &self.ranks[rank];
+        if (rk.span_cap < 2 or rk.span_res_va == 0 or rk.span_sub_res_bytes == 0) return null;
+        const idle_slots: u64 = @intCast(rk.span_cap - 1);
+        const bytes: u64 = idle_slots * @as(u64, rk.span_sub_res_bytes);
+        return .{ .va = rk.span_res_va + rk.span_sub_res_bytes, .bytes = bytes };
+    }
+
+    /// Lend idle spanned prompt-arena tail into an unused `KvLoan` slot during decode,
+    /// using its own independent `fitq2_scratch_plans` (up to `KvLoan.max_pages` per
+    /// layer) so KV contexts stay unaffected at their smaller footprint.
+    pub fn lendScratchLoan(self: *Runner) bool {
+        const Loan = fitq2_experts.KvLoan;
+        if (self.fitq2_scratch_loan_slot != null) return true;
+        if (self.ranks.len != 4 or self.is_metal or Loan.configured() == 0) return false;
+        const slot = Loan.Leases.findFree(self.fitq2_kv_leases[0..4]) orelse return false;
+        var vas: [4]u64 = @splat(0);
+        var plan0_pages: u32 = 0;
+        var range0_bytes: u64 = 0;
+        for (self.ranks, 0..) |*rk, ri| {
+            const stage = rk.fitq2_decode_stage orelse return false;
+            if (!stage.canLendKv() or rk.w.layers.len != 40) return false;
+            const range = self.scratchLoanRange(ri) orelse return false;
+            const plan = self.ensureLoanPlan(&self.fitq2_scratch_plans, true, ri, range.bytes) orelse return false;
+            if (plan.used > range.bytes) return false;
+            vas[ri] = range.va;
+            if (ri == 0) {
+                plan0_pages = plan.total;
+                range0_bytes = range.bytes;
+            }
+        }
+        for (self.fitq2_kv_leases[0..4], 0..) |*leases, ri| leases.lend(slot, vas[ri]);
+        self.fitq2_scratch_loan_slot = slot;
+        if (!self.fitq2_scratch_loan_logged) {
+            std.debug.print("[fitq2-scratch-loan] slot={d} arena_bytes={d} used_bytes={d} pages={d}\n", .{
+                slot, range0_bytes, self.fitq2_scratch_plans[0].?.used, plan0_pages,
+            });
+            self.fitq2_scratch_loan_logged = true;
+        }
+        return true;
+    }
+
+    /// Reclaim the lent prompt-arena tail before any spanned prefill overwrites it.
+    /// No zero-fill is needed because `forwardSpanStepOpts` rewrites layer-0 inputs.
+    pub fn reclaimScratchLoan(self: *Runner) !void {
+        const slot = self.fitq2_scratch_loan_slot orelse return;
+        self.fitq2_scratch_loan_slot = null;
+        for (self.fitq2_kv_leases[0..4]) |*leases| leases.reclaim(slot);
+        try self.syncAll();
+    }
+
     /// Lend the history rows of an idle context to the adaptive expert cache.
     /// The caller must have dropped the conversation first. Returns false when
     /// this build, model or layout cannot use the pages.
@@ -5045,37 +5143,11 @@ pub const Runner = struct {
         for (self.ranks, 0..) |*rk, ri| {
             const stage = rk.fitq2_decode_stage orelse return false;
             if (!stage.canLendKv() or rk.w.layers.len != 40) return false;
-            if (self.fitq2_kv_plans[ri] == null) {
-                var strides: [40]u32 = undefined;
-                for (rk.w.layers, &strides) |*lay, *stride| {
-                    if (lay.experts != .fitq2) return false;
-                    stride.* = (lay.experts.fitq2.packed_loan orelse return false).stride;
-                }
-                // Strict precedence: explicit HIX2_DS41_FITQ2_KV_PAGES_{0,3} > profile-weighted > uniform.
-                const uniform_default = Loan.Plan.init(&strides, kv.loanRange(ri).bytes);
-                const digits = switch (ri) {
-                    0 => util.env.getSlice(util.env.Names.ds41_fitq2_kv_pages_0),
-                    3 => util.env.getSlice(util.env.Names.ds41_fitq2_kv_pages_3),
-                    else => null,
-                };
-                const mode_tag: []const u8 = if (digits != null)
-                    "custom"
-                else if (rk.w.fitq2_kv_cold_weights != null)
-                    "weighted"
-                else
-                    "uniform";
-                const plan = if (digits) |spec| Loan.Plan.custom(&strides, uniform_default.used, spec) orelse {
-                    std.debug.print("[fitq2-kv-loan] refused invalid page plan for rank {d}\n", .{ri});
-                    return false;
-                } else if (rk.w.fitq2_kv_cold_weights) |*cw|
-                    Loan.Plan.initWeighted(&strides, kv.loanRange(ri).bytes, cw)
-                else
-                    uniform_default;
-                if (plan.total == 0) return false;
-                std.debug.print("[fitq2-kv-loan] rank={d} mode={s} context_pages={d} context_bytes={d} per_layer={any}\n", .{ ri, mode_tag, plan.total, plan.used, plan.pages });
-                self.fitq2_kv_plans[ri] = plan;
-            }
-            if (self.fitq2_kv_plans[ri].?.used > kv.loanRange(ri).bytes) return false;
+            const plan = self.ensureLoanPlan(&self.fitq2_kv_plans, false, ri, kv.loanRange(ri).bytes) orelse return false;
+            if (plan.used > kv.loanRange(ri).bytes) return false;
+        }
+        if (self.fitq2_scratch_loan_slot == context) {
+            self.reclaimScratchLoan() catch return false;
         }
         for (self.fitq2_kv_leases[0..4], 0..) |*leases, ri| leases.lend(context, kv.loanRange(ri).va);
         kv.lent = true;
@@ -5098,14 +5170,22 @@ pub const Runner = struct {
 
     fn kvPages(self: *const Runner, rank: usize, layer: usize) ?fitq2_experts.DecodeStage.KvPages {
         if (rank >= 4 or layer >= 40) return null;
-        const plan = &(self.fitq2_kv_plans[rank] orelse return null);
         const leases = &self.fitq2_kv_leases[rank];
-        if (!leases.any() or plan.pages[layer] == 0) return null;
-        var out: fitq2_experts.DecodeStage.KvPages = .{ .va = @splat(0), .generation = leases.generation, .pages = plan.pages[layer] };
-        for (leases.base, &out.va) |base, *va| {
-            if (base != 0) va.* = base + plan.offsets[layer];
+        if (!leases.any()) return null;
+        var out: fitq2_experts.DecodeStage.KvPages = .{ .va = @splat(0), .generation = leases.generation, .pages = @splat(0) };
+        var any_active = false;
+        for (leases.base, &out.va, &out.pages, 0..) |base, *va, *pg, slot| {
+            if (base == 0) continue;
+            const slot_plan = if (self.fitq2_scratch_loan_slot == slot)
+                &(self.fitq2_scratch_plans[rank] orelse continue)
+            else
+                &(self.fitq2_kv_plans[rank] orelse continue);
+            if (slot_plan.pages[layer] == 0) continue;
+            va.* = base + slot_plan.offsets[layer];
+            pg.* = slot_plan.pages[layer];
+            any_active = true;
         }
-        return out;
+        return if (any_active) out else null;
     }
 
     pub fn syncAll(self: *Runner) !void {
@@ -14957,6 +15037,7 @@ pub const Runner = struct {
             const nt = try self.forwardStepWithPrefetchOpts(kv, tokens, start_pos, ngram_opt, capture_last_taps, null, req_alpha, false);
             return .{ .next_tok = nt, .tap_start_rel = 0, .tap_len = if (capture_last_taps) tokens.len else 0 };
         }
+        try self.reclaimScratchLoan();
         const eff_min_tail: usize = if (capture_last_taps) min_tail_tokens else 0;
         const last_r = computeSpanSubChunkRangeBalanced(tokens.len, sub_max, n_subs - 1, eff_min_tail);
 
@@ -18208,6 +18289,50 @@ test "activeIndexSourceSlots and canAliasEngramAndCand reclaim scratch dynamical
     const kv_sh_b = std.mem.alignForward(usize, 4096 * (((mc.hc_count + 1) * mc.hidden_size) / 4 + 32) * 2, 256);
     try t.expectEqual(@min(cand_b, emb_b + kv_b + kv_sh_b) + 512, no_alias - aliased);
     try t.expect(no_alias - aliased >= 256 * 1024 * 1024);
+}
+
+test "scratchLoanRange exposes only span_res_va slots 1..span_cap and reclaims cleanly" {
+    const t = std.testing;
+    var rk: RankState = undefined;
+    rk.span_cap = 8;
+    rk.span_res_va = 0x1000_0000;
+    rk.span_sub_res_bytes = 160 * 1024 * 1024;
+    var ranks = [_]RankState{ rk, rk, rk, rk };
+    var rn: Runner = undefined;
+    rn.ranks = &ranks;
+    rn.fitq2_kv_leases = @splat(.{});
+    rn.fitq2_scratch_loan_slot = null;
+    const range = rn.scratchLoanRange(0).?;
+    // Slot 0 ([0..160 MiB)) stays reserved for single-chunk decode `res_va`.
+    try t.expectEqual(@as(u64, 0x1000_0000 + 160 * 1024 * 1024), range.va);
+    try t.expectEqual(@as(u64, 7 * 160 * 1024 * 1024), range.bytes);
+    // Non-spanned ranks expose nothing.
+    ranks[1].span_cap = 0;
+    try t.expectEqual(@as(?@TypeOf(range), null), rn.scratchLoanRange(1));
+    ranks[2].span_res_va = 0;
+    try t.expectEqual(@as(?@TypeOf(range), null), rn.scratchLoanRange(2));
+    // reclaimScratchLoan is a no-op when nothing is lent.
+    try rn.reclaimScratchLoan();
+    try t.expectEqual(@as(?usize, null), rn.fitq2_scratch_loan_slot);
+
+    // kvPages resolves independent per-slot page counts for KV vs prompt-arena slots.
+    var kv_plan: fitq2_experts.KvLoan.Plan = .{};
+    kv_plan.pages[0] = 3;
+    kv_plan.offsets[0] = 0x100;
+    var sc_plan: fitq2_experts.KvLoan.Plan = .{};
+    sc_plan.pages[0] = 8;
+    sc_plan.offsets[0] = 0x200;
+    rn.fitq2_kv_plans = @splat(kv_plan);
+    rn.fitq2_scratch_plans = @splat(sc_plan);
+    rn.fitq2_kv_leases[0].lend(1, 0x2000_0000);
+    rn.fitq2_kv_leases[0].lend(0, range.va);
+    rn.fitq2_scratch_loan_slot = 0;
+    const kp = rn.kvPages(0, 0).?;
+    try t.expectEqual(@as(u8, 8), kp.pages[0]);
+    try t.expectEqual(range.va + 0x200, kp.va[0]);
+    try t.expectEqual(@as(u8, 3), kp.pages[1]);
+    try t.expectEqual(@as(u64, 0x2000_0000 + 0x100), kp.va[1]);
+    try t.expectEqual(@as(u8, 0), kp.pages[2]);
 }
 
 test "computeRankSkewSummary identifies straggling MoE rank and ar2 wait spread" {

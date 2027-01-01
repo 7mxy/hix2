@@ -610,6 +610,26 @@ pub const KvLoan = struct {
             return false;
         }
 
+        pub fn isLent(self: *const Leases, context: usize) bool {
+            return context < max_contexts and self.base[context] != 0;
+        }
+
+        /// Returns the lowest lease slot that is free across every rank in `leases`.
+        pub fn findFree(leases: []const Leases) ?usize {
+            if (leases.len == 0) return null;
+            for (0..max_contexts) |slot| {
+                var free = true;
+                for (leases) |*ls| {
+                    if (ls.base[slot] != 0) {
+                        free = false;
+                        break;
+                    }
+                }
+                if (free) return slot;
+            }
+            return null;
+        }
+
         pub fn lend(self: *Leases, context: usize, va: u64) void {
             std.debug.assert(va != 0 and self.base[context] == 0);
             self.generation[context] += 1;
@@ -643,7 +663,7 @@ test "KV loan per-rank plan bounds and offsets" {
 
     // Weighted allocation prioritizes hot cold-expert layers inside the exact budget.
     var cold_w: [40][KvLoan.max_pages]u64 = @splat(@splat(1));
-    for (0..10) |li| cold_w[li] = .{ 1000, 900, 800, 700 };
+    for (0..10) |li| cold_w[li] = .{ 1000, 900, 800, 700, 600, 500, 400, 300 };
     const wp = KvLoan.Plan.initWeighted(&strides, 20480, &cold_w);
     const up = KvLoan.Plan.init(&strides, 20480);
     try std.testing.expectEqual(@as(u64, 20480), wp.used);
@@ -657,7 +677,11 @@ test "KV loan per-rank plan bounds and offsets" {
         for (0..un) |k| u_hits += row[k];
     }
     try std.testing.expect(cursor == wp.used and w_hits > u_hits);
-    try std.testing.expectEqual(@as(u8, KvLoan.max_pages), wp.pages[0]);
+    try std.testing.expectEqual(@as(u8, 4), wp.pages[0]);
+    var single_hot: [40][KvLoan.max_pages]u64 = @splat(@splat(1));
+    single_hot[0] = .{ 1000, 900, 800, 700, 600, 500, 400, 300 };
+    const sp = KvLoan.Plan.initWeighted(&strides, 20480, &single_hot);
+    try std.testing.expectEqual(@as(u8, KvLoan.max_pages), sp.pages[0]);
 
     // All-zero weights fall back cleanly to uniform round-robin `init`.
     const zero_w: [40][KvLoan.max_pages]u64 = @splat(@splat(0));
@@ -686,7 +710,7 @@ test "deepseek41 FITQ2 KV loan pages stay inside one context and never overlap" 
         try t.expectEqual(cursor, plan.used);
         try t.expectEqual(total, plan.total);
         if (bytes >= sum) for (plan.pages) |n| try t.expect(n >= 1);
-        if (bytes >= 4 * sum) for (plan.pages) |n| try t.expectEqual(@as(u8, KvLoan.max_pages), n);
+        if (bytes >= @as(u64, KvLoan.max_pages) * sum) for (plan.pages) |n| try t.expectEqual(@as(u8, KvLoan.max_pages), n);
     }
     strides[3] = 100;
     try t.expectEqual(@as(u32, 0), KvLoan.Plan.init(&strides, sum).total);
@@ -696,13 +720,24 @@ test "deepseek41 FITQ2 KV loan never reuses a generation after reclaiming" {
     const t = std.testing;
     var leases: KvLoan.Leases = .{};
     try t.expect(!leases.any());
+    try t.expect(!leases.isLent(2));
+    try t.expectEqual(@as(?usize, 0), KvLoan.Leases.findFree(&.{leases}));
     leases.lend(2, 4096);
     const first = leases.generation[2];
-    try t.expect(leases.any() and leases.base[0] == 0);
+    try t.expect(leases.any() and leases.isLent(2) and leases.base[0] == 0);
     leases.reclaim(2);
-    try t.expect(!leases.any());
+    try t.expect(!leases.any() and !leases.isLent(2));
     leases.lend(2, 4096);
     try t.expect(leases.generation[2] > first);
+    // All ranks must agree a slot is free.
+    var peer: KvLoan.Leases = .{};
+    peer.lend(0, 8192);
+    try t.expectEqual(@as(?usize, 1), KvLoan.Leases.findFree(&.{ leases, peer }));
+    leases.lend(1, 12288);
+    leases.lend(3, 16384);
+    try t.expectEqual(@as(?usize, null), KvLoan.Leases.findFree(&.{ leases, peer }));
+    leases.reclaim(3);
+    try t.expectEqual(@as(?usize, 3), KvLoan.Leases.findFree(&.{ leases, peer }));
     try t.expectEqual(@as(usize, 0), KvLoan.parse(null));
     try t.expectEqual(@as(usize, 3), KvLoan.parse("3"));
     for ([_][]const u8{ "4", "-1", "on", "" }) |bad| try t.expectEqual(@as(usize, 0), KvLoan.parse(bad));
@@ -1014,8 +1049,8 @@ pub const DecodeStage = struct {
         const tag_bytes = KvLoan.max_slots * @sizeOf(u64);
     };
 
-    /// Layer view of the lent contexts for one submission.
-    pub const KvPages = struct { va: [KvLoan.max_contexts]u64, generation: [KvLoan.max_contexts]u64, pages: u32 };
+    /// Layer view of the lent contexts for one submission (independent page cap per slot).
+    pub const KvPages = struct { va: [KvLoan.max_contexts]u64, generation: [KvLoan.max_contexts]u64, pages: [KvLoan.max_contexts]u8 };
 
     pub fn canLendKv(self: DecodeStage) bool {
         const cache = self.loan_cache orelse return false;
@@ -1205,7 +1240,8 @@ pub const DecodeStage = struct {
                     try device.copyD2H(std.mem.sliceAsBytes(&kv_tags), arena_buf, @intCast(kv_va - base_va));
                     for (kv_tags, 0..) |tag, extra| {
                         const ctx_idx = extra / @as(usize, KvLoan.max_pages);
-                        if (ctx_idx >= KvLoan.max_contexts or kp.va[ctx_idx] == 0) continue;
+                        const page_idx = extra % @as(usize, KvLoan.max_pages);
+                        if (ctx_idx >= KvLoan.max_contexts or kp.va[ctx_idx] == 0 or page_idx >= kp.pages[ctx_idx]) continue;
                         const want_gen = adaptiveLoanGeneration(kp.generation[ctx_idx]);
                         if ((tag & ~@as(u64, 0x1ffff)) == want_gen) {
                             const eid: usize = @intCast(tag & 511);
@@ -3185,7 +3221,7 @@ test "shouldFreezeDynamicPromotion and gateDecodeStageOptions protect ev_delta =
     const dummy_kv: DecodeStage.KvPages = .{
         .va = @splat(0x1000),
         .generation = @splat(1),
-        .pages = 4,
+        .pages = @splat(4),
     };
     const base_opts: DecodeStageOverlap.Options = .{
         .min_uses = 2,

@@ -44,7 +44,7 @@ __device__ __forceinline__ uint64_t kv_loan_page(const Hix2Ds41Fitq2KvLoanArgs& 
     const uint32_t context = extra / HIX2_DS41_FITQ2_KV_LOAN_PER_CONTEXT;
     const uint32_t page = extra % HIX2_DS41_FITQ2_KV_LOAN_PER_CONTEXT;
     const uint64_t base = kv.kv_va[context];
-    return base != 0 && page < kv.kv_pages ? base + static_cast<uint64_t>(page) * slot_bytes : 0ull;
+    return base != 0 && page < kv.kv_pages[context] ? base + static_cast<uint64_t>(page) * slot_bytes : 0ull;
 }
 
 template <bool HasLoan, bool AdaptiveLoan = false, bool Frequency = false, uint32_t Threads = HIX2_DS41_FITQ2_STAGE_MAX_PAIRS, bool KvLoan = false>

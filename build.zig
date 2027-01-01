@@ -3141,7 +3141,7 @@ fn buildAllHipModulesForArch(
     fitq2_audit_specs[i8_gemm_base + 0] = .{
         .name = "hix2_fitq2_i8_gemm_a8_bm64_bn128",
         .max_vgprs = i8_gemm_vgprs,
-        .max_sgprs = "92",
+        .max_sgprs = "108",
         .require_insns = req_gemm_bn128,
         .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
     };

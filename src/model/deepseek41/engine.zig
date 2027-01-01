@@ -28,6 +28,7 @@ const mtp_mod = @import("mtp.zig");
 const ds41_weights = @import("weights.zig");
 const expert_profile_mod = @import("../../sched/expert_profile.zig");
 const ds41_runner = @import("runner.zig");
+const d7_chain = @import("d7_chain.zig");
 const fitq2_experts = @import("fitq2_experts.zig");
 const qsa_kvstream = @import("../qwen4/qsa_kvstream.zig");
 
@@ -54,6 +55,38 @@ pub fn maxBatchSlotsFor(
     vram_ring_budget_bytes: u64,
 ) usize {
     return @min(max_batch_slots, mla_kvstream.deriveMaxBatchSlots(target_spec, mc, active_elem_bytes, vram_ring_budget_bytes));
+}
+
+pub const D7_WIDE_M16_HIP_READY: bool = true;
+
+/// Computes `RunnerConfig.min_verify_logits_cap`. Preserves exact existing
+/// defaults (`24` / `16` / `8` / `1`) and unlocks `16` for single-seq `DSpine2`
+/// when `d7_wide_m16` is enabled after Wave PR C `.hip` caps land.
+pub fn computeMinVerifyLogitsCap(
+    fitq2_request_depth: bool,
+    tp_world: usize,
+    max_active_seqs: usize,
+    joint24: bool,
+    joint16: bool,
+    has_dspine2: bool,
+    d7_wide_m16: bool,
+) u32 {
+    if (!fitq2_request_depth and tp_world == 4 and max_active_seqs >= 2) return 24;
+    if (joint24 or (has_dspine2 and tp_world == 4 and max_active_seqs >= 2)) return 24;
+    if (joint16 or (has_dspine2 and d7_wide_m16 and tp_world == 4)) return 16;
+    if (has_dspine2) return 8;
+    return 1;
+}
+
+test "computeMinVerifyLogitsCap preserves defaults and enables 16 for d7_wide_m16" {
+    const t = std.testing;
+    try t.expectEqual(@as(u32, 24), computeMinVerifyLogitsCap(false, 4, 2, false, false, false, false));
+    try t.expectEqual(@as(u32, 24), computeMinVerifyLogitsCap(true, 4, 2, false, false, true, false));
+    try t.expectEqual(@as(u32, 24), computeMinVerifyLogitsCap(true, 4, 1, true, false, false, false));
+    try t.expectEqual(@as(u32, 16), computeMinVerifyLogitsCap(true, 4, 1, false, true, false, false));
+    try t.expectEqual(@as(u32, 8), computeMinVerifyLogitsCap(true, 4, 1, false, false, true, false));
+    try t.expectEqual(@as(u32, 16), computeMinVerifyLogitsCap(true, 4, 1, false, false, true, true));
+    try t.expectEqual(@as(u32, 1), computeMinVerifyLogitsCap(true, 4, 1, false, false, false, true));
 }
 
 pub const EngineConfig = struct {
@@ -1651,7 +1684,15 @@ pub const DeepSeek41Engine = struct {
         }
         const rcfg = ds41_runner.RunnerConfig{
             .fitq2_index_scratch = ds41_runner.fitq2IndexScratch(&mc, tp_world, w_ranks[0].quant_mode == .fitq2, backend_kind == .kfd_aql and device.gfxTarget(dev_indices[0]) == hal.parseGfxTarget("gfx1030"), eff_kv_ring, eff_kv_i8),
-            .min_verify_logits_cap = if (!cfg.fitq2_request_depth and tp_world == 4 and cfg.max_active_seqs >= 2) 24 else if (joint24 or (cfg.dspine2_model_spec != null and tp_world == 4 and cfg.max_active_seqs >= 2)) 24 else if (cfg.fitq2_request_depth and tp_world == 4 and w_ranks[0].quant_mode == .fitq2 and util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_JOINT16") orelse "0")) 16 else if (cfg.dspine2_model_spec != null) 8 else 1,
+            .min_verify_logits_cap = computeMinVerifyLogitsCap(
+                cfg.fitq2_request_depth,
+                tp_world,
+                cfg.max_active_seqs,
+                joint24,
+                cfg.fitq2_request_depth and tp_world == 4 and w_ranks[0].quant_mode == .fitq2 and util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_JOINT16") orelse "0"),
+                cfg.dspine2_model_spec != null,
+                D7_WIDE_M16_HIP_READY,
+            ),
             .max_seq_len = cfg.max_seq_len,
             .max_chunk = cfg.max_chunk,
             .prefill_span = cfg.prefill_span,
@@ -3321,15 +3362,35 @@ pub const DeepSeek41Engine = struct {
             try self.d7_slots[sl.slot_idx].?.validateAnchor(p_pos - sl.orig_prompt_len, anchor_tok);
             // Joint verification has a different reduction order and keeps its own row budget.
             const draft = try self.rn.d7DraftPrefix(sl.slot_idx, &sl.kv, p_pos, anchor_tok, sl.sampling.hix2_d7_min_confidence);
-            const ids = draft.ids;
-            const eff_k = @min(max_k_avail, draft.len);
+            var chain_ids: [d7_chain.MAX_CHAIN_DRAFT]u32 = undefined;
+            const chain_plan = d7_chain.planChainedDraft(
+                sl.history.items[0 .. p_pos + 1],
+                anchor_tok,
+                draft.ids[0..draft.len],
+                draft.len == d7mod.MAX_DRAFT_TOKENS,
+                .{
+                    .hip_verify_m16 = D7_WIDE_M16_HIP_READY,
+                    .verify_logits_cap = self.rn.verify_logits_cap,
+                    .max_verify_tokens = sl.kv.max_verify_tokens,
+                    .window_cap = sl.kv.window_cap,
+                    .max_chunk = self.cfg.max_chunk,
+                    .rem_gen_avail = rem_gen -| 1,
+                    .rem_ctx_avail = rem_ctx -| 1,
+                    .ordered_verify = self.rn.fitq2_greedy_order,
+                    .cold_cost_cap = max_k_avail,
+                },
+                &chain_ids,
+            );
+            const eff_k = chain_plan.total_draft;
+            if (eff_k == 0) return false;
+            const ids = chain_ids[0..eff_k];
             const t_d1 = std.Io.Timestamp.now(self.rn.io, .awake);
 
-            var verify_toks: [d7mod.MAX_DRAFT_TOKENS + 1]u32 = undefined;
-            var verify_argmax: [d7mod.MAX_DRAFT_TOKENS + 1]u32 = undefined;
+            var verify_toks: [d7_chain.MAX_CHAIN_VERIFY_ROWS]u32 = undefined;
+            var verify_argmax: [d7_chain.MAX_CHAIN_VERIFY_ROWS]u32 = undefined;
             verify_toks[0] = anchor_tok;
             @memcpy(verify_toks[1 .. 1 + eff_k], ids[0..eff_k]);
-            const m_ver = eff_k + 1;
+            const m_ver = chain_plan.verify_rows;
             {
                 const prev_d7s = self.rn.d7_active_slot;
                 const prev_d7p = self.rn.d7_prompt;
@@ -3432,7 +3493,11 @@ pub const DeepSeek41Engine = struct {
             if (self.rn.prof_phases or self.mtp_prof) {
                 const d_ms = @as(f64, @floatFromInt(t_d0.durationTo(t_d1).nanoseconds)) / 1.0e6;
                 const v_ms = @as(f64, @floatFromInt(t_d1.durationTo(t_d2).nanoseconds)) / 1.0e6;
-                std.debug.print("[D7-PROF step] draft={d:.2}ms verify={d:.2}ms sum={d:.2}ms acc={d}/{d}\n", .{ d_ms, v_ms, d_ms + v_ms, keep_acc, eff_k });
+                if (chain_plan.used_suffix_ext) {
+                    std.debug.print("[D7-PROF step] draft={d:.2}ms verify={d:.2}ms sum={d:.2}ms acc={d}/{d} ext={d}\n", .{ d_ms, v_ms, d_ms + v_ms, keep_acc, eff_k, chain_plan.ext_len });
+                } else {
+                    std.debug.print("[D7-PROF step] draft={d:.2}ms verify={d:.2}ms sum={d:.2}ms acc={d}/{d}\n", .{ d_ms, v_ms, d_ms + v_ms, keep_acc, eff_k });
+                }
             }
             sl.processed_pos = p_pos + keep_acc + 1;
             self.rr_cursor = (idx + 1) % n;

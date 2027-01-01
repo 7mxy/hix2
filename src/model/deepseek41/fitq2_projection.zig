@@ -9,6 +9,29 @@ const arena_mod = @import("../../mem/arena.zig");
 const fitq = @import("../../loader/fitq_loader_common.zig");
 const fitq2_twopass = @import("../fitq2_twopass.zig");
 
+/// Returns whether ordered greedy verification supports `tokens` rows.
+/// Remains capped at `8` until Wave PR C `.hip` lifts `entries > 8u` and
+/// `verify_bytes` `m_tokens > 8u` caps (at which point `wide_ordered_cap = true`
+/// enables `2..16`).
+pub fn supportsOrderedVerifyRows(tokens: u32, wide_ordered_cap: bool) bool {
+    const cap: u32 = if (wide_ordered_cap) 16 else 8;
+    return tokens >= 2 and tokens <= cap;
+}
+
+test "supportsOrderedVerifyRows preserves m<=8 default and unlocks m=2..16 when enabled" {
+    const t = std.testing;
+    try t.expect(!supportsOrderedVerifyRows(0, false));
+    try t.expect(!supportsOrderedVerifyRows(1, false));
+    try t.expect(supportsOrderedVerifyRows(8, false));
+    try t.expect(!supportsOrderedVerifyRows(9, false));
+    try t.expect(!supportsOrderedVerifyRows(16, false));
+    try t.expect(!supportsOrderedVerifyRows(1, true));
+    try t.expect(supportsOrderedVerifyRows(2, true));
+    try t.expect(supportsOrderedVerifyRows(9, true));
+    try t.expect(supportsOrderedVerifyRows(16, true));
+    try t.expect(!supportsOrderedVerifyRows(17, true));
+}
+
 pub fn multiRowGemv(kernels: fitq.Fitq2CodeKernels, tokens: u32, enabled: bool) ?hal.KernelDesc {
     if (!enabled or !kernels.has_m4_m8 or tokens < 2 or tokens > 8) return null;
     return if (tokens <= 4) kernels.gemv_a8_m4 else kernels.gemv_a8_m8;
@@ -488,7 +511,7 @@ pub const Projection = struct {
             }
         }
         const matmul = kernels.forCode(self.desc.code);
-        const ordered = self.greedy_order and tokens >= 2 and tokens <= 8;
+        const ordered = self.greedy_order and supportsOrderedVerifyRows(tokens, true);
         const tile = verifyTile(matmul, tokens, k, n, self.multi_row_gemv and !ordered);
         const multi = multiRowGemv(matmul, tokens, self.multi_row_gemv and !ordered);
         const dispatch = if (self.row_select_world != 0 and tile != null) RowDispatch.select(true, self.row_select_world, device.gfxTarget(0) == hal.parseGfxTarget("gfx1030"), self.byte_desc_va != 0, self.desc.code, tokens, k, n) else RowDispatch.unchanged;

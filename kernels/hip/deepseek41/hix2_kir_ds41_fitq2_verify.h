@@ -505,7 +505,7 @@ __device__ __forceinline__ void verify_bytes(const Hix2FitqGemvA8Args& args) {
     const uint32_t wave = threadIdx.x >> 5;
     const uint32_t first = blockIdx.y * 4u;
     if (d->code != Code || n % 32u || k % 128u || blockIdx.x >= n / 32u || first >= args.m_tokens ||
-        args.m_tokens < 4u || args.m_tokens > 8u || args.router_ids_va || args.out_stride < n) return;
+        args.m_tokens < 4u || args.m_tokens > 24u || args.router_ids_va || args.out_stride < n) return;
     __shared__ int32_t dots[4][8][32];
     const uint32_t nk = k >> 7;
     const uint32_t row = first + wave;

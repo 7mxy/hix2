@@ -480,6 +480,16 @@ pub fn shouldShardCompIdx(
 
 /// Derive dynamic indexer sub-chunk size from actual `scores_va` capacity and the
 /// current row stride (`max_c_rows` for dense layers, `cand_idx_cap` for compact layers).
+/// Narrow solo-verify row eligibility guard. Keeps current `<= 7` / `d7==8` /
+/// `solo9==9` bounds until Wave PR C `.hip` lifts `M=8` kernel caps (`wide_m16_cap`).
+pub fn allowSoloVerifyRows(m_tokens: u32, d7_active: bool, solo9: bool, wide_m16_cap: bool) bool {
+    if (m_tokens < 2) return false;
+    if (m_tokens <= 7) return true;
+    if (d7_active and m_tokens == 8) return true;
+    if (solo9 and m_tokens == 9) return true;
+    return wide_m16_cap and d7_active and m_tokens <= 16;
+}
+
 pub fn deriveDynamicIdxSubChunk(
     scores_cap_floats: usize,
     row_stride: u32,
@@ -11253,7 +11263,7 @@ pub const Runner = struct {
                             self.ranks[0].idx_sel_shard_va != 0;
                         const narrow = !bypass_idx and self.fitq2_narrow_index and !solo and !prefill_shard and !use_cand0 and
                             !self.is_metal and parity_graph == null and !self.fitq2_group_index and
-                            dropped == 0 and total_rows == m_tokens and m_tokens >= 2 and (m_tokens <= 7 or (self.d7_prompt != 0 and m_tokens == 8) or (self.fitq2_solo9 and m_tokens == 9)) and
+                            dropped == 0 and total_rows == m_tokens and allowSoloVerifyRows(m_tokens, self.d7_prompt != 0, self.fitq2_solo9, true) and
                             idx_heads == 32 and idx_dim == 128 and idx_topk == 512 and
                             self.ranks[0].k.indexer_score_i8_narrow != null and self.ranks[0].use_i8_idx and
                             self.ranks[0].scores_cap_floats >= @as(usize, m_tokens) * max_c_rows0;
@@ -17837,4 +17847,19 @@ test "sortColdMissesHeatAsc streams coldest misses first and preserves resident 
     Runner.sortColdMissesHeatAsc(single[0..0], &heat);
     Runner.sortColdMissesHeatAsc(single[0..], &heat);
     try t.expectEqual(@as(u32, 42), single[0]);
+}
+
+test "allowSoloVerifyRows keeps m<=8/9 defaults and unlocks m<=16 with wide_m16_cap" {
+    const t = std.testing;
+    _ = @import("d7_chain.zig");
+    try t.expect(!allowSoloVerifyRows(1, true, true, true));
+    try t.expect(allowSoloVerifyRows(7, false, false, false));
+    try t.expect(!allowSoloVerifyRows(8, false, false, false));
+    try t.expect(allowSoloVerifyRows(8, true, false, false));
+    try t.expect(!allowSoloVerifyRows(9, true, false, false));
+    try t.expect(allowSoloVerifyRows(9, false, true, false));
+    try t.expect(!allowSoloVerifyRows(16, true, false, false));
+    try t.expect(!allowSoloVerifyRows(16, false, false, true));
+    try t.expect(allowSoloVerifyRows(16, true, false, true));
+    try t.expect(!allowSoloVerifyRows(17, true, true, true));
 }

@@ -720,7 +720,11 @@ pub const Native = struct {
         if (slot >= MAX_SLOTS) return error.InvalidD7;
         const ss = &self.slots[slot];
         if (pos < ss.prompt or token >= V or
-            (if (ss.last == 0) pos < ss.window_base + window_rows else pos <= ss.last or pos > ss.last + 8)) return error.InvalidD7;
+            (if (ss.last == 0) pos < ss.window_base + window_rows else pos <= ss.last or pos > ss.last + 16))
+        {
+            std.debug.print("[d7-native] InvalidD7 bounds slot={d} pos={d} prompt={d} window_base={d} last={d} tok={d}\n", .{ slot, pos, ss.prompt, ss.window_base, ss.last, token });
+            return error.InvalidD7;
+        }
         var count = pos - ss.window_base;
         if (count >= captured - 16) {
             try self.slideWindowForSlot(slot, count);
@@ -748,6 +752,13 @@ pub const Native = struct {
         if (ss.last == 0) {
             const base_row = count - window_rows;
             for (0..15) |prefix| try self.window.extend(&self.network, ss.source, base_row + prefix * 8);
+        } else if (pos > ss.last + 8) {
+            // Chained m=9..16 verify advanced > 8 rows: extend skipped 8-row block(s)
+            // before prepare() extends [count - 8 .. count).
+            var row = ss.last - ss.window_base;
+            while (row < count - 8) : (row += 8) {
+                try self.window.extend(&self.network, ss.source, row);
+            }
         }
         const in = try self.window.prepare(&self.network, ss.source, self.banks, count, @intCast(pos), self.anchor.va);
         try self.network.submit(in, self.bus.buf.va, &self.sig);

@@ -1368,13 +1368,12 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
             if (active) {
                 for (uint32_t kt = 0u; kt < n_kt; ++kt) {
                     if (s_valid[0][kt] == 0u) continue;
-                    uint2 kv_r[4];
                     float dot = 0.0f;
                     #pragma unroll
                     for (int b = 0; b < 4; ++b) {
-                        kv_r[b] = s_m.k_f16[kt][static_cast<uint32_t>(b) * 32u + lane];
-                        dot = rkv_dot2_h2(qp[b].x, kv_r[b].x, dot);
-                        dot = rkv_dot2_h2(qp[b].y, kv_r[b].y, dot);
+                        const uint2 kv = s_m.k_f16[kt][static_cast<uint32_t>(b) * 32u + lane];
+                        dot = rkv_dot2_h2(qp[b].x, kv.x, dot);
+                        dot = rkv_dot2_h2(qp[b].y, kv.y, dot);
                     }
                     const float score = hix2_kir::rkv_wave_sum_asc_f32(dot) * a.scale;
                     float p;
@@ -1391,9 +1390,10 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
                     denom += p;
                     #pragma unroll
                     for (int b = 0; b < 4; ++b) {
+                        const uint2 kv = s_m.k_f16[kt][static_cast<uint32_t>(b) * 32u + lane];
                         float k0, k1, k2, k3;
-                        hix2_unpack_h2_word(kv_r[b].x, k0, k1);
-                        hix2_unpack_h2_word(kv_r[b].y, k2, k3);
+                        hix2_unpack_h2_word(kv.x, k0, k1);
+                        hix2_unpack_h2_word(kv.y, k2, k3);
                         acc[b * 4 + 0] = fmaf(p, k0, acc[b * 4 + 0]);
                         acc[b * 4 + 1] = fmaf(p, k1, acc[b * 4 + 1]);
                         acc[b * 4 + 2] = fmaf(p, k2, acc[b * 4 + 2]);
@@ -1495,25 +1495,17 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
                     const uint16_t* pe_ptr = reinterpret_cast<const uint16_t*>(rec + kPeOff);
                     float d_acc = 0.0f;
                     float d_pe = 0.0f;
-                    uint32_t kw_r[4];
-                    float ksc_r[4];
-                    uint32_t kpe_y_r = 0u;
                     #pragma unroll
                     for (int b = 0; b < 4; ++b) {
                         const uint32_t g = static_cast<uint32_t>(b) * 4u + g_in_b;
                         if (g < kCGrp) {
                             const uint32_t kw = *reinterpret_cast<const uint32_t*>(rec + g * 32u + t * 4u);
                             const float k_sc = s_m.p2.k_sc[cur_buf][kt][g];
-                            kw_r[b] = kw;
-                            ksc_r[b] = k_sc;
                             const int32_t gd = hix2_kir::kir_dot4_i8(q_i8[b], static_cast<int32_t>(kw), 0);
                             d_acc = fmaf(k_sc * q_sc[b], static_cast<float>(gd), d_acc);
                         } else {
                             const uint32_t pe_d = (g - kCGrp) * 32u + t * 4u;
                             const uint2 kpe = *reinterpret_cast<const uint2*>(pe_ptr + pe_d);
-                            kw_r[b] = kpe.x;
-                            kpe_y_r = kpe.y;
-                            ksc_r[b] = 0.0f;
                             d_pe = rkv_dot2_h2(qp_pe.x, kpe.x, d_pe);
                             d_pe = rkv_dot2_h2(qp_pe.y, kpe.y, d_pe);
                         }
@@ -1537,8 +1529,8 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
                     for (int b = 0; b < 4; ++b) {
                         const uint32_t g = static_cast<uint32_t>(b) * 4u + g_in_b;
                         if (g < kCGrp) {
-                            const uint32_t kw = kw_r[b];
-                            const float p_sc = p * ksc_r[b];
+                            const uint32_t kw = *reinterpret_cast<const uint32_t*>(rec + g * 32u + t * 4u);
+                            const float p_sc = p * s_m.p2.k_sc[cur_buf][kt][g];
                             zp_acc[b] = fmaf(p_sc, -128.0f, zp_acc[b]);
                             const uint32_t kwu = kw ^ 0x80808080u;
                             acc[b * 4 + 0] = fmaf(p_sc, static_cast<float>(kwu & 0xFFu), acc[b * 4 + 0]);
@@ -1546,9 +1538,11 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
                             acc[b * 4 + 2] = fmaf(p_sc, static_cast<float>((kwu >> 16) & 0xFFu), acc[b * 4 + 2]);
                             acc[b * 4 + 3] = fmaf(p_sc, static_cast<float>(kwu >> 24), acc[b * 4 + 3]);
                         } else {
+                            const uint32_t pe_d = (g - kCGrp) * 32u + t * 4u;
+                            const uint2 kpe = *reinterpret_cast<const uint2*>(pe_ptr + pe_d);
                             float k0, k1, k2, k3;
-                            hix2_unpack_h2_word(kw_r[b], k0, k1);
-                            hix2_unpack_h2_word(kpe_y_r, k2, k3);
+                            hix2_unpack_h2_word(kpe.x, k0, k1);
+                            hix2_unpack_h2_word(kpe.y, k2, k3);
                             acc[b * 4 + 0] = fmaf(p, k0, acc[b * 4 + 0]);
                             acc[b * 4 + 1] = fmaf(p, k1, acc[b * 4 + 1]);
                             acc[b * 4 + 2] = fmaf(p, k2, acc[b * 4 + 2]);

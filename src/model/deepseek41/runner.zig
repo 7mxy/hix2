@@ -3022,7 +3022,7 @@ pub const Runner = struct {
         };
         const grouped_prefill = fitq2_experts.groupedPrefillEnabled(dev_indices.len, all_gfx1030);
         const greedy_order = dev_indices.len == 4 and all_gfx1030 and w_ranks[0].quant_mode == .fitq2 and
-            rcfg.kv_mode == .fp16 and !rcfg.kv_i8 and rcfg.kv_resident_tokens == 0 and
+            (rcfg.kv_mode == .fp16 or rcfg.kv_mode == .hi2_8b) and !rcfg.kv_i8 and rcfg.kv_resident_tokens == 0 and
             util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_greedy_order) orelse "0");
         const mc = &w_ranks[0].mc;
         const m: usize = rcfg.max_chunk;
@@ -4781,7 +4781,7 @@ pub const Runner = struct {
             if (is_rkv) @backingInt(kv.kv_mode) else 0,
             rb,
             if (is_rkv) @intCast(RKV_SINK_ROWS) else 0,
-            if (self.fitq2_greedy_order and !is_rkv) floor else 0,
+            if (self.fitq2_greedy_order) floor else 0,
         );
     }
 
@@ -8194,7 +8194,12 @@ pub const Runner = struct {
                 else => null,
             }) orelse return error.MissingRkvKernel;
             const split_k: u32 = selectMlaSplitK(rk.live_cus, n_heads_loc, slot_m, idx_topk, rk.mla_max_split_k);
-            const eff_split_k: u32 = if (slot_m <= 8 and rk.k.sparse_mla_splitk_reduce != null) split_k else 1;
+            const eff_split_k: u32 = if (self.fitq2_ordered_verify and rk.k.sparse_mla_splitk_reduce != null)
+                selectMlaSplitK(rk.live_cus, n_heads_loc, 1, idx_topk, rk.mla_max_split_k)
+            else if (slot_m <= 8 and rk.k.sparse_mla_splitk_reduce != null)
+                split_k
+            else
+                1;
             const main_va_rkv = if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0;
             const sink_va_rkv = if (kv_owner_opt) |ko| rkv.main_kv_sink_vas[ko] else 0;
             const rkv_args = abi.Hix2Ds41SparseMlaRkvArgs{
@@ -14375,11 +14380,11 @@ pub const Runner = struct {
         return selectMlaSplitK(cus, heads, 6, keys, max_split);
     }
 
-    fn orderedSolo(enabled: bool, rows: usize, joint: bool, ring: bool, fp16: bool) bool {
-        return enabled and rows >= 2 and rows <= 8 and !joint and !ring and fp16;
+    fn orderedSolo(enabled: bool, rows: usize, joint: bool, ring: bool, supported_kv: bool) bool {
+        return enabled and rows >= 2 and rows <= 8 and !joint and !ring and supported_kv;
     }
 
-    test "FITQ2 ordered solo verification excludes joint, ring and non-FP16 calls" {
+    test "FITQ2 ordered solo verification excludes joint, ring and unsupported KV modes" {
         const expect = std.testing.expect;
         for (0..25) |rows| {
             try expect(orderedSolo(true, rows, false, false, true) == (rows >= 2 and rows <= 8));
@@ -14434,7 +14439,7 @@ pub const Runner = struct {
         const prior_gate = self.fitq2_gate_norm;
         defer self.fitq2_ordered_verify = prior_order;
         defer self.fitq2_gate_norm = prior_gate;
-        self.fitq2_ordered_verify = orderedSolo(self.fitq2_greedy_order, tokens.len, prev_wide, kv.kv_ring_active, kv.kv_mode == .fp16);
+        self.fitq2_ordered_verify = orderedSolo(self.fitq2_greedy_order, tokens.len, prev_wide, kv.kv_ring_active, kv.kv_mode == .fp16 or kv.kv_mode == .hi2_8b);
         if (self.fitq2_ordered_verify) self.fitq2_gate_norm = false;
         const previous_split = self.fitq2_reference_split;
         defer self.fitq2_reference_split = previous_split;

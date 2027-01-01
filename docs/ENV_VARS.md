@@ -166,4 +166,4 @@ All entries below are registered in `HIX2_ENV_DOCS` and enabled by default (or v
 
 ### DSpine2 ordered verification
 
-`HIX2_DS41_FITQ2_GREEDY_ORDER=1` enables the existing ordered verifier on four gfx1030 ranks with FITQ2 and full FP16 KV. It defaults to off. The optional [DSpine2 confidence threshold](MANUAL.md#dspine2-verification-width) requires ordered verification. Enabling the verifier alone keeps the full draft width.
+`HIX2_DS41_FITQ2_GREEDY_ORDER=1` enables the existing ordered verifier on four gfx1030 ranks with FITQ2 and FP16 or `hi2-8b` KV. It defaults to off. The optional [DSpine2 confidence threshold](MANUAL.md#dspine2-verification-width) requires ordered verification. Enabling the verifier alone keeps the full draft width.

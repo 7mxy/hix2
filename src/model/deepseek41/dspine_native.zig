@@ -6,6 +6,7 @@
 const std = @import("std");
 const hal = @import("../../hal/hal.zig");
 const arena = @import("../../mem/arena.zig");
+const kv_pager = @import("../../mem/kv_pager.zig");
 const head = @import("dspine_head.zig");
 const body = @import("dspine_body.zig");
 const manifest = @import("dspine_sizes.zig");
@@ -758,7 +759,9 @@ pub const Native = struct {
         for (0..4) |r| try dev.waitSignal(self.qs[r], &self.sigs[r], 3_000_000_000);
         const selected = now();
         try dev.launch(self.qs[3], self.hk[3].select, 7, 512, self.ha[3], null);
-        const scored = d7.scoreDraft(kv_mode == 0, self.kernels.pick_scored != null, floor);
+        const ordered_kv = kv_mode == @backingInt(kv_pager.KvCacheMode.fp16) or
+            kv_mode == @backingInt(kv_pager.KvCacheMode.hi2_8b);
+        const scored = d7.scoreDraft(ordered_kv, self.kernels.pick_scored != null, floor);
         try self.kernels.submit(dev, self.qs[3], self.args, scored, &self.sigs[3]);
         try dev.waitSignal(self.qs[3], &self.sigs[3], 3_000_000_000);
         const ended = now();

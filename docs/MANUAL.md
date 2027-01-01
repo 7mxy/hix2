@@ -232,7 +232,7 @@ Commits to `main` auto-build and push `ghcr.io/blivioniag/hix2:latest` (`:main`,
 
 #### DSpine2 verification width
 
-On DeepSeek V4.1 Flash FITQ2 TP4 with FP16 KV, use `--speculator dspine2 --draft-model <dir>` and [ordered verification](ENV_VARS.md#dspine2-ordered-verification). Set `"hix2_d7_min_confidence": 20` in a greedy chat completion request to try shorter verification. The field takes an integer percentage from 0 to 100. Omitting it or setting it to 0 keeps the existing width. The cap applies only to individual verification turns with the scored pick kernel and ordered FP16 verification. Joint turns keep their own row budget even when the request sets a threshold.
+On DeepSeek V4.1 Flash FITQ2 TP4 with FP16 or `hi2-8b` KV, use `--speculator dspine2 --draft-model <dir>` and [ordered verification](ENV_VARS.md#dspine2-ordered-verification). Set `"hix2_d7_min_confidence": 20` in a greedy chat completion request to try shorter verification. The field takes an integer percentage from 0 to 100. Omitting it or setting it to 0 keeps the existing width. The cap applies only to individual verification turns with the scored pick kernel and ordered FP16 or `hi2-8b` verification. Joint turns keep their own row budget even when the request sets a threshold.
 
 The first proposal always goes to the target if the token budget allows. For each later proposal, multiply the running product by the winning softmax probability over its 1,024 corrected candidates. Stop before the first proposal that would take the product below the requested percentage. These estimates guide how many proposals to check. The target still decides all output tokens. Higher thresholds can increase the number of verification turns.
 

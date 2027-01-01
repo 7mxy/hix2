@@ -36,8 +36,10 @@ pub const Kernels = struct {
     rescale: Kernel,
     score: Kernel,
     pick: Kernel,
+    pick_scored: ?Kernel,
     pub fn load(device: hal.DeviceHAL, mod: hal.ModuleHandle) !Kernels {
-        return bundle.loadRequired(Kernels, device, mod, .{
+        var result: Kernels = undefined;
+        try bundle.loadRequiredInto(&result, device, mod, .{
             .hnorm = "d7_hnorm",
             .hoist = "d7_hoist",
             .enorm = "d7_enorm",
@@ -48,12 +50,14 @@ pub const Kernels = struct {
             .score = "d7_score",
             .pick = "d7_pick",
         });
+        try bundle.loadOptionalInto(&result, device, mod, .{ .pick_scored = "d7_pick_scored" }, .allow_missing);
+        return result;
     }
     pub fn prepare(self: *const Kernels, dev: hal.DeviceHAL, q: hal.QueueHandle, args: Args, sig: *hal.Signal) !void {
         try dev.launch(q, self.hnorm, 6, 256, args, null);
         try dev.launch(q, self.hoist, 2 * D / 8, 256, args, sig);
     }
-    pub fn submit(self: *const Kernels, dev: hal.DeviceHAL, q: hal.QueueHandle, args: Args, sig: *hal.Signal) !void {
+    pub fn submit(self: *const Kernels, dev: hal.DeviceHAL, q: hal.QueueHandle, args: Args, scored: bool, sig: *hal.Signal) !void {
         var a = args;
         for (1..7) |j| {
             a.step = @intCast(j);
@@ -66,7 +70,7 @@ pub const Kernels = struct {
             try dev.launch(q, self.down, D / 8, 256, a, null);
             try dev.launch(q, self.rescale, 1, 256, a, null);
             try dev.launch(q, self.score, K / 8, 256, a, null);
-            try dev.launch(q, self.pick, 1, 256, a, if (j == 6) sig else null);
+            try dev.launch(q, if (scored) self.pick_scored.? else self.pick, 1, 256, a, if (j == 6) sig else null);
         }
     }
 };

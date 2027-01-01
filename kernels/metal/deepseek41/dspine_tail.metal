@@ -211,12 +211,8 @@ kernel void d7_score(
     if (lane == 0u) scores[r] = y;
 }
 
-kernel void d7_pick(
-    constant D7TailArgs& a [[buffer(0)]],
-    uint3 tg [[thread_position_in_threadgroup]]) {
-    threadgroup float vals[kD7T / 32];
-    threadgroup uint32_t indices[kD7T / 32];
-    const uint32_t t = tg.x;
+template <bool Scored>
+static inline void d7_pick_impl(constant D7TailArgs& a, uint32_t t, threadgroup float* vals, threadgroup uint32_t* indices) {
     device const float* scores = reinterpret_cast<device const float*>(a.scores);
     device const uint32_t* shortlist = reinterpret_cast<device const uint32_t*>(a.shortlist);
     device uint32_t* ids = reinterpret_cast<device uint32_t*>(a.ids);
@@ -230,4 +226,28 @@ kernel void d7_pick(
     }
     hix2_metal::kir_metal_block_argmax<kD7T>(val, best, t, vals, indices);
     if (t == 0u) ids[a.step] = shortlist[uint64_t(a.step) * kD7K + best];
+    if (Scored) {
+        float mass = 0.0f;
+        for (uint32_t i = t; i < uint32_t(kD7K); i += kD7T) {
+            mass += exp2((scores[i] - val) * 1.4426950408889634f);
+        }
+        mass = hix2_metal::kir_metal_block_sum_f32<kD7T>(mass, t, vals);
+        if (t == 0u) ids[6u + a.step] = (mass >= 1.0f) ? uint32_t(65535.0f / mass + 0.5f) : 0u;
+    }
+}
+
+kernel void d7_pick(
+    constant D7TailArgs& a [[buffer(0)]],
+    uint3 tg [[thread_position_in_threadgroup]]) {
+    threadgroup float vals[kD7T / 32];
+    threadgroup uint32_t indices[kD7T / 32];
+    d7_pick_impl<false>(a, tg.x, vals, indices);
+}
+
+kernel void d7_pick_scored(
+    constant D7TailArgs& a [[buffer(0)]],
+    uint3 tg [[thread_position_in_threadgroup]]) {
+    threadgroup float vals[kD7T / 32];
+    threadgroup uint32_t indices[kD7T / 32];
+    d7_pick_impl<true>(a, tg.x, vals, indices);
 }

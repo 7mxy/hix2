@@ -72,3 +72,68 @@ test "D7 expert ranges have a unique owner and fit the kernel flag" {
     }
     try std.testing.expectEqual(@as(u32, 128), next);
 }
+
+pub const Draft = struct {
+    ids: [MAX_DRAFT_TOKENS]u32,
+    len: usize,
+};
+
+/// Preserve fixed drafting for old modules, non-ordered verification and
+/// requests that did not explicitly choose a positive probability floor.
+pub fn scoreDraft(ordered: bool, available: bool, floor: u8) bool {
+    return ordered and available and floor > 0 and floor <= 100;
+}
+
+pub const Packet = extern struct {
+    ids: [MAX_DRAFT_TOKENS]u32,
+    probabilities: [MAX_DRAFT_TOKENS - 1]u32,
+
+    pub fn draft(self: *const Packet, scored: bool, floor: u8) Draft {
+        return .{ .ids = self.ids, .len = if (scored) confidentPrefix(self.probabilities, floor) else MAX_DRAFT_TOKENS };
+    }
+};
+
+test "D7 optional scored pick preserves fixed drafts and the first seven words" {
+    const expect = std.testing.expect;
+    try expect(@offsetOf(Packet, "probabilities") == 7 * @sizeOf(u32));
+    try expect(@sizeOf(Packet) == 13 * @sizeOf(u32));
+    try expect(!scoreDraft(false, true, 20));
+    try expect(!scoreDraft(true, false, 20));
+    try expect(!scoreDraft(true, true, 0));
+    try expect(scoreDraft(true, true, 20));
+    var packet = Packet{ .ids = .{ 1, 2, 3, 4, 5, 6, 7 }, .probabilities = undefined };
+    try expect(packet.draft(false, 20).len == 7);
+    packet.probabilities = .{ 65535, 65535, 9000, 50000, 40000, 10000 };
+    const capped = packet.draft(true, 20);
+    try expect(capped.len == 3);
+    try std.testing.expectEqualSlices(u32, &packet.ids, &capped.ids);
+}
+
+/// Proposal zero always survives. The six corrected slots report their
+/// conditional mass over the 1024 candidates on the shortlist.
+/// A cutoff can only shorten verification. The target still decides every ID.
+fn confidentPrefix(probabilities: [6]u32, floor: u8) usize {
+    if (floor == 0) return 7;
+    var pct: f64 = 100;
+    for (probabilities, 1..) |q, k| {
+        if (q > 65535) return k;
+        pct *= @as(f64, @floatFromInt(q)) / 65535.0;
+        if (pct < @as(f64, @floatFromInt(floor))) return k;
+    }
+    return 7;
+}
+
+test "D7 confidence cap always keeps the first draft and stops at the first weak suffix" {
+    const expect = std.testing.expect;
+    try expect(confidentPrefix(@splat(0), 0) == 7);
+    try expect(confidentPrefix(@splat(65535), 100) == 7);
+    try expect(confidentPrefix(@splat(0), 1) == 1);
+    try expect(confidentPrefix(@splat(32768), 25) == 3);
+    for (0..6) |i| {
+        var q: [6]u32 = @splat(65535);
+        q[i] = 65536;
+        try expect(confidentPrefix(q, 1) == i + 1);
+        q[i] = 6553;
+        try expect(confidentPrefix(q, 10) == i + 1);
+    }
+}

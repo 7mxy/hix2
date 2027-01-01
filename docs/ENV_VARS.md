@@ -163,3 +163,7 @@ All entries below are registered in `HIX2_ENV_DOCS` and enabled by default (or v
 | `HOME` | `<dir>` | unset | — | Fallback root for `$HOME/.cache/huggingface` (after writable `/cache/huggingface` and `/cache`), `~/.cache/hix2`, and `init-config --write` |
 
 > *Note:* The standalone quantizer (`BlivionIaG/hi2`, `zig/src/quantizer/port/pipeline.zig`) additionally reads `HI2_LAZY_HF_REPO`, `HI2_LAZY_HF_REV`, and `HI2_NGRAM_MMAP` and records `ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, and `CUDA_VISIBLE_DEVICES` into job visibility metadata. `tools/kir-metal/batch_decode_check.zig` reads `HI2_METAL_MSL` and `HI2_METAL_F1_MSL` for offline Metal codec checks.
+
+### DSpine2 ordered verification
+
+`HIX2_DS41_FITQ2_GREEDY_ORDER=1` enables the existing ordered verifier on four gfx1030 ranks with FITQ2 and full FP16 KV. It defaults to off. The optional [DSpine2 confidence threshold](MANUAL.md#dspine2-verification-width) requires ordered verification. Enabling the verifier alone keeps the full draft width.

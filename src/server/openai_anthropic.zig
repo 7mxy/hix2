@@ -1341,6 +1341,11 @@ pub fn parseApiRequestWithOpts(
     };
 
     const preset = util.env.fitq2_preset;
+    if (root.get("hix2_d7_min_confidence")) |raw| {
+        const pct = jsonInt(raw) orelse return error.InvalidJsonBody;
+        if (pct < 0 or pct > 100) return error.InvalidJsonBody;
+        sampling.hix2_d7_min_confidence = @intCast(pct);
+    }
     if (preset.active != .off) {
         var mode = preset.active;
         if (root.get("hix2_tp4_case")) |v| {
@@ -5958,6 +5963,29 @@ test "V620 preset sets request defaults without changing user sampling" {
     var two = SamplingParams{};
     preset.requestDefaults(.c2, &two);
     try std.testing.expect(two.hix2_fitq2_joint and two.hix2_fitq2_align_group);
+}
+
+test "D7 confidence parser accepts integer percentages with or without the TP4 preset" {
+    const preset = util.env.fitq2_preset;
+    const before = preset.active;
+    defer preset.active = before;
+    const url = "/v1/chat/completions";
+    const api = parseApiRequestWithTemplate;
+    const alloc = std.testing.allocator;
+    const msg = "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    const field = "{\"hix2_d7_min_confidence\":";
+    for ([_]preset.Mode{ .off, .c1 }) |mode| {
+        preset.active = mode;
+        var base = try api(alloc, "POST", url, "{" ++ msg, "mistral5", .mistral5);
+        defer base.deinit();
+        try std.testing.expectEqual(@as(u8, 0), base.sampling.hix2_d7_min_confidence);
+        var capped = try api(alloc, "POST", url, field ++ "20," ++ msg, "mistral5", .mistral5);
+        defer capped.deinit();
+        try std.testing.expectEqual(@as(u8, 20), capped.sampling.hix2_d7_min_confidence);
+        inline for (.{ "101", "-1", "0.5", "true" }) |bad| {
+            try std.testing.expectError(error.InvalidJsonBody, api(alloc, "POST", url, field ++ bad ++ "," ++ msg, "mistral5", .mistral5));
+        }
+    }
 }
 
 test "V620 preset normal requests, concurrency selection, opt-out and overrides" {

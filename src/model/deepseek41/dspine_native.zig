@@ -407,7 +407,7 @@ pub const Native = struct {
         const embed_r3 = try dev.enablePeerAccess(0, 3, cpu_embed.buf);
 
         const short = try ft.floats(7 * K);
-        const ids = try tail_mem.alloc(7 * 4, 256);
+        const ids = try tail_mem.alloc(@sizeOf(d7.Packet), 256);
         const args = tail.Args{
             .proj = 0,
             .base = try ft.floats(7 * D),
@@ -712,6 +712,10 @@ pub const Native = struct {
     }
 
     pub fn draftSlotRkv(self: *Native, slot: usize, pos: usize, token: u32, global: [4]u64, sink: [4]u64, kv_mode: u32, row_bytes: u32, sink_rows: u32) ![7]u32 {
+        return (try self.draftPrefix(slot, pos, token, global, sink, kv_mode, row_bytes, sink_rows, 0)).ids;
+    }
+
+    pub fn draftPrefix(self: *Native, slot: usize, pos: usize, token: u32, global: [4]u64, sink: [4]u64, kv_mode: u32, row_bytes: u32, sink_rows: u32, floor: u8) !d7.Draft {
         if (slot >= MAX_SLOTS) return error.InvalidD7;
         const ss = &self.slots[slot];
         if (pos < ss.prompt or token >= V or
@@ -754,14 +758,16 @@ pub const Native = struct {
         for (0..4) |r| try dev.waitSignal(self.qs[r], &self.sigs[r], 3_000_000_000);
         const selected = now();
         try dev.launch(self.qs[3], self.hk[3].select, 7, 512, self.ha[3], null);
-        try self.kernels.submit(dev, self.qs[3], self.args, &self.sigs[3]);
+        const scored = d7.scoreDraft(kv_mode == 0, self.kernels.pick_scored != null, floor);
+        try self.kernels.submit(dev, self.qs[3], self.args, scored, &self.sigs[3]);
         try dev.waitSignal(self.qs[3], &self.sigs[3], 3_000_000_000);
         const ended = now();
-        var result: [7]u32 = undefined;
-        try self.tail_mem.copyOut(dev, std.mem.asBytes(&result), self.ids);
-        for (result) |id| if (id >= V) return error.InvalidD7;
+        var packet: d7.Packet = undefined;
+        const bytes: []u8 = if (scored) std.mem.asBytes(&packet) else std.mem.asBytes(&packet.ids);
+        try self.tail_mem.copyOut(dev, bytes, self.ids);
+        for (packet.ids) |id| if (id >= V) return error.InvalidD7;
         self.timing = .{ projected - started, selected - projected, ended - selected, now() - ended };
         ss.last = pos;
-        return result;
+        return packet.draft(scored, floor);
     }
 };

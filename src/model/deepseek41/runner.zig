@@ -4751,6 +4751,10 @@ pub const Runner = struct {
     }
 
     pub fn d7DraftSlot(self: *Runner, slot_idx: usize, kv: *KvState, pos: usize, anchor: u32) ![7]u32 {
+        return (try self.d7DraftPrefix(slot_idx, kv, pos, anchor, 0)).ids;
+    }
+
+    pub fn d7DraftPrefix(self: *Runner, slot_idx: usize, kv: *KvState, pos: usize, anchor: u32, floor: u8) !@import("d7.zig").Draft {
         // Supports lossless fp16 and near-lossless hi2-8b (lb12, exact FP16 k_pe + S4 sink rows).
         if ((kv.kv_mode != .fp16 and kv.kv_mode != .hi2_8b) or kv.kv_ring_active or self.ranks.len != 4) return error.InvalidD7;
         var globals: [4]u64 = undefined;
@@ -4768,7 +4772,7 @@ pub const Runner = struct {
             if (is_rkv) sinks[i] = kv.ranks[i].main_kv_sink_vas[slot];
         }
         try self.syncAll();
-        return self.d7_native.?.draftSlotRkv(
+        return self.d7_native.?.draftPrefix(
             slot_idx,
             pos,
             anchor,
@@ -4777,6 +4781,7 @@ pub const Runner = struct {
             if (is_rkv) @backingInt(kv.kv_mode) else 0,
             rb,
             if (is_rkv) @intCast(RKV_SINK_ROWS) else 0,
+            if (self.fitq2_greedy_order and !is_rkv) floor else 0,
         );
     }
 

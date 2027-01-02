@@ -2426,6 +2426,7 @@ pub const DeepSeek41Engine = struct {
             }
             self.clearSlotPendingCkpts(sl);
 
+            self.rn.beginDecodeRequest(&sl.kv);
             sl.in_use = true;
             sl.req_id = wr.req_id;
             sl.sampling = wr.sampling;

@@ -1309,6 +1309,13 @@ const KvDecodeGraphSet = struct {
     }
 };
 
+fn invalidateSlotDecodeGraphs(sets: []KvDecodeGraphSet, allocator: std.mem.Allocator, window_va: u64) void {
+    if (window_va == 0) return;
+    for (sets) |*gs| {
+        if (gs.kv_window_va == window_va) gs.deinit(allocator);
+    }
+}
+
 const KvVerifyGraphSet = struct {
     kv_window_va: u64 = 0,
     by_m: [d7_chain.MAX_CHAIN_VERIFY_ROWS + 1][2]DecodeParityGraph = @splat(.{ .{}, .{} }),
@@ -14361,6 +14368,14 @@ pub const Runner = struct {
         }
     }
 
+    /// A slot's KV address survives request turnover. A scalar FITQ2 graph
+    /// captured before the next prefill can replay non-finite logits even
+    /// when its graph key still matches. Keep both parities request-local.
+    pub fn beginDecodeRequest(self: *Runner, kv: *const KvState) void {
+        if (self.is_metal or self.ranks.len != 4 or self.ranks[0].w.quant_mode != .fitq2) return;
+        invalidateSlotDecodeGraphs(&self.decode_graphs, self.allocator, kv.window_va);
+    }
+
     fn getOrInitKvGraphSet(self: *Runner, kv: *const KvState) *KvDecodeGraphSet {
         for (&self.decode_graphs) |*gs| {
             if (gs.kv_window_va == kv.window_va) return gs;
@@ -16344,6 +16359,36 @@ test "deepseek41 validateEngramSupport validates Engram geometry cleanly" {
     const metal_hi2_tp1 = Runner.estimateScratchBytesEx(&mc, rcfg262, 1, 0, true, true, true, .hi2_v6);
     try std.testing.expect(rdna_hi2_tp8 + 450 * 1024 * 1024 < metal_hi2_tp1);
     try std.testing.expect(rdna_mxfp_tp8 + 600 * 1024 * 1024 < metal_hi2_tp1);
+}
+
+test "deepseek41 slot admission retires both scalar graph parities for only the reused KV window" {
+    const allocator = std.testing.allocator;
+    var sets = [_]KvDecodeGraphSet{ .{ .kv_window_va = 0x1000 }, .{ .kv_window_va = 0x2000 }, .{} };
+    defer for (&sets) |*gs| gs.deinit(allocator);
+    for (sets[0..2]) |*gs| {
+        for (&gs.parity) |*dg| {
+            dg.n_ranks = 1;
+            dg.fitq2_key.valid = true;
+            try dg.ranks[0].patches.append(allocator, .{ .ka_off = 4, .kind = .rope_pos });
+        }
+    }
+    invalidateSlotDecodeGraphs(&sets, allocator, 0);
+    invalidateSlotDecodeGraphs(&sets, allocator, 0x3000);
+    try std.testing.expectEqual(@as(usize, 1), sets[0].parity[1].n_ranks);
+    invalidateSlotDecodeGraphs(&sets, allocator, 0x1000);
+    invalidateSlotDecodeGraphs(&sets, allocator, 0x1000);
+    try std.testing.expectEqual(@as(u64, 0), sets[0].kv_window_va);
+    try std.testing.expectEqual(@as(u64, 0x2000), sets[1].kv_window_va);
+    for (0..2) |i| {
+        const old = &sets[0].parity[i];
+        try std.testing.expectEqual(@as(usize, 0), old.n_ranks);
+        try std.testing.expect(!old.fitq2_key.valid);
+        try std.testing.expectEqual(@as(usize, 0), old.ranks[0].patches.items.len);
+        const peer = &sets[1].parity[i];
+        try std.testing.expectEqual(@as(usize, 1), peer.n_ranks);
+        try std.testing.expect(peer.fitq2_key.valid);
+        try std.testing.expectEqual(@as(usize, 1), peer.ranks[0].patches.items.len);
+    }
 }
 
 test "deepseek41 DecodeParityGraph deinit resets graph and patches for slot reuse" {

@@ -783,6 +783,9 @@ fn buildSyntheticFitq2MatrixEx(
 ) !V2SyntheticMatrix {
     const n_tot: usize = @as(usize, n_rows) * k_cols;
 
+    if (rot_in == 0 or rot_out == 0 or k_cols % rot_in != 0 or n_rows % rot_out != 0)
+        return error.InvalidSyntheticRotation;
+
     var sign_in_words: ?[]u32 = null;
     errdefer if (sign_in_words) |s| allocator.free(s);
     var sign_in_va: u64 = 0;
@@ -3724,7 +3727,10 @@ fn testFitq2TwoPassParityCase(
 
     // Partial 128-col K tail (e.g. DeepSeek-V4.1 TP=4 shared_w2: K=576, 576 % 128 == 64).
     {
+        // Exercise the partial A8 block with a valid FITQ input rotation.
+        // A 128-wide FWHT would read 64 values past each 576-column row.
         const k_tail: u32 = 576;
+        const tail_rot_in: u32 = 1;
         const k_tail_blk: u32 = (k_tail + 127) / 128;
         const xt_f16 = try allocator.alloc(u16, @as(usize, m_tokens) * k_tail);
         defer allocator.free(xt_f16);
@@ -3735,7 +3741,7 @@ fn testFitq2TwoPassParityCase(
         const xt_sum_dev = try arena.alloc(@as(usize, m_tokens) * k_tail_blk * @sizeOf(i32), 256);
         const wt_i8_dev = try arena.alloc(@as(usize, n_rows) * k_tail, 256);
 
-        const mat = try buildSyntheticFitq2Matrix(allocator, device, arena, .fq4, n_rows, k_tail, 128, 128, 0xF272_0004);
+        const mat = try buildSyntheticFitq2Matrix(allocator, device, arena, .fq4, n_rows, k_tail, tail_rot_in, 128, 0xF272_0004);
         defer mat.deinit(allocator);
         const shift_c = fitq2_twopass.shiftCForCode(mat.desc_host.code) orelse return error.VerificationFailed;
         const unit: f32 = @bitCast(mat.desc_host.pad[0]);
@@ -3749,7 +3755,7 @@ fn testFitq2TwoPassParityCase(
             .out_sum_va = xt_sum_dev.va,
             .n_rows = m_tokens,
             .k_cols = k_tail,
-            .rot_in = 128,
+            .rot_in = tail_rot_in,
             .x_stride = k_tail,
             .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
             ._pad = 0,

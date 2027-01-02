@@ -3574,6 +3574,56 @@ pub const DeepSeek41Engine = struct {
         return false;
     }
 
+    // A final token can fall through stepD7Turn to scalar decode. Slot zero
+    // may now be lent to the expert cache or belong to a much shorter chat.
+    // Select the same capture window as prefill and speculative verification.
+    const D7Capture = struct {
+        slot: usize,
+        prompt: usize,
+
+        fn bind(rn: *ds41_runner.Runner, probes: []const ?d7mod.Probe, sl: *const Slot) D7Capture {
+            const previous: D7Capture = .{ .slot = rn.d7_active_slot, .prompt = rn.d7_prompt };
+            const active = sl.slot_idx < probes.len and probes[sl.slot_idx] != null;
+            rn.d7_active_slot = if (active) sl.slot_idx else 0;
+            rn.d7_prompt = if (active) sl.orig_prompt_len else 0;
+            return previous;
+        }
+
+        fn restore(self: D7Capture, rn: *ds41_runner.Runner) void {
+            rn.d7_active_slot = self.slot;
+            rn.d7_prompt = self.prompt;
+        }
+    };
+
+    fn scalarDecode(self: *DeepSeek41Engine, sl: *Slot, anchor: u32, alpha: ?f32) !u32 {
+        const previous = D7Capture.bind(&self.rn, &self.d7_slots, sl);
+        defer previous.restore(&self.rn);
+        return self.rn.forwardStepWithPrefetchAlpha(&sl.kv, &.{anchor}, @intCast(sl.processed_pos), &sl.ngram, self.mtp_rt != null, null, alpha);
+    }
+
+    test "D7 scalar fallback uses the owning window and restores the runner" {
+        const t = std.testing;
+        var rn: ds41_runner.Runner = undefined;
+        rn.d7_active_slot = 0;
+        rn.d7_prompt = 1;
+        const probes = [_]?d7mod.Probe{ null, .{ .prompt_len = 65535 } };
+        var sl: Slot = .{ .slot_idx = 1, .kv = undefined, .orig_prompt_len = 65535 };
+        {
+            const prev = D7Capture.bind(&rn, &probes, &sl);
+            defer prev.restore(&rn);
+            try t.expectEqual(@as(usize, 1), rn.d7_active_slot);
+            try t.expectEqual(sl.orig_prompt_len, rn.d7_prompt);
+        }
+        try t.expectEqual(@as(usize, 0), rn.d7_active_slot);
+        try t.expectEqual(@as(usize, 1), rn.d7_prompt);
+        for ([_]usize{ 0, probes.len }) |i| {
+            sl.slot_idx = i;
+            const prev = D7Capture.bind(&rn, &probes, &sl);
+            defer prev.restore(&rn);
+            try t.expectEqual(@as(usize, 0), rn.d7_prompt);
+        }
+    }
+
     fn stepDecodeTurn(self: *DeepSeek41Engine) !bool {
         if (self.cfg.fitq2_request_depth) return self.stepDecodeTurnTp4();
         const n = self.slots.len;
@@ -3726,7 +3776,8 @@ pub const DeepSeek41Engine = struct {
             // Continuous batching for non-speculative decode turns: step all ready
             // non-speculative slots together in one weight sweep (up to verify_logits_cap).
             // Non-Metal strict zero-eager-decode mode stays single-slot on graph-backed forwardStep.
-            const max_batch = if (self.rn.rcfg.enforce_zero_eager_decode and !self.rn.is_metal)
+            // Ordinary batch refs do not capture D7 taps for the other ready slots.
+            const max_batch = if (self.anyD7Active() or (self.rn.rcfg.enforce_zero_eager_decode and !self.rn.is_metal))
                 1
             else
                 @min(max_batch_slots, @min(self.rn.verify_logits_cap, self.cfg.max_chunk));
@@ -3767,7 +3818,7 @@ pub const DeepSeek41Engine = struct {
             }
 
             if (batch_len == 1) {
-                const greedy = try self.rn.forwardStepWithPrefetchAlpha(&sl.kv, &.{anchor_tok}, @intCast(p_pos), &sl.ngram, self.mtp_rt != null, null, sl.sampling.steer_alpha);
+                const greedy = try self.scalarDecode(sl, anchor_tok, sl.sampling.steer_alpha);
                 sl.processed_pos = p_pos + 1;
                 self.total_decode_steps += 1;
                 if (self.mtp_rt) |*mr| {
@@ -4123,7 +4174,8 @@ pub const DeepSeek41Engine = struct {
             // Continuous batching for non-speculative decode turns: step all ready
             // non-speculative slots together in one weight sweep (up to verify_logits_cap).
             // Non-Metal strict zero-eager-decode mode stays single-slot on graph-backed forwardStep.
-            const max_batch = if (self.rn.rcfg.enforce_zero_eager_decode and !self.rn.is_metal)
+            // Ordinary batch refs do not capture D7 taps for the other ready slots.
+            const max_batch = if (self.anyD7Active() or (self.rn.rcfg.enforce_zero_eager_decode and !self.rn.is_metal))
                 1
             else
                 @min(max_batch_slots, @min(self.rn.verify_logits_cap, self.cfg.max_chunk));
@@ -4164,7 +4216,7 @@ pub const DeepSeek41Engine = struct {
             }
 
             if (batch_len == 1) {
-                const greedy = try self.rn.forwardStep(&sl.kv, &.{anchor_tok}, @intCast(p_pos), &sl.ngram, self.mtp_rt != null);
+                const greedy = try self.scalarDecode(sl, anchor_tok, null);
                 sl.processed_pos = p_pos + 1;
                 self.total_decode_steps += 1;
                 if (self.mtp_rt) |*mr| {
